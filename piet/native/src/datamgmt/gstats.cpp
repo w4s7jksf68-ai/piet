@@ -62,7 +62,7 @@ std::string gstatsSubName(const std::string& typed) {
 }
 
 std::string gstatsSubcommand(const eval::ParsedCommand& parsed) {
-  // gstats reads its first word with gettoken, so `gstats , opts` names the stat ",".
+  // gstats takes the line's first token as the stat, so `gstats , opts` names the stat ",".
   if (parsed.varlist.empty()) return parsed.raw.find(',') != std::string::npos ? "," : "dir";
   return gstatsSubName(parsed.varlist[0]);
 }
@@ -75,7 +75,7 @@ struct GstatsOpt {
   char form;
 };
 
-// The options of gstats.ado's own syntax line, then each sub-command's (gtools 1.x). Only the
+// The options of gstats' own syntax line, then each sub-command's (gtools 1.x). Only the
 // options a sub-command's handler reads are here; `noDetail`'s plain `detail` is taken too (vs-stata
 // bank: `gstats sum price mpg, d` .. `detail` run as detail).
 const std::vector<GstatsOpt>& gstatsOuterOpts() {

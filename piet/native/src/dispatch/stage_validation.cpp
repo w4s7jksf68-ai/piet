@@ -867,7 +867,7 @@ std::optional<double> declareSessionLevel(const std::string& cmd, eval::ParsedCo
       "prais",  "reg3",  "xtlogit"};
   // These build their intervals at the level in force without help, and state no
   // level on their table: it is declared for the heading alone. qreg2 takes no level()
-  // (qreg2.ado's `syntax`); its `ereturn display` is at c(level).
+  // (Stata's r(198)); its `ereturn display` is at c(level).
   static const std::set<std::string> kStatesNoLevel = {"qreg", "lincom", "var", "ttest", "qreg2"};
   const bool readsOption = kReadsLevelOption.count(cmd) != 0;
   if (!readsOption && kStatesNoLevel.count(cmd) == 0) return std::nullopt;

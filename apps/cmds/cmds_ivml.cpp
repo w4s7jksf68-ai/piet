@@ -479,9 +479,9 @@ int run_ivml(const std::vector<std::string>& a, IvKind kind, const char* cmd) {
     // so a plain invocation keeps the model-based (observed-information) SEs.
     std::string vce = opt(a, "--vce", "iid");
     std::string cluster_var = opt(a, "--cluster");
-    // --weight W --wtype fw|iw|pw: Stata's [fweight=] [iweight=] [pweight=] (ivprobit.ado /
-    // ivtobit.ado take `[fw pw iw]`). The likelihood counts row i w_i times under each;
-    // fw makes e(N) and the counts Sum w; pw takes the sandwich VCE.
+    // --weight W --wtype fw|iw|pw: Stata's [fweight=] [iweight=] [pweight=] (ivprobit and
+    // ivtobit accept fweights, pweights and iweights). The likelihood counts row i w_i
+    // times under each; fw makes e(N) and the counts Sum w; pw takes the sandwich VCE.
     const std::string weight_var = opt(a, "--weight"), wtype = opt(a, "--wtype");
     cecon::WeightKind wkind = cecon::WeightKind::None;
     if (!weight_var.empty() || !wtype.empty()) {

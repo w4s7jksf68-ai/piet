@@ -418,11 +418,11 @@ ojson runDistinct(const eval::ParsedCommand& parsed, SessionState& session) {
   const bool joint = hasFlag(parsed.opts, "joint");
   const bool withMissing = hasFlag(parsed.opts, "missing");
 
-  // distinct.ado marks each variable's sample afresh inside its per-variable
-  // loop, and that loop's `bysort touse v` re-sorts the data before the NEXT
-  // variable is marked. So `in a/b` picks rows by their position in the order
+  // distinct marks each variable's sample afresh, one variable at a time, and
+  // sorts the data by that sample (out first) and then the variable before the
+  // NEXT variable is marked. So `in a/b` picks rows by their position in the order
   // the PREVIOUS variable's sort left behind; only the first variable sees the
-  // user's order (the ado restores that order when it ends). The per-variable
+  // user's order (distinct restores that order when it ends). The per-variable
   // form with `in` is therefore computed on the full data, replaying the sorts.
   // Ties keep their current relative order (a stable sort).
   const bool inGiven = parsed.inRange.has_value() && !parsed.inRange->empty();

@@ -717,7 +717,7 @@ function ivFfirstSummary(iv, ff, rtype) {
     rows.forEach(r => out.push(ivCol(ivCol('', 36, r.label), 67, fmtFixed(r.cv, 2, 6))));
     if (iv.model === 'liml' && iv.fuller > 0) out.push('NB: Critical values based on Fuller parameter=1');
   };
-  const src = 'Source: Stock-Yogo (2005).  Reproduced by permission.';
+  const src = 'Critical values: Stock and Yogo (2005).';
   out.push('Stock-Yogo weak ID F test critical values for single endogenous regressor:');
   syLines(ff.stock_yogo_1);
   if (!ff.stock_yogo_1.length) {
@@ -958,7 +958,7 @@ function formatIvreg2Block(block) {
       if (robustish)
         out.push(ivCol('                         (Kleibergen-Paap rk Wald F statistic):', 71,
                        fmtFixed(iv.widstat, 3, 8)));
-      // the Stock-Yogo critical values (ivreg2's Disp_cdsy, col1 42 / col2 73)
+      // the Stock-Yogo critical values (laid out as ivreg2 prints them: columns 42 and 73)
       if (Array.isArray(iv.stock_yogo)) {
         const head = 'Stock-Yogo weak ID test critical values:';
         if (!iv.stock_yogo.length) {
@@ -967,7 +967,7 @@ function formatIvreg2Block(block) {
           iv.stock_yogo.forEach((r, i) =>
             out.push(ivCol(ivCol(i === 0 ? head : '', 42, r.label), 73, fmtFixed(r.cv, 2, 6))));
           if (iv.model === 'liml' && iv.fuller > 0) out.push('NB: Critical values based on Fuller parameter=1');
-          out.push('Source: Stock-Yogo (2005).  Reproduced by permission.');
+          out.push('Critical values: Stock and Yogo (2005).');
           if (robustish) out.push('NB: Critical values are for Cragg-Donald F statistic and i.i.d. errors.');
         }
       }

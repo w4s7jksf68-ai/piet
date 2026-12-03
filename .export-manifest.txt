@@ -1001,6 +1001,7 @@ piet/packaging/licenses/70-qreg2-GPL-3.0.txt
 piet/packaging/licenses/71-ritest-GPL-3.0.txt
 piet/packaging/licenses/72-icu-charset-data-Unicode-3.0.txt
 piet/packaging/licenses/73-zlib-Zlib.txt
+piet/packaging/licenses/74-spookyhash-BSD-3-Clause.txt
 piet/packaging/licenses/README.md
 piet/packaging/licenses/staged/gcc-runtime-exception.txt
 piet/packaging/licenses/staged/mingw-winpthreads.txt

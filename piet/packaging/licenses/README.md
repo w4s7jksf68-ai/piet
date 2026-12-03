@@ -31,6 +31,7 @@ to concatenating this directory directly).
 | `71-ritest-GPL-3.0.txt` | ritest 1.1.7, Simon Hess (`estimation/ritest_inference.cpp`; register row) | GPL-3.0 (stated in the SSC listing) | attribution + licence statement must travel with the binary |
 | `72-icu-charset-data-Unicode-3.0.txt` | ICU 78 charset-detector trigram lists (`fileio/charset_guess.cpp`; register row) | Unicode License v3 | licence text must travel with the binary |
 | `73-zlib-Zlib.txt` | zlib 1.3.1 deflate (`fileio/deflate.cpp`; register row) | zlib License | notice must travel with the binary |
+| `74-spookyhash-BSD-3-Clause.txt` | Centaurean SpookyHash (Guillaume Voirin), C SpookyHash V2 as bundled in stata-gtools (short form in `datamgmt/gtools_levels.cpp`; register row) | BSD-3-Clause | copyright notice + conditions must travel with the binary |
 
 License texts are verbatim copies of the vendored upstream LICENSE files —
 if a vendor bump changes the upstream text, re-copy it here in the same commit.

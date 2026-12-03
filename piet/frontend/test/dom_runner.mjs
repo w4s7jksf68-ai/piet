@@ -6783,17 +6783,17 @@ suite('ivreg2: Stock-Yogo weak-identification critical values under the Cragg-Do
                         '                                         15% maximal IV size             11.59\n' +
                         '                                         20% maximal IV size              8.75\n' +
                         '                                         25% maximal IV size              7.25\n' +
-                        'Source: Stock-Yogo (2005).  Reproduced by permission.\n' +
+                        'Critical values: Stock and Yogo (2005).\n' +
                         'NB: Critical values are for Cragg-Donald F statistic and i.i.d. errors.'),
         'iv, robust: the four size rows, the source and the i.i.d. note');
   const f = formatEstimation(loadFix('dom/ivreg2_stock_yogo_fuller_estimation.json'));
   check(ctx, f.includes('Stock-Yogo weak ID test critical values:  5% maximal Fuller rel. bias     9.61') &&
              f.includes('                                         30% Fuller maximum bias          5.11\n' +
-                        'NB: Critical values based on Fuller parameter=1\nSource: Stock-Yogo (2005).'),
+                        'NB: Critical values based on Fuller parameter=1\nCritical values: Stock and Yogo (2005).'),
         'liml fuller: the Fuller rows and the Fuller note');
   const k = formatEstimation(loadFix('dom/ivreg2_stock_yogo_kclass_estimation.json'));
   check(ctx, k.includes('Stock-Yogo weak ID test critical values:                       <not available>') &&
-             !k.includes('Source: Stock-Yogo'), 'kclass: <not available>');
+             !k.includes('Critical values: Stock and Yogo'), 'kclass: <not available>');
   const k2 = formatEstimation(loadFix('dom/ivreg2_stock_yogo_k2_estimation.json'));
   check(ctx, k2.includes('Stock-Yogo weak ID test critical values:  5% maximal IV relative bias    11.04') &&
              k2.includes('                                         25% maximal IV size              6.28'),
@@ -6813,7 +6813,7 @@ suite('ivreg2: the first-stage summary after the first-stage table (first / ffir
     '                                   15% maximal IV size             11.59\n' +
     '                                   20% maximal IV size              8.75\n' +
     '                                   25% maximal IV size              7.25\n' +
-    'Source: Stock-Yogo (2005).  Reproduced by permission.\n' +
+    'Critical values: Stock and Yogo (2005).\n' +
     'NB: Critical values are for Sanderson-Windmeijer F statistic.\n\n' +
     'Underidentification test\n' +
     'Ho: matrix of reduced form coefficients has rank=K1-1 (underidentified)\n' +
@@ -6827,7 +6827,7 @@ suite('ivreg2: the first-stage summary after the first-stage table (first / ffir
     '                                   15% maximal IV size             11.59\n' +
     '                                   20% maximal IV size              8.75\n' +
     '                                   25% maximal IV size              7.25\n' +
-    'Source: Stock-Yogo (2005).  Reproduced by permission.\n\n' +
+    'Critical values: Stock and Yogo (2005).\n\n' +
     'Weak-instrument-robust inference\n' +
     'Tests of joint significance of endogenous regressors B1 in main equation\n' +
     'Ho: B1=0 and orthogonality conditions are valid\n' +

@@ -1469,7 +1469,7 @@ OptKeyResolution resolveOptionKeyForCommand(const std::string& cmd, const std::s
     bare.exactOnly = true;
     return bare;
   }
-  // gstats: gstats.ado parses its own options first and hands the rest to the sub-command's
+  // gstats: gstats parses its own options first and hands the rest to the sub-command's
   // syntax, so a spelling means what the sub-command's syntax line says (gtools 1.x; the bank's
   // generated gstats rows were measured under winsor and summarize only, and `gstats tabstat
   // price, s(mean sd)` is statistics(), not winsor's suffix()). A spelling neither line knows is

@@ -479,7 +479,7 @@ std::optional<ojson> gtByVars(SessionState& session, const eval::ParsedCommand& 
 //           by() variable, the variable (or statistic) column, then the statistics (or the
 //           variables), a rule after the header and after each group (928d089a9811ed74,
 //           1b66187bb94bf186, ed43ff575dac3b9a).
-// meanonly prints nothing. A cell is the text gtools' sprintf makes: a statistic in the display
+// meanonly prints nothing. A cell is the text gtools prints: a statistic in the display
 // format (default %9.0g, padded to its width; a text longer than 11 falls back to the default),
 // a whole count (n, nmissing, sum_w) trimmed with thousands commas; a group's label is its value
 // label (longer than labelwidth(), default 16: its first labelwidth - 3 characters and "..."),
@@ -690,7 +690,7 @@ struct GtTableOpts {
   bool usevfmt = false;
 };
 
-// gtools' table (its printOutput) as cells: the header row, then one row per variable (or
+// gtools' table as cells: the header row, then one row per variable (or
 // statistic) of each group, a group's labels on its first row only. val[g][v][k] is group g's
 // statistic k of variable v.
 ojson gtTableBlock(SessionState& session, const GtSample& s, const std::vector<std::string>& byVars,
@@ -1180,8 +1180,8 @@ std::string fractionalType(SessionState& session, const std::string& src) {
 // cut points written as typed. Rows outside the sample are missing in a new target; an existing
 // one keeps its values there unless if/in was given (then gtools empties it first, which noinit
 // skips). The cut points are the summarize-rule percentiles of each group's sample values. A new
-// target has its source's storage type and an existing one keeps its own (gtools'
-// st_addvar(:type source) and in-place store), except that an integer type which cannot hold
+// target has its source's storage type and an existing one keeps its own (as gtools makes
+// and stores them), except that an integer type which cannot hold
 // the values is promoted the way `replace` promotes (see the store rule below).
 ojson gtWinsorRun(const eval::ParsedCommand& parsed, SessionState& session,
                   const std::vector<std::string>& varsIn) {
@@ -1966,7 +1966,7 @@ bool runGegenGtools(const eval::ParsedCommand& parsed, SessionState& session,
 // solved the same way and divided by the power at the end (exact in binary; the residual is
 // linear in the source). r(iter) and r(feval) stay the counts of gtools' own solve; using all
 // maxiter() steps in the second solve is r(430) too. A source the guards did not stop early
-// keeps gtools' residuals, step for step.
+// keeps the first solve's residuals.
 namespace piet::handlers::gtools_detail {
 
 namespace {

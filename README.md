@@ -40,6 +40,9 @@ material (see *Relationship to Stata* below).
    [English](https://w4s7jksf68-ai.github.io/piet/PIET_LAB_EN.html) ·
    [한국어](https://w4s7jksf68-ai.github.io/piet/PIET_LAB_KO.html).
 
+Pictures in the guide are simplified drawings, not screenshots. Mac and macOS are
+trademarks of Apple Inc.; Windows is a trademark of the Microsoft group of companies.
+
 ## Support the project
 
 PIET is free and will stay free. If it helps you and you would like to support

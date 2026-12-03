@@ -19,9 +19,11 @@ Stata packages (reghdfe, csdid, rdrobust, esttab, and others — the full list i
 in NOTICE.txt section 2). PIET contains no code from those packages
 except the declared adoptions listed in this file's "Adopted code" register and
 notices: estout/esttab/estadd/eststo, coefplot and texsave (MIT); outreg2,
-mat2txt, acreg, qreg2, ritest, lassopack and swindex (GPL v3). Every other
-estimator behind those names is an independent implementation written for
-this project from published methods. Those names are accepted only while the
+mat2txt, acreg, qreg2, ritest, lassopack and swindex (GPL v3); and the
+SpookyHash routine bundled with gtools (BSD 3-Clause). Every other estimator
+behind those names is an independent implementation written for this project
+from published methods and each command's documented and observed behaviour.
+Those names are accepted only while the
 "external-library compatibility names" setting is enabled.
 
 Statistical output carries no warranty of accuracy or fitness for any purpose;

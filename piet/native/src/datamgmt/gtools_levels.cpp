@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 M.K. Kim
+// Portions derived from centaurean-spookyhash 2015-01-25 (BSD-3-Clause).
+// See THIRD_PARTY_NOTICES.
+//
 // glevelsof's options beyond levelsof's, around an ordinary glevelsof line:
 //
 //   gen([prefix], [replace])  the distinct levels (over the sample; a level with a missing value
@@ -16,7 +19,8 @@
 //              order; otherwise (a string variable, a fractional value, an extended missing, too
 //              wide a range, hashmethod(spooky)) ascending in
 //              the first 64 bits of the 128-bit SpookyHash (Bob Jenkins' V2, seeds 0 and 0) of
-//              the group's by() row as gtools lays it out: each numeric value as its 8 bytes
+//              the group's by() row laid out as follows, which reproduces gtools' order: each
+//              numeric value as its 8 bytes
 //              (little-endian IEEE double as Stata holds it: a missing of kind k, 0 for `.` and
 //              1..26 for .a...z, is 2^1023 + k * 2^1011), each str# value as its bytes padded
 //              with zero bytes to # + 1 (vs-stata bank e65898d467b5ce11: headroom's levels 1.5 3
@@ -62,9 +66,11 @@ ojson rcErr(const std::string& message, int rc) {
                                 "r(" + std::to_string(rc) + ")"));
 }
 
-// SpookyHash V2's short form (messages under 192 bytes), written from Bob Jenkins' public-domain
-// description: two seeds and two constants, 32-byte blocks mixed in, the length and the tail
-// added, then the end mix; the result is the first two of the four state words.
+// SpookyHash V2's short form (messages under 192 bytes; Bob Jenkins' algorithm), derived from
+// Guillaume Voirin's C SpookyHash as bundled in stata-gtools (spookyhash_short_mix,
+// spookyhash_short_end, spookyhash_short): two seeds and two constants, 32-byte blocks mixed
+// in, the length and the tail added, then the end mix; the result is the first two of the four
+// state words. Rotation steps are table-driven here; gtools hashes with seeds 0 and 0.
 namespace spooky {
 
 constexpr uint64_t kConst = 0xdeadbeefdeadbeefULL;

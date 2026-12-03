@@ -145,3 +145,15 @@ Format: <project> | <version/commit> | <license> | <our file(s)> | <scope>
     compressed entry is the size zlib-based zippers produce. Checked byte for
     byte against zlib's output. License: the zlib license. Notice:
     73-zlib-Zlib.txt.
+
+  centaurean-spookyhash (Guillaume Voirin's C SpookyHash, as bundled in stata-gtools) |
+    spookyhash.c dated 25/01/15, read from stata-gtools master
+    (src/github-issues/60/plugin/lib/spookyhash/src/spookyhash.c) on 2026-11-25 |
+    BSD-3-Clause |
+    piet/native/src/datamgmt/gtools_levels.cpp (namespace spooky) |
+    SpookyHash V2's short form (short mix, short end, the 32-byte block loop and
+    the tail) for glevelsof's unsorted order, which is gtools' hash order: the
+    first word of the 128-bit hash, seeds 0 and 0. The algorithm is Bob
+    Jenkins' (public domain); the C it was read from is Voirin's. Messages of
+    192 bytes or more (the long form) are not implemented. Notice:
+    74-spookyhash-BSD-3-Clause.txt.

@@ -284,7 +284,7 @@ Wald equalFmiTest(SessionState& s, const Combined& c, const std::vector<size_t>&
   double nu = kNaN;
   if (std::isfinite(c.dfc)) {
     if (t > 4) {
-      // Reiter (2007), eq. 1-2 (as transcribed by mitml's .D1): a = r t/(t-2),
+      // Reiter (2007), eq. 1-2: a = r t/(t-2),
       // v* = nu_c (nu_c+1)/(nu_c+3), nu = 4 + 1/z. No bank cell has k(M-1) > 4:
       // this branch is not yet checked against StataBE (lane m15_S12a report).
       const double a = r * t / (t - 2);

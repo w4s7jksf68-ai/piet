@@ -113,8 +113,8 @@ ojson runAreg(const eval::ParsedCommand& parsed, SessionState& session) {
 // their option vocabulary, not in their estimator, so this normalises and
 // delegates.
 namespace {
-// ivreg2's option names with the shortest spelling its syntax statement accepts (its
-// capitals; an all-lowercase name must be typed in full)
+// ivreg2's option names with the shortest abbreviation ivreg2 accepts for each (a name
+// with no abbreviation must be typed in full)
 std::string ivreg2OptionNameM15(const std::string& kIn) {
   static const std::vector<std::pair<std::string, std::string>> kOpts = {
       {"noid", "noid"},         {"nocollin", "nocollin"},   {"first", "first"},
@@ -158,7 +158,7 @@ ojson ivreg2RefuseM15(const std::string& msg, int rc) {
   return ojson(eval::errorBlock(rc == 198 ? "syntax_error" : "engine_error", msg, std::nullopt,
                                 std::nullopt, std::nullopt, "r(" + std::to_string(rc) + ")"));
 }
-// ivreg2's kernel names (its s_vkernel: abbreviations and full names)
+// the kernel() names ivreg2 accepts, abbreviated or in full, and the name each reports
 std::string ivreg2KernelM15(const std::string& kIn) {
   const std::string k = strutil::lower(strutil::trim(kIn));
   if (k.empty() || k == "bar" || k == "bartlett") return "Bartlett";
@@ -258,8 +258,8 @@ ojson runIvreg2(const eval::ParsedCommand& parsedIn, SessionState& session,
         if (auto e = readIvreghdfeReghdfeOption(k, v, hdfeRh); e && !hdfeRhRefusal) hdfeRhRefusal = e;
         continue;
       }
-      // ivreghdfe's own display options and the ivreg2 options checked below (after
-      // ivreg2's other option checks, as its parser orders them)
+      // ivreghdfe's own display options and the ivreg2 options checked below (after the
+      // other option checks, in the order ivreg2 reports their errors)
       if (hdfeTyped) {
         static const std::set<std::string> kOwn = {
             "noheader", "nofooter", "nooutput", "title",   "subtitle",     "depname",  "eform",
@@ -298,11 +298,11 @@ ojson runIvreg2(const eval::ParsedCommand& parsedIn, SessionState& session,
           otherRobust = otherRobust || ok == "robust";
         }
         if (otherCluster) return ivreg2RefuseM15("only one of cluster() and vce() can be specified", 198);
-        if (otherRobust) return ivreg2RefuseM15("only one of robust() and vce() can be specified", 198);
+        if (otherRobust) return ivreg2RefuseM15("robust and vce() cannot be combined; give one of them", 198);
         const auto toks = ivreg2TokensM15(arg);
         const std::string type = toks.empty() ? std::string() : toks[0];
         if (type != "cluster" && type != "robust" && type != "unadjusted")
-          return ivreg2RefuseM15("vce() only supports cluster, robust, and unadjusted", 198);
+          return ivreg2RefuseM15("vce() takes unadjusted, robust or cluster varlist", 198);
         if (type == "cluster") {
           if (toks.size() < 2) return ivreg2RefuseM15("vce(cluster ...) requires variables", 198);
           std::string cl;
@@ -357,7 +357,7 @@ ojson runIvreg2(const eval::ParsedCommand& parsedIn, SessionState& session,
           continue;
         }
         if (!numArg(x) || !(x > 0))
-          return ivreg2RefuseM15("invalid bandwidth in option bw() - must be real > 0", 198);
+          return ivreg2RefuseM15("bw() needs a positive number or auto", 198);
         nin.bw = x;
         continue;
       }
@@ -450,32 +450,32 @@ ojson runIvreg2(const eval::ParsedCommand& parsedIn, SessionState& session,
                                   std::nullopt, std::nullopt, std::nullopt, "r(198)"));
   }
   if (native) {
-    // ivreg2's option checks (its parser's order)
+    constexpr const char* kGmmWithKclass = "gmm2s and cue cannot be combined with liml, fuller() or kclass()";
+    constexpr const char* kLimlWithKclass = "liml and kclass() cannot be combined; choose one estimator";
+    // the option checks, in the order ivreg2 reports their errors
     if (gmm2s && nin.est != "iv")
-      return ivreg2RefuseM15(nin.est == "cue" ? "incompatible options: 2-step efficient gmm and cue gmm"
-                                              : "GMM estimation not available with LIML or k-class estimators",
+      return ivreg2RefuseM15(nin.est == "cue" ? "gmm2s and cue cannot be combined; choose one GMM estimator"
+                                              : kGmmWithKclass,
                              198);
     if (gmm2s) nin.est = "gmm2s";
     // kclass(0) is ivreg2's default value of the option, the same as not typing it: the
     // estimator stays the one the other options choose (kclass(0) alone is 2SLS,
     // `kclass(0) liml` is LIML)
     if (nin.kclass != 0) {
-      if (nin.est == "liml") return ivreg2RefuseM15("cannot use liml and kclass options together", 198);
-      if (nin.est == "cue" || nin.est == "gmm2s")
-        return ivreg2RefuseM15("GMM estimation not available with LIML or k-class estimators", 198);
-      if (nin.kclass < 0) return ivreg2RefuseM15("invalid k-class option", 198);
+      if (nin.est == "liml") return ivreg2RefuseM15(kLimlWithKclass, 198);
+      if (nin.est == "cue" || nin.est == "gmm2s") return ivreg2RefuseM15(kGmmWithKclass, 198);
+      if (nin.kclass < 0) return ivreg2RefuseM15("kclass() may not be negative", 198);
       nin.est = "kclass";
     }
     if (nin.fuller != 0) {
-      if (nin.est == "gmm2s" || nin.est == "cue")
-        return ivreg2RefuseM15("GMM estimation not available with LIML or k-class estimators", 198);
-      if (nin.fuller < 0) return ivreg2RefuseM15("invalid Fuller option", 198);
-      if (nin.est == "kclass") return ivreg2RefuseM15("cannot use liml and kclass options together", 198);
+      if (nin.est == "gmm2s" || nin.est == "cue") return ivreg2RefuseM15(kGmmWithKclass, 198);
+      if (nin.fuller < 0) return ivreg2RefuseM15("fuller() may not be negative", 198);
+      if (nin.est == "kclass") return ivreg2RefuseM15(kLimlWithKclass, 198);
       nin.est = "liml";
     }
     // kernels: dkraay(#) is bw(#) with clustering on the time variable
     if (nin.dkraay != 0 || nin.bw != 0 || !nin.kernelTyped.empty()) {
-      // bw(auto) on panel data: ivreg2's kernel check refuses it before the kernel name
+      // bw(auto) on panel data is refused before the kernel name is checked
       if (nin.bwAuto && session.panelvar.has_value())
         return ivreg2RefuseM15("Automatic bandwidth selection not available for panel data", 198);
       const std::string kn = ivreg2KernelM15(nin.kernelTyped);
@@ -485,28 +485,28 @@ ojson runIvreg2(const eval::ParsedCommand& parsedIn, SessionState& session,
     if (nin.kiefer && nin.kernel.empty()) nin.kernel = "Truncated";
     const bool tsPanel = session.panelvar.has_value() && session.timevar.has_value();
     if (nin.dkraay != 0) {
-      if (!tsPanel) return ivreg2RefuseM15("invalid use of dkraay option - must use tsset panel data", 5);
+      if (!tsPanel) return ivreg2RefuseM15("dkraay() needs panel data with a panel and a time variable set", 5);
       if (!cluster.empty() && strutil::trim(cluster) != *session.timevar)
-        return ivreg2RefuseM15("invalid use of dkraay option - must cluster on " + *session.timevar +
-                                   " (or omit cluster option)",
+        return ivreg2RefuseM15("dkraay() clusters on the time variable " + *session.timevar +
+                                   "; leave out cluster() or name that variable in it",
                                198);
       cluster = *session.timevar;
     }
     if (nin.kiefer) {
-      if (!tsPanel) return ivreg2RefuseM15("invalid use of kiefer option - must use tsset panel data", 5);
-      if (robust) return ivreg2RefuseM15("incompatible options: kiefer and robust", 198);
+      if (!tsPanel) return ivreg2RefuseM15("kiefer needs panel data with a panel and a time variable set", 5);
+      if (robust) return ivreg2RefuseM15("kiefer cannot be combined with robust", 198);
       if (nin.kernel != "Truncated")
-        return ivreg2RefuseM15("incompatible options: kiefer and kernel(" + nin.kernel + ")", 198);
-      if (nin.bw != 0) return ivreg2RefuseM15("incompatible options: kiefer and bw", 198);
+        return ivreg2RefuseM15("kiefer cannot be combined with kernel(" + nin.kernel + ")", 198);
+      if (nin.bw != 0) return ivreg2RefuseM15("kiefer cannot be combined with bw()", 198);
     }
     if (!nin.kernel.empty() && !session.timevar.has_value())
       return ivreg2RefuseM15("time variable not set, use -tsset varname ...-", 111);
     if (!nin.kernel.empty() && nin.bw == 0 && !nin.kiefer)
-      return ivreg2RefuseM15("invalid bandwidth in option bw() - must be real > 0", 198);
+      return ivreg2RefuseM15("a kernel needs bw() with a positive number or auto", 198);
     if ((nin.est == "gmm2s" || nin.est == "cue")) {
       const IvParenResult ivp = parseIvParenSpelledM4(parsed.varlist, /*exogAfterParen=*/true);
       if (!ivp.errored && ivp.instruments.empty())
-        return ivreg2RefuseM15("option " + nin.est + " invalid: no excluded instruments specified", 102);
+        return ivreg2RefuseM15(nin.est + " needs at least one excluded instrument", 102);
     }
     nin.robust = robust;
     nin.small = small;
@@ -517,8 +517,8 @@ ojson runIvreg2(const eval::ParsedCommand& parsedIn, SessionState& session,
         nin.small = true;
         nin.noconstant = true;
       }
-      // residuals(name) / residuals2: acted on with absorb() only. Their checks come
-      // with ivreghdfe's parse, before anything is fitted: a named variable must be new
+      // residuals(name) / residuals2: acted on with absorb() only. They are checked
+      // with the other options, before anything is fitted: a named variable must be new
       // (r(110)), and residuals2 drops an existing _reghdfe_resid there. Nothing is
       // written until ivreg2's fit has been posted, so a refused fit leaves no residuals.
       IvreghdfeResidRequest residReq;
@@ -554,7 +554,7 @@ ojson runIvreg2(const eval::ParsedCommand& parsedIn, SessionState& session,
         }
       }
       hdfeResid = residReq;
-      // ivreg2's checks of the options read into hdfeOwn, in its parser's order
+      // the checks of the options read into hdfeOwn, in the order ivreg2 reports their errors
       auto own = [&hdfeOwn](const char* n) { return hdfeOwn.count(n) != 0; };
       auto ownArg = [&hdfeOwn](const char* n) {
         const auto it = hdfeOwn.find(n);
@@ -588,21 +588,23 @@ ojson runIvreg2(const eval::ParsedCommand& parsedIn, SessionState& session,
         const std::string set = std::string(tv) == "tvar" ? session.timevar.value_or(std::string())
                                                           : session.panelvar.value_or(std::string());
         if (toks[0] != set)
-          return ivreg2RefuseM15(std::string(tv) == "tvar" ? "invalid tvar() option - data already -tsset-"
-                                                           : "invalid ivar() option - data already -xtset-",
+          return ivreg2RefuseM15(set.empty() ? std::string(tv) + "() names " + toks[0] +
+                                                   ", but the data have no such variable set (tsset or xtset first)"
+                                             : std::string(tv) + "() must name the variable the data are already set by (" +
+                                                   set + ")",
                                  5);
       }
       if (own("sw")) {
         if (!nin.cluster.empty())
-          return ivreg2RefuseM15("Stock-Watson robust SEs not supported with -cluster- option", 198);
+          return ivreg2RefuseM15("sw cannot be combined with cluster()", 198);
         if (!nin.kernel.empty())
-          return ivreg2RefuseM15("Stock-Watson robust SEs not supported with -kernel- option", 198);
+          return ivreg2RefuseM15("sw cannot be combined with a kernel", 198);
         if (!session.panelvar.has_value())
-          return ivreg2RefuseM15("Must -xtset- or -tsset- data or specify -ivar- with -sw- option", 198);
+          return ivreg2RefuseM15("sw needs a panel variable: xtset or tsset the data, or give ivar()", 198);
       }
       if (own("b0")) {
         if (nin.est == "gmm2s" || nin.est == "cue" || nin.est == "liml" || own("wmatrix"))
-          return ivreg2RefuseM15("incompatible options: -b0- and " +
+          return ivreg2RefuseM15("b0() cannot be combined with " +
                                      std::string(nin.est == "gmm2s" ? "gmm2s" : nin.est == "cue" ? "cue"
                                                                     : nin.est == "liml" ? "liml" : "") +
                                      (own("wmatrix") ? " " + ownArg("wmatrix") : std::string()),
@@ -612,22 +614,21 @@ ojson runIvreg2(const eval::ParsedCommand& parsedIn, SessionState& session,
           std::snprintf(kb, sizeof(kb), "%g", nin.kclass);
           std::string ks = kb;
           if (ks.rfind("0.", 0) == 0) ks.erase(0, 1);  // Stata's .5
-          return ivreg2RefuseM15("incompatible options: -b0- and kclass(" + ks + ")", 198);
+          return ivreg2RefuseM15("b0() cannot be combined with kclass(" + ks + ")", 198);
         }
       }
-      if (own("psd0") && own("psda")) return ivreg2RefuseM15("cannot use psd0 and psda options together", 198);
+      if (own("psd0") && own("psda")) return ivreg2RefuseM15("psd0 and psda cannot be combined; choose one", 198);
       if (own("sw") && nin.wtype == "fweight")
-        return ivreg2RefuseM15("fweights currently not supported with -sw- option", 101);
+        return ivreg2RefuseM15("sw cannot be used with fweights", 101);
       // what is not computed here: Stock-Watson's variance, a supplied coefficient vector,
       // S or weighting matrix, and the psd adjustments of an S that may not be positive
       // semidefinite (a kernel or two-way clustered S; any other S is, and is unchanged)
       if (own("sw")) return notComputedHere("sw (Stock-Watson heteroskedastic-robust statistics)");
       if (own("b0")) return notComputedHere("b0()");
-      // a supplied S or W must be a matrix (ivreg2: "invalid matrix NAME in smatrix
-      // option", the rc of reading it, r(111))
+      // a supplied S or W must name an existing matrix, else r(111)
       for (const char* mo : {"smatrix", "wmatrix"})
         if (own(mo) && session.eval.findMatrix(ownArg(mo)) == nullptr)
-          return ivreg2RefuseM15("invalid matrix " + ownArg(mo) + " in " + mo + " option", 111);
+          return ivreg2RefuseM15(std::string(mo) + "(): no matrix named " + ownArg(mo), 111);
       if (own("smatrix")) return notComputedHere("smatrix()");
       if (own("wmatrix")) return notComputedHere("wmatrix()");
       if ((own("psd0") || own("psda")) && (!nin.kernel.empty() || nin.cluster.size() >= 2))
@@ -661,9 +662,9 @@ ojson runIvreg2(const eval::ParsedCommand& parsedIn, SessionState& session,
       else if (wt == "fw" || wt == "fweight") nin.wtype = "fweight";
       else if (wt == "iw" || wt == "iweight") nin.wtype = "iweight";
       if (nin.wtype == "fweight" && !nin.kernel.empty())
-        return ivreg2RefuseM15("fweights not allowed (data are -tsset-)", 101);
+        return ivreg2RefuseM15("fweights cannot be used with a kernel", 101);
       if (nin.wtype == "iweight" && (robust || !cluster.empty() || nin.est == "gmm2s" || !nin.kernel.empty()))
-        return ivreg2RefuseM15("iweights not allowed with robust or gmm", 101);
+        return ivreg2RefuseM15("iweights cannot be used with robust, cluster(), gmm2s or a kernel", 101);
       // savefirst's stored first-stage estimates come from the engine's fit, which runs
       // unweighted under fweight/iweight: ivreg2's own fit stores them again from its
       // weighted first stages (ivreg2_native.cpp); xtivreg2's panel re-store is not
@@ -685,7 +686,7 @@ ojson runIvreg2(const eval::ParsedCommand& parsedIn, SessionState& session,
     }
   }
   // A word's operator parentheses (`L(0/1).x`, `L.(x z)`, `c.a#c.(b)`) are spelled
-  // out here, as ivreg2's varlist expansion does; the shared engine path below takes
+  // out here, as ivreg2 expands them; the shared engine path below takes
   // plain words only.
   {
     const IvParenResult strict = parseIvParenM4(p.varlist, /*exogAfterParen=*/true);

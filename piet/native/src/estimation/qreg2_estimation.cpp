@@ -1812,7 +1812,7 @@ ojson runQreg2(const eval::ParsedCommand& parsed, SessionState& session) {
     block["depvar"] = depvar;
     block["n_obs"] = N;
     block["coeftable"] = e3::coeftableFromPosting(names, bPost, toMat(Vold), dfR);
-    // BUG-1999: `ereturn display` prints at c(level) (qreg2.ado takes no level())
+    // BUG-1999: `ereturn display` prints at c(level) (qreg2 takes no level())
     est_detail::limitsAtLevelM4(block["coeftable"], static_cast<double>(session.level),
                                 std::isfinite(dfR) && dfR > 0, dfR);
     postQregE(lm, block);
@@ -2064,7 +2064,7 @@ ojson runQreg2(const eval::ParsedCommand& parsed, SessionState& session) {
   block["depvar"] = depvar;
   block["n_obs"] = N;
   block["coeftable"] = e3::coeftableFromPosting(names, bPost, toMat(Vm), dfR);
-  // BUG-1999: qreg2.ado's `syntax` has no level() (refused above, as Stata does), and its
+  // BUG-1999: qreg2 takes no level() (refused above, as Stata does), and its
   // table is `ereturn display`'s, at c(level): `set level` sets the interval.
   est_detail::limitsAtLevelM4(block["coeftable"], static_cast<double>(session.level),
                               std::isfinite(dfR) && dfR > 0, dfR);

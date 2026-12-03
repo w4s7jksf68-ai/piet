@@ -60,7 +60,8 @@ parse `cobra nl` output need updating.
   and importance weights) and `xtivreg2, fd`. The display is ivreg2's own: the reduced-form and
   first-stage tables, the first-stage summary with the Stock-Yogo critical values, the identification
   statistics and the variable-list footers. Where ivreg2's own fit cannot be computed, PIET now refuses
-  instead of showing the engine's two-stage least-squares estimate.
+  instead of showing the engine's two-stage least-squares estimate. The error messages of this family
+  are PIET's own wording; the return codes are ivreg2's.
 - `ivreghdfe` runs on that fit with the absorbed effects partialled out of every column. It reads
   `absorb()` as `reghdfe` does (`i.a`, `a#b`, `name=a`, `savefe`, `replace`, any number of terms,
   unique prefixes of variable names) and serves `savefirst`, `residuals()`, `by:`, `noconstant`,
@@ -236,6 +237,10 @@ and 4 crashes, besides a handful of performance and tooling entries. Examples th
 - `compress` with no data in memory answers r(3) "no dataset in use". The bundled
   `pangram_tour.do` runs it that way near its top, so that demo script shows one error block; the
   three `fatalities_tour` scripts run clean. This has been so since A.1.0.
+- A perfectly separated `ivprobit` that runs to its iteration limit ends r(430) with Stata's log
+  likelihood on every platform, but where it stalls is decided by rounding: an x86-64 build can keep
+  the endogenous regressor's coefficient that Stata and the Apple-silicon build drop (`e(rank)` 6
+  instead of 5, a very large standard error instead of a blank).
 
 Stata's own example datasets (`sysuse auto` and others) are not bundled; PIET's own `fatalities` is.
 Some Stata commands and options remain unsupported, and the policy lists its own follow-ups.

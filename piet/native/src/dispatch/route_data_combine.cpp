@@ -850,7 +850,7 @@ bool route_data_combine(std::string& cmd,
           clear = clear || k == "clear";
           swf = swf || k == "swf";
         } else if (isSave && isAbbrev(k, "complevel", 4) && !v.isBool) {
-          // frame_save.ado: COMPlevel(numlist integer >=0 <10 max=1 min=1), so 12 is
+          // complevel() takes one integer from 0 to 9, so 12 is
           // r(125), 1.5 r(126), `a` r(121), `1 2` r(123); 05 and 5.0 are 5.
           if (auto e = zipio::complevelSpecError(v.strValue)) {
             blocks.push_back(ojson(eval::errorBlock("engine_error", e->message, std::nullopt,

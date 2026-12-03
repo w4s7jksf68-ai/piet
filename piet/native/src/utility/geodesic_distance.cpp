@@ -60,7 +60,7 @@ const piet::eval::OptVocab& kVocabGeodist = piet::eval::registerOptVocab(
 // (neighbors, miles, ellipsoid, a, f, ignoreself, radius, nearcount, genstub,
 // report, maxbases) and the version-2 set (wide, long, ops, within, limit).
 // `maxbases()` is kept by the package only so old do-files still parse; it
-// reads it nowhere, and neither does this handler.
+// has no effect there, and none in this handler.
 const piet::eval::OptVocab& kVocabGeonear = piet::eval::registerOptVocab(
     {"geonear"}, {{"neighbors", "nearcount", "miles", "ellipsoid", "genstub", "a", "f",
                    "ignoreself", "radius", "report", "maxbases", "wide", "long", "ops", "within",

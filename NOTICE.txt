@@ -25,10 +25,14 @@ packages.** The declared adoptions, each marked in the source file that carries
 it and reproduced with its licence in THIRD_PARTY_NOTICES.txt, are code derived
 from estout/esttab/estadd/eststo (MIT), coefplot (MIT), texsave (MIT), outreg2
 (GPL v3), mat2txt (GPL v3), acreg (GPL v3), qreg2 (GPL v3), ritest (GPL v3),
-lassopack (rlasso; GPL v3) and swindex (GPL v3). Every other estimator behind
+lassopack (rlasso; GPL v3) and swindex (GPL v3), and, for glevelsof's unsorted
+order, the SpookyHash routine that gtools bundles (BSD 3-Clause). Where a
+package's source was read to identify how a command behaves, the code written
+for PIET is PIET's own. Every other estimator behind
 these names is an independent implementation written for this project from
-published methods; results are not guaranteed to match the original package,
-and any difference is PIET's responsibility, not the original author's.
+published methods and each command's documented and observed behaviour; results
+are not guaranteed to match the original package, and any difference is PIET's
+responsibility, not the original author's.
 
 The names, and the authors who introduced them, are:
 

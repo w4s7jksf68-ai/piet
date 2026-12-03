@@ -1384,7 +1384,7 @@ void testBS096QualifierPolicyTable() {
         "tsset", "tssmooth", "unique", "winsor", "winsor2", "xi", "xtile",
         "compress", "datasignature", "format", "label", "labelbook", "notes", "recast",
         "renvarlab", "renvars", "splitvallabels", "labmask",
-        // m15 S12c: fasterxtile.ado declares no byable, so by: is Stata's r(190), as for
+        // m15 S12c: fasterxtile is not byable, so by: is Stata's r(190), as for
         // gquantiles, the command it wraps.
         "fasterxtile"};
     std::set<std::string> got;
@@ -1921,10 +1921,10 @@ void testBS046To048SetRegistry() {
                       "level() must be between 10 and 99.99 inclusive",
               "margins, level(5): r(198), level() must be between 10 and 99.99 inclusive");
       }
-      // xtivreg2 and qreg2 print their table at c(level) and nothing else: xtivreg2.ado's
-      // estimation syntax has no Level() (level() goes to the fit through `*`, and the
-      // table is ivreg2's replay, Level() default $S_level; banks 1be28616 and 7d7de3e0
-      // `fe level(90)` print [95% conf. interval]); qreg2.ado has no level() at all
+      // xtivreg2 and qreg2 print their table at c(level) and nothing else: xtivreg2's
+      // table takes no level() of its own (level() is passed on to the fit, and the
+      // table is ivreg2's replay at its default level, $S_level; banks 1be28616 and 7d7de3e0
+      // `fe level(90)` print [95% conf. interval]); qreg2 takes no level() at all
       // (r(198) "option level() not allowed") and prints with `ereturn display`.
       for (const char* cmd : {"xtivreg2 fatal unemp (beertax = spirits drinkage), fe",
                               "qreg2 fatal beertax"}) {

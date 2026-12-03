@@ -2,8 +2,14 @@
 // Copyright (C) 2026 M.K. Kim
 // ivreg2 / xtivreg2 computed in PIET (see ivreg2_native.h).
 //
-// Method, as ivreg2 4.1.12 defines it (its help file, its estimation code and the
-// truth bank's stored results):
+// The estimators and tests are those of ivreg2's help file and the papers it cites:
+// Baum, Schaffer and Stillman (2003, 2007), Kleibergen and Paap (2006), Sanderson and
+// Windmeijer (2016), Stock and Yogo (2005, the weak-identification critical values) and
+// Newey and West (1994, bw(auto)). How ivreg2 4.1.12 and ranktest carry them out (the
+// steps of each statistic, the order of the option checks, how duplicate and collinear
+// terms are cleaned up, what is stored when) was identified from their ado files, which
+// were read for that purpose, and is pinned to the stored results of a bank of Stata
+// runs. The code and its names are this project's own. The method:
 //  * weights: aweight/pweight rescaled by wf = N/sum(w) so they sum to the row count
 //    N; fweight/iweight unscaled, N = sum(w). Every cross product carries wf*w.
 //  * estimators on Q = (cross product)/N: IV/2SLS b = (QXZ QZZ^-1 QZX)^-1 QXZ QZZ^-1 QZy;
@@ -93,8 +99,8 @@ Mat addm(Mat A, const Mat& B, double s = 1.0) {
   return A;
 }
 // A' diag(w) B over the rows of the N-row data matrices A and B, accumulated in
-// double-double (each product exact by fma, each sum by two-sum) as ivreg2's
-// quad-precision cross products are
+// double-double (each product exact by fma, each sum by two-sum): quad precision in
+// effect
 struct DD {
   double hi = 0, lo = 0;
   void add(double x) {
@@ -570,20 +576,21 @@ FitOut fitIvreg2(const Design& d, const EstSpec& es, const VceSpec& vs) {
   // overidentified: rank(Z'Z) > rank(X'X), as ivreg2 counts it (a regressor the absorbed
   // effects annihilate leaves X'X rank-deficient and the model overidentified: bank
   // 073412864 `ivreghdfe fatal unemp (x=spirits), absorb(sid)` with x = sid, J 7.754)
-  const bool overid = rankOf(QZZ) > rankOf(QXX);
+  const bool overIdentified = rankOf(QZZ) > rankOf(QXX);
   auto finish = [&](const std::vector<double>& b) {
     f.b = b;
     f.e = resid(d, b);
     f.rss = wss(f.e, d.c);
     f.sigmasq = f.rss / (N - es.dofminus);
   };
-  auto egmm = [&](const Mat& S, std::vector<double>& b, Mat& V) {
-    const Mat aux1 = solve(S, tr(QXZ));
-    Mat aux3 = mm(QXZ, aux1);
-    symmetrize(aux3);
-    const Mat bb = solve(aux3, mm(QXZ, solve(S, QZy)));
+  // efficient GMM with weight S^-1: b = (QXZ S^-1 QZX)^-1 QXZ S^-1 QZy, V = (QXZ S^-1 QZX)^-1 / N
+  auto efficientGmm = [&](const Mat& S, std::vector<double>& b, Mat& V) {
+    const Mat sInvZX = solve(S, tr(QXZ));
+    Mat xsx = mm(QXZ, sInvZX);
+    symmetrize(xsx);
+    const Mat bb = solve(xsx, mm(QXZ, solve(S, QZy)));
     b = col0(bb);
-    V = scale(inv(aux3), 1.0 / N);
+    V = scale(inv(xsx), 1.0 / N);
   };
   if (es.est == "liml" || es.est == "kclass") {
     // [y X1], its projection residual on Z and on the included exogenous X2
@@ -630,13 +637,14 @@ FitOut fitIvreg2(const Design& d, const EstSpec& es, const VceSpec& vs) {
     } else {
       k = lambda;
     }
-    const Mat aux3 = solve(QZZ, tr(QXZ));
-    Mat QXhXh = addm(scale(QXX, 1 - k), mm(QXZ, aux3), k);
-    symmetrize(QXhXh);
-    const Mat aux4 = solve(QZZ, QZy);
-    const Mat aux5 = solve(QXhXh, QXZ);
-    const Mat aux6 = solve(QXhXh, QXy);
-    const Mat bb = addm(scale(aux6, 1 - k), mm(aux5, aux4), k);
+    // pzx = QZZ^-1 QZX (X on Z); xkx = (1-k) QXX + k QXZ pzx
+    const Mat pzx = solve(QZZ, tr(QXZ));
+    Mat xkx = addm(scale(QXX, 1 - k), mm(QXZ, pzx), k);
+    symmetrize(xkx);
+    const Mat pzy = solve(QZZ, QZy);
+    const Mat xkxInvXZ = solve(xkx, QXZ);
+    const Mat xkxInvXy = solve(xkx, QXy);
+    const Mat bb = addm(scale(xkxInvXy, 1 - k), mm(xkxInvXZ, pzy), k);
     finish(col0(bb));
     f.lambda = lambda;
     f.k = k;
@@ -644,27 +652,28 @@ FitOut fitIvreg2(const Design& d, const EstSpec& es, const VceSpec& vs) {
     f.S = omega(colv(f.e), d.Z, d.c, d.fw, N, es.dofminus, vs);
     if (!vs.nonIid()) {
       if (!es.coviv) {
-        f.V = scale(inv(QXhXh), f.sigmasq / N);
+        f.V = scale(inv(xkx), f.sigmasq / N);
       } else {
-        Mat a7 = mm(QXZ, aux3);
-        symmetrize(a7);
-        f.V = scale(inv(a7), f.sigmasq / N);
+        Mat xpx = mm(QXZ, pzx);
+        symmetrize(xpx);
+        f.V = scale(inv(xpx), f.sigmasq / N);
       }
-      f.j = overid ? jstat(d, f.e, f.S) : 0.0;
+      f.j = overIdentified ? jstat(d, f.e, f.S) : 0.0;
     } else {
+      // the sandwich of the estimator's weights on the moments around S
       if (!es.coviv) {
-        const Mat aux9 = solve(QZZ, tr(aux5));
-        f.V = scale(mm(tr(aux9), mm(f.S, aux9)), 1.0 / N);
+        const Mat momentWeights = solve(QZZ, tr(xkxInvXZ));
+        f.V = scale(mm(tr(momentWeights), mm(f.S, momentWeights)), 1.0 / N);
       } else {
-        Mat a10 = mm(QXZ, aux3);
-        symmetrize(a10);
-        const Mat aux11 = solve(a10, tr(aux3));
-        f.V = scale(mm(aux11, mm(f.S, tr(aux11))), 1.0 / N);
+        Mat xpx = mm(QXZ, pzx);
+        symmetrize(xpx);
+        const Mat ivWeights = solve(xpx, tr(pzx));
+        f.V = scale(mm(ivWeights, mm(f.S, tr(ivWeights))), 1.0 / N);
       }
-      if (overid) {
+      if (overIdentified) {
         std::vector<double> b2;
         Mat V2;
-        egmm(f.S, b2, V2);
+        efficientGmm(f.S, b2, V2);
         f.j = jstat(d, resid(d, b2), f.S);
       } else {
         f.j = 0;
@@ -679,28 +688,29 @@ FitOut fitIvreg2(const Design& d, const EstSpec& es, const VceSpec& vs) {
     // efficient GMM on a supplied S
     std::vector<double> b;
     Mat V;
-    egmm(*es.smatrix, b, V);
+    efficientGmm(*es.smatrix, b, V);
     finish(b);
     f.S = *es.smatrix;
     f.W = inv(f.S);
     f.V = V;
-    f.j = overid ? jstat(d, f.e, f.S) : 0.0;
+    f.j = overIdentified ? jstat(d, f.e, f.S) : 0.0;
     f.rankS = static_cast<double>(L - diag0cnt(f.W));
     f.rankV = static_cast<double>(K - diag0cnt(f.V));
     return f;
   }
   // IV (OLS when X = Z)
-  const Mat aux1 = solve(QZZ, tr(QXZ));
-  Mat aux3 = mm(QXZ, aux1);
-  symmetrize(aux3);
-  const Mat biv = solve(aux3, mm(QXZ, solve(QZZ, QZy)));
-  finish(col0(biv));
-  const bool effic1s = !vs.nonIid() && es.est == "iv";
-  if (effic1s) {
+  const Mat pzx = solve(QZZ, tr(QXZ));
+  Mat xpx = mm(QXZ, pzx);
+  symmetrize(xpx);
+  const Mat ivCoef = solve(xpx, mm(QXZ, solve(QZZ, QZy)));
+  finish(col0(ivCoef));
+  // 2SLS is the efficient GMM estimator when the errors are i.i.d.
+  const bool efficientIv = !vs.nonIid() && es.est == "iv";
+  if (efficientIv) {
     f.S = scale(QZZ, f.sigmasq);
     f.W = scale(QZZinv, 1.0 / f.sigmasq);
-    f.V = scale(inv(aux3), f.sigmasq / N);
-    f.j = overid ? jstat(d, f.e, f.S) : 0.0;
+    f.V = scale(inv(xpx), f.sigmasq / N);
+    f.j = overIdentified ? jstat(d, f.e, f.S) : 0.0;
     f.rankS = static_cast<double>(L - diag0cnt(QZZinv));
     f.rankV = static_cast<double>(K - diag0cnt(f.V));
     return f;
@@ -709,15 +719,15 @@ FitOut fitIvreg2(const Design& d, const EstSpec& es, const VceSpec& vs) {
   f.S = omega(colv(f.e), d.Z, d.c, d.fw, N, es.dofminus, vs);
   if (es.est == "iv") {
     // inefficient IV: the sandwich around S
-    const Mat aux5 = mm(inv(aux3), mm(QXZ, QZZinv));
-    f.V = scale(mm(aux5, mm(f.S, tr(aux5))), 1.0 / N);
+    const Mat ivWeights = mm(inv(xpx), mm(QXZ, QZZinv));
+    f.V = scale(mm(ivWeights, mm(f.S, tr(ivWeights))), 1.0 / N);
     symmetrize(f.V);
     f.rankV = static_cast<double>(rankOf(f.V));
     f.rankS = static_cast<double>(rankOf(f.S));
-    if (overid) {
+    if (overIdentified) {
       std::vector<double> b2;
       Mat V2;
-      egmm(f.S, b2, V2);
+      efficientGmm(f.S, b2, V2);
       f.j = jstat(d, resid(d, b2), f.S);
     } else {
       f.j = 0;
@@ -733,13 +743,13 @@ FitOut fitIvreg2(const Design& d, const EstSpec& es, const VceSpec& vs) {
   }
   std::vector<double> b;
   Mat V;
-  egmm(f.S, b, V);
+  efficientGmm(f.S, b, V);
   finish(b);
   f.W = Wg;
   f.V = V;
   f.rankS = static_cast<double>(rS);
   f.rankV = static_cast<double>(K - diag0cnt(V));
-  f.j = overid ? jstat(d, f.e, f.S) : 0.0;
+  f.j = overIdentified ? jstat(d, f.e, f.S) : 0.0;
   if (es.est != "cue") return f;
   // CUE: minimise J(b) = N gbar(b)' S(b)^-1 gbar(b), S re-estimated at each b;
   // Newton steps on a numerical gradient and Hessian from the two-step estimate
@@ -866,7 +876,7 @@ FitOut fitIvreg2(const Design& d, const EstSpec& es, const VceSpec& vs) {
   f.W = inv(f.S);
   Mat V2;
   std::vector<double> bdummy;
-  egmm(f.S, bdummy, V2);
+  efficientGmm(f.S, bdummy, V2);
   f.V = V2;
   f.j = jstat(d, f.e, f.S);
   f.rankS = static_cast<double>(L - diag0cnt(f.W));
@@ -874,15 +884,88 @@ FitOut fitIvreg2(const Design& d, const EstSpec& es, const VceSpec& vs) {
   return f;
 }
 
-// ── rank tests (ranktest 2.0.04's statistics used by ivreg2) ─────────────────
+// ── rank tests: Anderson / Cragg-Donald and Kleibergen-Paap (2006) ───────────
 struct RankOut {
   bool ok = false;
   double chi2 = kNaN;
   std::vector<double> ccorr;  // descending
 };
+// A second-moment matrix Q = L L' (Cholesky) with (L')^-1: multiplying the
+// coefficients of Y on Z by Lz' on the left and (Ly')^-1 on the right gives the matrix
+// whose singular values are the canonical correlations (Kleibergen and Paap 2006, sec. 2).
+struct Whitened {
+  Mat root;      // L
+  Mat rootInvT;  // (L')^-1
+};
+bool whiten(const Mat& Q, Whitened& w) {
+  if (!chol(Q, w.root)) return false;
+  w.rootInvT = luinv(tr(w.root));
+  return !w.rootInvT.empty();
+}
+// Under i.i.d. errors the statistic is N times a sum over the squared canonical
+// correlations r (smallest first): r, or r / (1 - r) for the Wald form; the smallest
+// one alone for the test of rank K1-1, all of them for the test of rank 0.
+double eigenRankSum(const std::vector<double>& s, bool full, bool wald) {
+  std::vector<double> ev(s.size());
+  for (size_t k = 0; k < s.size(); ++k) ev[k] = s[k] * s[k];
+  std::sort(ev.begin(), ev.end());
+  double sum = 0;
+  if (full) {
+    sum = wald ? ev.front() / (1 - ev.front()) : ev.front();
+  } else {
+    for (double v : ev) sum += wald ? v / (1 - v) : v;
+  }
+  return sum;
+}
+// The test of rank 0 under a robust variance: N gbar' momentVar^-1 gbar with
+// gbar = vec(Z'Y)/N.
+double rankZeroStat(const Mat& Y, const Mat& Z, const std::vector<double>& c, double N,
+                    const Mat& momentVar) {
+  const size_t n = Y.size(), K1 = nc(Y), L1 = nc(Z);
+  std::vector<double> gb(K1 * L1, 0.0);
+  for (size_t i = 0; i < n; ++i)
+    for (size_t a = 0; a < K1; ++a)
+      for (size_t l = 0; l < L1; ++l) gb[a * L1 + l] += c[i] * Y[i][a] * Z[i][l] / N;
+  const Mat g = colv(gb);
+  return mm(tr(g), mm(inv(momentVar), g))[0][0] * N;
+}
+// The Kleibergen-Paap rk statistic of rank K1-1 under a robust variance. With the SVD
+// Theta = U S V' split after its first K1-1 columns, the paper's A_q and B_q project
+// Theta on the directions of its smallest singular value; the statistic is
+// N lambda' Omega^-1 lambda with lambda = (B_q kron A_q') vec(Theta) and Omega its
+// variance, from the variance of the moments transformed as Theta is. NaN when a block
+// of U or V cannot be inverted.
+double kpLastRankStat(const Mat& theta, const Mat& U, const Mat& Vsv, const Whitened& wy,
+                      const Whitened& wz, const Mat& momentVar, double N) {
+  const size_t K1 = nc(theta), L1 = theta.size(), kk = K1 - 1;
+  const Mat whitenKron = kron(tr(wy.rootInvT), tr(wz.rootInvT));
+  Mat thetaVar = mm(whitenKron, mm(momentVar, tr(whitenKron)));
+  symmetrize(thetaVar);
+  const Mat uTop = sub(U, 0, kk, kk, L1), uBottom = sub(U, kk, L1, kk, L1);
+  const Mat vTop = sub(Vsv, 0, kk, kk, K1), vBottom = sub(Vsv, kk, K1, kk, K1);
+  Mat uu = mm(uBottom, tr(uBottom)), vv = mm(vBottom, tr(vBottom));
+  const Mat uRoot = powsym(uu, 0.5), vRoot = powsym(vv, 0.5);
+  const Mat uBottomInv = luinv(uBottom), vBottomInvT = luinv(tr(vBottom));
+  if (uBottomInv.empty() || vBottomInvT.empty()) return kNaN;
+  Mat uRight = zeros(L1, L1 - kk), vRight = zeros(K1, K1 - kk);
+  for (size_t i = 0; i < kk; ++i) uRight[i] = uTop[i];
+  for (size_t i = kk; i < L1; ++i) uRight[i] = uBottom[i - kk];
+  for (size_t i = 0; i < kk; ++i) vRight[i] = vTop[i];
+  for (size_t i = kk; i < K1; ++i) vRight[i] = vBottom[i - kk];
+  const Mat aPerp = mm(uRight, mm(uBottomInv, uRoot));
+  const Mat bPerp = mm(vRoot, mm(vBottomInvT, tr(vRight)));
+  const Mat proj = kron(bPerp, tr(aPerp));
+  std::vector<double> vecTheta(L1 * K1);
+  for (size_t a = 0; a < K1; ++a)
+    for (size_t l = 0; l < L1; ++l) vecTheta[a * L1 + l] = theta[l][a];
+  const Mat lambdaQ = mm(proj, colv(vecTheta));
+  Mat lambdaQVar = mm(proj, mm(thetaVar, tr(proj)));
+  symmetrize(lambdaQVar);
+  return mm(tr(lambdaQ), mm(inv(lambdaQVar), lambdaQ))[0][0] * N;
+}
 // Y (N x K1) and Z (N x L1, L1 >= K1), the columns of P (and the constant when
 // `cons`) partialled out. `full`: the test of rank K1-1 (else rank 0).
-// `wald`: residual-based variance. The statistic is N-normalised as ranktest's.
+// `wald`: residual-based variance. The statistic is normalised by N.
 RankOut rankTest(Mat Y, Mat Z, const Mat& P, bool cons, const std::vector<double>& c, bool fw,
                  double N, const VceSpec& vs, bool full, bool wald) {
   RankOut r;
@@ -922,74 +1005,28 @@ RankOut rankTest(Mat Y, Mat Z, const Mat& P, bool cons, const std::vector<double
   partialOut(Z);
   const Mat Qyy = scale(wcross(Y, c, Y), 1.0 / N), Qzz = scale(wcross(Z, c, Z), 1.0 / N);
   const Mat Qzy = scale(wcross(Z, c, Y), 1.0 / N);
-  const Mat pihat = solve(Qzz, Qzy);
-  Mat rQyy, rQzz;
-  if (!chol(Qyy, rQyy) || !chol(Qzz, rQzz)) return r;
-  const Mat irQyy = luinv(tr(rQyy)), irQzz = luinv(tr(rQzz));
-  if (irQyy.empty() || irQzz.empty()) return r;
-  const Mat that = mm(tr(rQzz), mm(pihat, irQyy));
-  Mat U, Vv;
+  const Mat coefZY = solve(Qzz, Qzy);  // Y on Z
+  Whitened wy, wz;
+  if (!whiten(Qyy, wy) || !whiten(Qzz, wz)) return r;
+  const Mat theta = mm(tr(wz.root), mm(coefZY, wy.rootInvT));
+  Mat U, Vsv;
   std::vector<double> s;
-  if (!fullsvd(that, U, s, Vv)) return r;
+  if (!fullsvd(theta, U, s, Vsv)) return r;
   r.ccorr = s;
   if (!vs.nonIid()) {
-    std::vector<double> ev(s.size());
-    for (size_t k = 0; k < s.size(); ++k) ev[k] = s[k] * s[k];
-    std::sort(ev.begin(), ev.end());
-    double sum = 0;
-    if (full) {
-      sum = wald ? ev.front() / (1 - ev.front()) : ev.front();
-    } else {
-      for (double v : ev) sum += wald ? v / (1 - v) : v;
+    r.chi2 = N * eigenRankSum(s, full, wald);
+  } else {
+    // the variance of the moments from Y itself (LM) or from Y's residuals on Z (Wald)
+    Mat resid = Y;
+    if (wald) {
+      const Mat fit = mm(Z, coefZY);
+      for (size_t i = 0; i < n; ++i)
+        for (size_t k = 0; k < K1; ++k) resid[i][k] -= fit[i][k];
     }
-    r.chi2 = N * sum;
-    r.ok = std::isfinite(r.chi2);
-    return r;
+    const Mat momentVar = omega(resid, Z, c, fw, N, 0.0, vs);
+    r.chi2 = !full || K1 == 1 ? rankZeroStat(Y, Z, c, N, momentVar)
+                              : kpLastRankStat(theta, U, Vsv, wy, wz, momentVar, N);
   }
-  Mat vhat = Y;
-  if (wald) {
-    const Mat fit = mm(Z, pihat);
-    for (size_t i = 0; i < n; ++i)
-      for (size_t k = 0; k < K1; ++k) vhat[i][k] -= fit[i][k];
-  }
-  const Mat shat0 = omega(vhat, Z, c, fw, N, 0.0, vs);
-  if (!full || K1 == 1) {
-    // the test of rank 0: N gbar' shat0^-1 gbar, gbar = vec(Z'Y)/N
-    std::vector<double> gb(K1 * L1, 0.0);
-    for (size_t i = 0; i < n; ++i)
-      for (size_t a = 0; a < K1; ++a)
-        for (size_t l = 0; l < L1; ++l) gb[a * L1 + l] += c[i] * Y[i][a] * Z[i][l] / N;
-    const Mat g = colv(gb);
-    r.chi2 = mm(tr(g), mm(inv(shat0), g))[0][0] * N;
-    r.ok = std::isfinite(r.chi2);
-    return r;
-  }
-  // the test of rank K1-1 by the Kleibergen-Paap SVD
-  const size_t kk = K1 - 1;
-  const Mat kpvarL = kron(tr(irQyy), tr(irQzz));
-  Mat kpvar = mm(kpvarL, mm(shat0, tr(kpvarL)));
-  symmetrize(kpvar);
-  const Mat u12 = sub(U, 0, kk, kk, L1), u22 = sub(U, kk, L1, kk, L1);
-  const Mat v12 = sub(Vv, 0, kk, kk, K1), v22 = sub(Vv, kk, K1, kk, K1);
-  Mat uu = mm(u22, tr(u22)), vv = mm(v22, tr(v22));
-  const Mat u22h = powsym(uu, 0.5), v22h = powsym(vv, 0.5);
-  const Mat iu22 = luinv(u22), iv22t = luinv(tr(v22));
-  if (iu22.empty() || iv22t.empty()) return r;
-  Mat ustack = zeros(L1, L1 - kk), vstack = zeros(K1, K1 - kk);
-  for (size_t i = 0; i < kk; ++i) ustack[i] = u12[i];
-  for (size_t i = kk; i < L1; ++i) ustack[i] = u22[i - kk];
-  for (size_t i = 0; i < kk; ++i) vstack[i] = v12[i];
-  for (size_t i = kk; i < K1; ++i) vstack[i] = v22[i - kk];
-  const Mat aq = mm(ustack, mm(iu22, u22h));
-  const Mat bq = mm(v22h, mm(iv22t, tr(vstack)));
-  const Mat kr = kron(bq, tr(aq));
-  std::vector<double> vt(L1 * K1);
-  for (size_t a = 0; a < K1; ++a)
-    for (size_t l = 0; l < L1; ++l) vt[a * L1 + l] = that[l][a];
-  const Mat lab = mm(kr, colv(vt));
-  Mat vlab = mm(kr, mm(kpvar, tr(kr)));
-  symmetrize(vlab);
-  r.chi2 = mm(tr(lab), mm(inv(vlab), lab))[0][0] * N;
   r.ok = std::isfinite(r.chi2);
   return r;
 }
@@ -1154,7 +1191,7 @@ bool sampleColumn(Frame& fr, const std::string& nm, std::vector<double>& out) {
   return true;
 }
 
-// A term ivreg2 does not estimate (_ms_parse_parts' r(omit)): an omitted mark on any
+// A term the fit does not estimate (one Stata reads as omitted): an omitted mark on any
 // atom, a lone factor level at its base, or an interaction whose atoms are all
 // factor levels at their base. An interaction cell with a base atom and another atom
 // off its base (or continuous) is estimated (bank 177f2363 `fvexpand i.foreign#c.mpg`:
@@ -1526,7 +1563,7 @@ std::vector<std::string> interList(const std::vector<std::string>& a, const std:
   return o;
 }
 
-// ivreg2's collinearity sweep of a list (its _rmcollright): the cross products of the
+// The collinearity sweep of a list: the cross products of the
 // columns (weighted by the normalised weights, centred when the equation has a
 // constant) swept in list order; a column whose pivot drops is collinear with the
 // columns before it. Returns the positions newly found collinear (a term already
@@ -1534,8 +1571,8 @@ std::vector<std::string> interList(const std::vector<std::string>& a, const std:
 // the sweep drops every column of a list that holds one (bank 45f5a010 `ivreg2 price
 // make (mpg = length turn)`: collin `mpg make length turn`). `bad`: a column could
 // not be read.
-// `within` (xtivreg2, fe): the columns are swept as ivreg2 receives them, less their
-// panel means and with no constant.
+// `within` (xtivreg2, fe): the columns are swept after the within transformation, less
+// their panel means and with no constant.
 std::vector<size_t> collinearNew(Frame& fr, const std::vector<std::string>& names,
                                  const std::vector<double>& c, bool cons, bool within, bool& bad) {
   bad = false;
@@ -1669,31 +1706,32 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
   std::vector<double> c(n);
   for (size_t i = 0; i < n; ++i) c[i] = wf * w[i];
 
-  // The variable lists as ivreg2 builds them: each list fvexpanded over the sample
-  // (base levels marked `b`) and its terms named as in the regressor and instrument
-  // lists ("a" lists, duplicates kept); the "0" lists without duplicates (an included
-  // instrument wins over the same term listed as endogenous or excluded) and with
-  // collinear terms marked omitted (an endogenous regressor collinear with the
-  // instruments reclassified as exogenous); the "1" lists without base and omitted
-  // terms.
+  // Each variable list in three stages. `...Typed`: fvexpanded over the sample (base
+  // levels marked `b`), its terms named as in the regressor and instrument lists,
+  // duplicates kept. `...Kept`: duplicates removed (a term listed in two roles keeps the
+  // higher-ranked one) and collinear terms marked omitted (an endogenous regressor
+  // collinear with the instruments moves to the included instruments). `...Used`: the
+  // terms the fit estimates, without base and omitted terms. These stages are what
+  // e(instd), e(instd0) and e(instd1) (and the inexog/exexog/insts families) report.
   auto expErr = [&](const ExpStatus& s) -> std::optional<ojson> {
     if (s.code == 2)
       return ojson(eval::errorBlock("engine_error", s.msg, std::nullopt, std::nullopt, std::nullopt,
                                     "r(" + std::to_string(s.rc) + ")"));
     return refuse(s.msg);
   };
-  std::vector<std::string> lhs0, endoA, inexogA, exexogA, partialA, orthogA, endogtA, redA;
+  std::vector<std::string> depTerms, endogTyped, inexogTyped, exexogTyped, partialTyped, orthogTyped,
+      endogTestTyped, redundTyped;
   {
-    ExpStatus s = expandList(fr, {in.depvar}, lhs0);
+    ExpStatus s = expandList(fr, {in.depvar}, depTerms);
     if (s.code != 0) return expErr(s);
-    if (lhs0.size() != 1)
+    if (depTerms.size() != 1)
       return ojson(eval::errorBlock("syntax_error",
-                                    "multiple dependent variables specified: " + joinS(lhs0),
+                                    "one dependent variable is allowed; the model names " + joinS(depTerms),
                                     std::nullopt, std::nullopt, std::nullopt, "r(198)"));
     const std::pair<const std::vector<std::string>*, std::vector<std::string>*> lists[] = {
-        {&in.endog, &endoA},     {&in.exog, &inexogA},         {&in.exexog, &exexogA},
-        {&in.partial, &partialA}, {&in.orthog, &orthogA},      {&in.endogtest, &endogtA},
-        {&in.redundant, &redA}};
+        {&in.endog, &endogTyped},       {&in.exog, &inexogTyped},     {&in.exexog, &exexogTyped},
+        {&in.partial, &partialTyped},   {&in.orthog, &orthogTyped},   {&in.endogtest, &endogTestTyped},
+        {&in.redundant, &redundTyped}};
     // the regressors (endogenous and included exogenous) are one list to fvexpand, the
     // excluded instruments another
     std::vector<std::string> rhsToks = in.endog;
@@ -1706,30 +1744,38 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     // one set of names: a term takes the marks it carries in the regressor list
     // (endogenous then included exogenous), else in the excluded instruments
     std::map<std::string, std::string> dict;
-    for (const auto* l : {&endoA, &inexogA, &exexogA})
+    for (const auto* l : {&endogTyped, &inexogTyped, &exexogTyped})
       for (const auto& x : *l) dict.emplace(stripTerm(x), x);
-    for (auto* l : {&endoA, &inexogA, &exexogA, &partialA, &orthogA, &endogtA, &redA})
+    for (auto* l : {&endogTyped, &inexogTyped, &exexogTyped, &partialTyped, &orthogTyped, &endogTestTyped,
+                    &redundTyped})
       for (auto& x : *l) {
         const auto it = dict.find(stripTerm(x));
         if (it != dict.end()) x = it->second;
       }
   }
-  // duplicates
-  std::vector<std::string> endo0 = uniqList(endoA), inexog0 = uniqList(inexogA),
-                           exexog0 = uniqList(exexogA), partial0 = uniqList(partialA),
-                           orthog0 = uniqList(orthogA), endogt0 = uniqList(endogtA), red0 = uniqList(redA);
-  std::vector<std::string> dups;
+  // Duplicates. Each list keeps a repeated term once. A term in two roles stays in the
+  // higher-ranked one: included instruments over endogenous regressors over excluded
+  // instruments. e(dups) lists every repeat once, in the order found: the repeats within
+  // the endogenous, excluded and included lists, then the terms taken out of a
+  // lower-ranked list.
+  std::vector<std::string> endogKept = uniqList(endogTyped), inexogKept = uniqList(inexogTyped),
+                           exexogKept = uniqList(exexogTyped), partialKept = uniqList(partialTyped),
+                           orthogKept = uniqList(orthogTyped), endogTestKept = uniqList(endogTestTyped),
+                           redundKept = uniqList(redundTyped);
+  std::vector<std::string> dupTerms;
   {
-    const auto dupsen1 = dupsOf(endoA), dupsex1 = dupsOf(exexogA), dupsin1 = dupsOf(inexogA);
-    const auto dupsen2 = interList(endo0, inexog0);
-    endo0 = minusList(endo0, inexog0);
-    const auto dupsex2 = interList(exexog0, inexog0);
-    exexog0 = minusList(exexog0, inexog0);
-    const auto dupsex3 = interList(exexog0, endo0);
-    exexog0 = minusList(exexog0, endo0);
-    for (const auto* l : {&dupsen1, &dupsex1, &dupsin1, &dupsen2, &dupsex2, &dupsex3})
-      for (const auto& x : *l) dups.push_back(x);
-    dups = uniqList(dups);
+    auto note = [&dupTerms](const std::vector<std::string>& v) {
+      dupTerms.insert(dupTerms.end(), v.begin(), v.end());
+    };
+    for (const auto* typed : {&endogTyped, &exexogTyped, &inexogTyped}) note(dupsOf(*typed));
+    // (the lower-ranked list, the list it yields to), settled in this order
+    const std::pair<std::vector<std::string>*, const std::vector<std::string>*> yields[] = {
+        {&endogKept, &inexogKept}, {&exexogKept, &inexogKept}, {&exexogKept, &endogKept}};
+    for (const auto& [lower, higher] : yields) {
+      note(interList(*lower, *higher));
+      *lower = minusList(*lower, *higher);
+    }
+    dupTerms = uniqList(dupTerms);
   }
   // collinearities (not under nocollin)
   std::vector<std::string> collin, ecollin;
@@ -1746,86 +1792,82 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
       }
       return found;
     };
-    if (endo0.empty()) {
-      std::vector<std::string> all = inexog0;
-      for (const auto& x : exexog0) all.push_back(x);
+    if (endogKept.empty()) {
+      std::vector<std::string> all = inexogKept;
+      for (const auto& x : exexogKept) all.push_back(x);
       for (const auto& x : sweep(all)) collin.push_back(x);
       if (bad) return refuse("a regressor or instrument cannot be read over the sample");
-      inexog0.assign(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(inexog0.size()));
-      exexog0.assign(all.begin() + static_cast<std::ptrdiff_t>(inexog0.size()), all.end());
+      inexogKept.assign(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(inexogKept.size()));
+      exexogKept.assign(all.begin() + static_cast<std::ptrdiff_t>(inexogKept.size()), all.end());
     } else {
       // intra-endogenous collinearities first
-      for (const auto& x : sweep(endo0)) collin.push_back(x);
+      for (const auto& x : sweep(endogKept)) collin.push_back(x);
       if (bad) return refuse("a regressor cannot be read over the sample");
       auto joined = [&]() {
-        std::vector<std::string> all = inexog0;
-        for (const auto& x : exexog0) all.push_back(x);
-        for (const auto& x : endo0) all.push_back(x);
+        std::vector<std::string> all = inexogKept;
+        for (const auto& x : exexogKept) all.push_back(x);
+        for (const auto& x : endogKept) all.push_back(x);
         return all;
       };
       std::vector<std::string> all = joined();
       std::vector<std::string> found = sweep(all);
       if (bad) return refuse("a regressor or instrument cannot be read over the sample");
       if (!found.empty()) {
-        ecollin = minusList(minusList(found, inexog0), exexog0);
+        ecollin = minusList(minusList(found, inexogKept), exexogKept);
         if (!ecollin.empty()) {
-          endo0 = minusList(endo0, ecollin);
+          endogKept = minusList(endogKept, ecollin);
           std::vector<std::string> ni = ecollin;
-          for (const auto& x : inexog0) ni.push_back(x);
-          inexog0 = ni;
+          for (const auto& x : inexogKept) ni.push_back(x);
+          inexogKept = ni;
           all = joined();
           found = sweep(all);
           if (bad) return refuse("a regressor or instrument cannot be read over the sample");
         }
         for (const auto& x : found) collin.push_back(x);
-        const size_t ni = inexog0.size(), ne = exexog0.size();
-        inexog0.assign(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(ni));
-        exexog0.assign(all.begin() + static_cast<std::ptrdiff_t>(ni),
+        const size_t ni = inexogKept.size(), ne = exexogKept.size();
+        inexogKept.assign(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(ni));
+        exexogKept.assign(all.begin() + static_cast<std::ptrdiff_t>(ni),
                        all.begin() + static_cast<std::ptrdiff_t>(ni + ne));
       }
     }
   }
   // partial() takes the included instruments' marks
-  for (auto& x : partial0)
-    for (const auto& y : inexog0)
+  for (auto& x : partialKept)
+    for (const auto& y : inexogKept)
       if (stripTerm(x) == stripTerm(y)) x = y;
-  std::vector<std::string> endo1 = drop0(endo0), inexog1 = drop0(inexog0), exexog1 = drop0(exexog0),
-                           partial1 = drop0(partial0), orthog1 = drop0(orthog0),
-                           endogt1 = drop0(endogt0), red1 = drop0(red0);
-  // option lists must name variables of the model (ivreg2's checks)
+  std::vector<std::string> endogUsed = drop0(endogKept), inexogUsed = drop0(inexogKept),
+                           exexogUsed = drop0(exexogKept), partialUsed = drop0(partialKept),
+                           orthogUsed = drop0(orthogKept), endogTestUsed = drop0(endogTestKept),
+                           redundUsed = drop0(redundKept);
   auto inList = [](const std::vector<std::string>& v, const std::string& x) {
     return std::find(v.begin(), v.end(), x) != v.end();
   };
-  for (const auto& x : orthog1)
-    if (!inList(inexog1, x) && !inList(exexog1, x))
-      return ojson(eval::errorBlock("syntax_error",
-                                    "Error: " + x + " listed in orthog() but does not appear as exogenous.",
-                                    std::nullopt, std::nullopt, std::nullopt, "r(198)"));
-  for (const auto& x : endogt1)
-    if (!inList(endo1, x))
-      return ojson(eval::errorBlock("syntax_error",
-                                    "Error: " + x + " listed in endog() but does not appear as endogenous.",
-                                    std::nullopt, std::nullopt, std::nullopt, "r(198)"));
-  for (const auto& x : red1)
-    if (!inList(exexog1, x))
-      return ojson(eval::errorBlock("syntax_error",
-                                    "Error: " + x + " listed in redundant() but does not appear as exogenous.",
-                                    std::nullopt, std::nullopt, std::nullopt, "r(198)"));
-  for (const auto& x : partial0)
-    if (!inList(inexog0, x))
-      return ojson(eval::errorBlock("syntax_error",
-                                    "Error: " + x + " listed in partial() but not in list of regressors.",
-                                    std::nullopt, std::nullopt, std::nullopt, "r(198)"));
+  // A term named in a testing option must have the role that option tests. The options
+  // are checked in this order and the first term out of place is reported, r(198).
+  struct RoleCheck {
+    const std::vector<std::string>* listed;
+    const std::vector<std::string>* allowed;
+    const std::vector<std::string>* alsoAllowed;  // nullptr: none
+    const char* before;                           // the message around the term
+    const char* after;
+  };
+  const RoleCheck roleChecks[] = {
+      {&orthogUsed, &inexogUsed, &exexogUsed, "orthog(): ", " is not an instrument of this model"},
+      {&endogTestUsed, &endogUsed, nullptr, "endog(): ", " is not an endogenous regressor of this model"},
+      {&redundUsed, &exexogUsed, nullptr, "redundant(): ", " is not an excluded instrument of this model"},
+      {&partialKept, &inexogKept, nullptr, "Error: ", " listed in partial() but not in list of regressors."}};
+  for (const auto& rule : roleChecks)
+    for (const auto& x : *rule.listed)
+      if (!inList(*rule.allowed, x) && (rule.alsoAllowed == nullptr || !inList(*rule.alsoAllowed, x)))
+        return ojson(eval::errorBlock("syntax_error", rule.before + x + rule.after, std::nullopt,
+                                      std::nullopt, std::nullopt, "r(198)"));
   if (in.partialCons && in.noconstant)
     return ojson(eval::errorBlock("syntax_error",
                                   "Error: _cons listed in partial() but equation specifies -noconstant-.",
                                   std::nullopt, std::nullopt, std::nullopt, "r(198)"));
-  // e(inexog0)/e(inexog1) lose the partialled variables
-  std::vector<std::string> inexog0p, inexog1p;
-  for (const auto& x : inexog0)
-    if (!inList(partial0, x)) inexog0p.push_back(x);
-  for (const auto& x : inexog1)
-    if (!inList(partial1, x)) inexog1p.push_back(x);
+  // the included instruments net of the partialled-out terms
+  std::vector<std::string> inexogKeptNet = minusList(inexogKept, partialKept),
+                           inexogUsedNet = minusList(inexogUsed, partialUsed);
 
   // columns
   std::map<std::string, std::vector<double>> cols;
@@ -1838,7 +1880,7 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     cols[nm] = std::move(v);
     return true;
   };
-  for (const auto* l : {&lhs0, &endo1, &inexog1, &exexog1, &partial1})
+  for (const auto* l : {&depTerms, &endogUsed, &inexogUsed, &exexogUsed, &partialUsed})
     for (const auto& x : *l)
       if (!need(x)) return refuse("the term `" + x + "` cannot be read over the estimation sample");
 
@@ -1879,13 +1921,13 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
   }
   // partial(): the listed variables (and the constant) out of every other column
   double partialCt = 0, partialCons = 0;
-  if (!partial1.empty() || in.partialCons) {
-    std::vector<std::string> others = lhs0;
-    for (const auto* l : {&endo1, &inexog1p, &exexog1})
+  if (!partialUsed.empty() || in.partialCons) {
+    std::vector<std::string> others = depTerms;
+    for (const auto* l : {&endogUsed, &inexogUsedNet, &exexogUsed})
       for (const auto& x : *l) others.push_back(x);
-    Mat P = zeros(n, partial1.size());
-    for (size_t k = 0; k < partial1.size(); ++k)
-      for (size_t i = 0; i < n; ++i) P[i][k] = cols[partial1[k]][i];
+    Mat P = zeros(n, partialUsed.size());
+    for (size_t k = 0; k < partialUsed.size(); ++k)
+      for (size_t i = 0; i < n; ++i) P[i][k] = cols[partialUsed[k]][i];
     Mat A = zeros(n, others.size());
     for (size_t k = 0; k < others.size(); ++k)
       for (size_t i = 0; i < n; ++i) A[i][k] = cols[others[k]][i];
@@ -1900,7 +1942,7 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
           for (size_t i = 0; i < n; ++i) (*M)[i][k] -= mu;
         }
     }
-    if (!partial1.empty()) {
+    if (!partialUsed.empty()) {
       const Mat coef = solve(wcross(P, c, P), wcross(P, c, A));
       const Mat fit = mm(P, coef);
       for (size_t i = 0; i < n; ++i)
@@ -1908,7 +1950,7 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     }
     for (size_t k = 0; k < others.size(); ++k)
       for (size_t i = 0; i < n; ++i) cols[others[k]][i] = A[i][k];
-    partialCt = static_cast<double>(partial1.size());
+    partialCt = static_cast<double>(partialUsed.size());
     if (cons) {
       partialCt += 1;
       partialCons = 1;
@@ -1924,7 +1966,7 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
   // the design
   auto buildDesign = [&](const std::vector<std::string>& xEnd, const std::vector<std::string>& xEx,
                          const std::vector<std::string>& zEx, Design& d) {
-    d.y = cols[lhs0[0]];
+    d.y = cols[depTerms[0]];
     d.K1 = xEnd.size();
     d.L1 = zEx.size();
     d.cons = cons;
@@ -1947,12 +1989,12 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     }
   };
   Design d;
-  buildDesign(endo1, inexog1p, exexog1, d);
-  const size_t K = nc(d.X), L = nc(d.Z), K1 = endo1.size(), L1 = exexog1.size();
+  buildDesign(endogUsed, inexogUsedNet, exexogUsed, d);
+  const size_t K = nc(d.X), L = nc(d.Z), K1 = endogUsed.size(), L1 = exexogUsed.size();
   if (N <= static_cast<double>(L))
     return ojson(eval::errorBlock("engine_error",
-                                  "Error: number of observations must be greater than number of instruments\n"
-                                  "       including constant.",
+                                  "too few observations: the sample needs more observations than instruments,\n"
+                                  "counting the constant as an instrument",
                                   std::nullopt, std::nullopt, std::nullopt, "r(2001)"));
   if (L < K)
     return ojson(eval::errorBlock("syntax_error",
@@ -1975,14 +2017,14 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
       if (clv[0] != ivarName || clv[1] != tvarName)
         return ojson(eval::errorBlock(
             "syntax_error",
-            "Error: cluster kernel-robust requires clustering on tsset panel & time vars.\n"
-            "       tsset panel var=" + ivarName + "; tsset time var=" + tvarName +
-                "; cluster vars=" + in.cluster[0] + "," + in.cluster[1],
+            "with a kernel, two cluster() variables must be the panel and the time variable\n"
+            "(panel variable: " + ivarName + ", time variable: " + tvarName + ", cluster(): " +
+                in.cluster[0] + " " + in.cluster[1] + ")",
             std::nullopt, std::nullopt, std::nullopt, "r(198)"));
     } else if (clv.size() == 1 && clv[0] != tvarName) {
       return ojson(eval::errorBlock("syntax_error",
-                                    "Error: cluster kernel-robust requires clustering on tsset time variable.\n"
-                                    "       tsset time var=" + tvarName + "; cluster var=" + clv[0],
+                                    "with a kernel, a single cluster() variable must be the time variable\n"
+                                    "(time variable: " + tvarName + ", cluster(): " + clv[0] + ")",
                                     std::nullopt, std::nullopt, std::nullopt, "r(198)"));
     }
   }
@@ -2013,12 +2055,12 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     const double T = *tmx - *tmn + 1;
     if (!in.kiefer && in.bw > (T - 1) / fr.delta)
       return ojson(eval::errorBlock("syntax_error",
-                                    "invalid bandwidth in option bw() - cannot exceed timespan of data",
+                                    "bw() is longer than the time span of the sample",
                                     std::nullopt, std::nullopt, std::nullopt, "r(198)"));
     // bw(auto): Newey and West's (1994) bandwidth from the first-step (2SLS) residuals
-    // and the instruments without the constant, as ivreg2 chooses it. Only the
-    // Bartlett, Parzen and Quadratic Spectral kernels have the rule; another kernel
-    // gets bw 1. ivreg2 chooses it on its IV/GMM path only.
+    // and the instruments without the constant. Only the Bartlett, Parzen and
+    // Quadratic Spectral kernels have the rule; another kernel gets bw 1. It is
+    // computed here for IV and GMM; LIML and k-class are refused.
     if (in.bwAuto) {
       if (in.est == "liml" || in.est == "kclass")
         return refuse("bw(auto) with LIML or k-class estimation (ivreg2 chooses no bandwidth on that path)");
@@ -2040,11 +2082,11 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
           fv[i] = f1.e[i] * s;
           atT[vs.tm[i]] = i;
         }
-        double expo = 2.0 / 9, q = 1, cg = 1.1447;
-        if (vs.kernel == "Parzen") expo = 4.0 / 25, q = 2, cg = 2.6614;
-        if (vs.kernel == "Quadratic Spectral") expo = 2.0 / 25, q = 2, cg = 1.3221;
-        const double mstar = std::trunc(20 * std::pow(T / 100, expo));
-        std::vector<double> sig(static_cast<size_t>(mstar) + 1, 0.0);
+        double pilotExponent = 2.0 / 9, q = 1, cg = 1.1447;
+        if (vs.kernel == "Parzen") pilotExponent = 4.0 / 25, q = 2, cg = 2.6614;
+        if (vs.kernel == "Quadratic Spectral") pilotExponent = 2.0 / 25, q = 2, cg = 1.3221;
+        const double pilotLags = std::trunc(20 * std::pow(T / 100, pilotExponent));
+        std::vector<double> sig(static_cast<size_t>(pilotLags) + 1, 0.0);
         for (size_t j = 0; j < sig.size(); ++j) {
           double s = 0;
           for (size_t i = 0; i < n; ++i) {
@@ -2053,17 +2095,17 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
           }
           sig[j] = s / std::floor(N);
         }
-        double shatq = 0, shat0 = sig[0];
+        double spectralQ = 0, spectral0 = sig[0];
         for (size_t j = 1; j < sig.size(); ++j) {
-          shatq += 2 * sig[j] * std::pow(static_cast<double>(j), q);
-          shat0 += 2 * sig[j];
+          spectralQ += 2 * sig[j] * std::pow(static_cast<double>(j), q);
+          spectral0 += 2 * sig[j];
         }
-        const double expon = 1 / (2 * q + 1);
-        const double gam = cg * std::pow(std::pow(shatq / shat0, 2), expon);
-        const double mm2 = gam * std::pow(T, expon);
-        const double optlag = vs.kernel == "Quadratic Spectral" ? std::min(mm2, mstar)
-                                                                : std::min(std::trunc(mm2), mstar);
-        vs.bw = optlag + 1;
+        const double rateExponent = 1 / (2 * q + 1);
+        const double gam = cg * std::pow(std::pow(spectralQ / spectral0, 2), rateExponent);
+        const double mm2 = gam * std::pow(T, rateExponent);
+        const double lagChoice = vs.kernel == "Quadratic Spectral" ? std::min(mm2, pilotLags)
+                                                                : std::min(std::trunc(mm2), pilotLags);
+        vs.bw = lagChoice + 1;
         bwChoice = "Automatic bw selection according to Newey-West (1994)";
       }
     }
@@ -2141,12 +2183,13 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
   if (f.err == 506)
     return ojson(eval::errorBlock(
         "engine_error",
-        "Error: estimated covariance matrix of moment conditions not of full rank,\n"
-        "       and optimal GMM weighting matrix not unique.",
+        "the estimated variance of the moment conditions is singular, so the efficient\n"
+        "GMM weighting matrix is not unique",
         std::nullopt, std::nullopt, std::nullopt, "r(506)"));
   // fuller(#) beyond N - L: k = lambda - #/(N-L) would fall below lambda - 1
   if (f.err == 3351)
-    return ojson(eval::errorBlock("engine_error", "Error: invalid choice of Fuller LIML parameter.",
+    return ojson(eval::errorBlock("engine_error",
+                                  "fuller() may not exceed the number of observations less the number of instruments",
                                   std::nullopt, std::nullopt, std::nullopt, "r(3351)"));
   if (f.err != 0 || f.b.size() != K)
     return refuse("the " + in.est + " estimate could not be computed on this design");
@@ -2227,13 +2270,11 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
       for (size_t i = 0; i < n; ++i) M[i][k] = cols[names[k]][i];
     return M;
   };
-  // ranktest's variance: ivreg2 hands ranktest the bandwidth its parser set, bw(#), and
-  // never the kernel (its parser returns a kernel() option for ranktest but ivreg2 does
-  // not pass it on), so under every kernel the rank tests use ranktest's default
-  // Bartlett kernel at that bandwidth (bank 7e23b012 `robust bw(3) kernel(qs)`: idstat
-  // 2.8059957 and rkf 1.7591698, the bw(3) Bartlett values). kiefer sets no bandwidth
-  // in the parser, so its rank tests are homoskedastic (bank db4a8c00 `kiefer`: idstat
-  // 3.265082 = N ccev, rkf = cdf 1.6289352).
+  // the rank tests' variance: under any kernel() the reported rank tests are the
+  // Bartlett-kernel ones at the bandwidth bw(#) (bank 7e23b012 `robust bw(3)
+  // kernel(qs)`: idstat 2.8059957 and rkf 1.7591698, the bw(3) Bartlett values). Under
+  // kiefer they are the homoskedastic ones (bank db4a8c00 `kiefer`: idstat 3.265082 =
+  // N ccev, rkf = cdf 1.6289352).
   VceSpec vsRank = vs;
   if (in.kiefer) {
     vsRank.kernel.clear();
@@ -2242,7 +2283,7 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     vsRank.kernel = "Bartlett";
   }
   if (K1 > 0 && !in.noid) {
-    const Mat Yd = colsOf(endo1), Zd = colsOf(exexog1), Pd = colsOf(inexog1p);
+    const Mat Yd = colsOf(endogUsed), Zd = colsOf(exexogUsed), Pd = colsOf(inexogUsedNet);
     const RankOut lm = rankTest(Yd, Zd, Pd, cons, c, fw, N, vsRank, true, false);
     id.have = true;
     if (lm.ok && !(lm.ccorr.empty() || std::fabs(lm.ccorr[0] - 1) == 0)) {
@@ -2273,14 +2314,14 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
   // redundancy: the rank-0 test of the endogenous regressors on the listed
   // instruments, the other instruments partialled out
   double redstat = kNaN, redp = kNaN, reddf = kNaN;
-  if (K1 > 0 && !red1.empty() && !in.noid) {
-    std::vector<std::string> pv = inexog1p;
-    for (const auto& x : exexog1)
-      if (!inList(red1, x)) pv.push_back(x);
-    const RankOut rr = rankTest(colsOf(endo1), colsOf(red1), colsOf(pv), cons, c, fw, N, vsRank, false, false);
+  if (K1 > 0 && !redundUsed.empty() && !in.noid) {
+    std::vector<std::string> pv = inexogUsedNet;
+    for (const auto& x : exexogUsed)
+      if (!inList(redundUsed, x)) pv.push_back(x);
+    const RankOut rr = rankTest(colsOf(endogUsed), colsOf(redundUsed), colsOf(pv), cons, c, fw, N, vsRank, false, false);
     if (rr.ok) {
       redstat = clustered ? rr.chi2 : rr.chi2 / N * (N - dofminus);
-      reddf = static_cast<double>(K1 * red1.size());
+      reddf = static_cast<double>(K1 * redundUsed.size());
       redp = chi2p(reddf, redstat);
     }
   }
@@ -2319,28 +2360,28 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     }
     const FitOut fc = fitIvreg2(dc, e2, vs);
     const double cj = fc.j;
-    const double cjdf = static_cast<double>(rankOf(wcross(dc.Z, c, dc.Z))) -
+    const double restrictedJdf = static_cast<double>(rankOf(wcross(dc.Z, c, dc.Z))) -
                         static_cast<double>(rankOf(wcross(dc.X, c, dc.X)));
     cs = fullJ - cj;
-    csdf = fullJdf - cjdf;
+    csdf = fullJdf - restrictedJdf;
     if (csdf != static_cast<double>(tested.size())) cs = 0;
   };
   double cstat = kNaN, cstatdf = kNaN, cstatp = kNaN;
-  if (!orthog1.empty()) {
-    cStat(d, f, endo1, inexog1p, exexog1, orthog1, j, jdf, cstat, cstatdf);
+  if (!orthogUsed.empty()) {
+    cStat(d, f, endogUsed, inexogUsedNet, exexogUsed, orthogUsed, j, jdf, cstat, cstatdf);
     cstatp = chi2p(cstatdf, cstat);
     if (nonIidFit && f.rankS < static_cast<double>(L)) cstat = kNaN;
   }
   // endog(): the C statistic of the listed regressors as instruments in the model
   // that treats them as exogenous
   double estat = kNaN, estatdf = kNaN, estatp = kNaN;
-  if (!endogt1.empty()) {
-    std::vector<std::string> eend, ein = inexog1p;
-    for (const auto& x : endo1)
-      if (!inList(endogt1, x)) eend.push_back(x);
-    for (const auto& x : endogt1) ein.push_back(x);
+  if (!endogTestUsed.empty()) {
+    std::vector<std::string> eend, ein = inexogUsedNet;
+    for (const auto& x : endogUsed)
+      if (!inList(endogTestUsed, x)) eend.push_back(x);
+    for (const auto& x : endogTestUsed) ein.push_back(x);
     Design de;
-    buildDesign(eend, ein, exexog1, de);
+    buildDesign(eend, ein, exexogUsed, de);
     EstSpec e1 = es;
     const FitOut fe2 = fitIvreg2(de, e1, vs);
     const double ejdf = static_cast<double>(rankOf(wcross(de.Z, c, de.Z))) -
@@ -2348,9 +2389,9 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     double ej = fe2.j;
     if (ejdf == 0) ej = 0;
     if (fe2.err == 0) {
-      cStat(de, fe2, eend, ein, exexog1, endogt1, ej, ejdf, estat, estatdf);
+      cStat(de, fe2, eend, ein, exexogUsed, endogTestUsed, ej, ejdf, estat, estatdf);
       estatp = chi2p(estatdf, estat);
-      if (estatdf != static_cast<double>(endogt1.size())) estat = 0;
+      if (estatdf != static_cast<double>(endogTestUsed.size())) estat = 0;
     }
     if (nonIidFit && f.rankS < static_cast<double>(L)) estat = kNaN;
   }
@@ -2361,7 +2402,7 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
   const bool firstBlock = K1 > 0;
   const bool firstStats = K1 > 0;
   const bool wantFirst = (in.first || in.ffirst || in.savefirst || in.sfirst || in.savesfirst) && K1 > 0;
-  Mat firstmat;  // 21 x K1
+  Mat firstStageTable;  // 21 x K1
   double arf = kNaN, arfp = kNaN, archi2 = kNaN, archi2p = kNaN, ardf = kNaN, ardfr = kNaN;
   double sstat = kNaN, sstatp = kNaN, sstatdf = kNaN, rmseRf = kNaN;
   std::vector<double> fsRmse;  // each equation's root MSE (reduced form first)
@@ -2376,25 +2417,25 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     const Mat QZZ = scale(ZZ, 1.0 / N), QZZinv = inv(QZZ);
     const Mat ZZinv = inv(ZZ);
     const Mat XZ = wcross(d.X, c, d.Z);
-    const Mat XXinv = inv(XX);
+    const Mat xxInverse = inv(XX);
     Mat XPZX = mm(XZ, mm(ZZinv, tr(XZ)));
     symmetrize(XPZX);
     const Mat XPZXinv = inv(XPZX);
     const Mat QZY = scale(wcross(d.Z, c, Yall), 1.0 / N);
     fsB = solve(QZZ, QZY);  // L x (K1+1)
     const Mat Yhat = mm(d.Z, fsB);
-    Mat eall = Yall;
+    Mat stageResid = Yall;
     for (size_t i = 0; i < n; ++i)
-      for (size_t k = 0; k <= K1; ++k) eall[i][k] -= Yhat[i][k];
-    const Mat ee = wcross(eall, c, eall);
+      for (size_t k = 0; k <= K1; ++k) stageResid[i][k] -= Yhat[i][k];
+    const Mat ee = wcross(stageResid, c, stageResid);
     const Mat sigall = scale(ee, 1.0 / (N - dofminus));
-    std::vector<double> rmseall(K1 + 1);
+    std::vector<double> stageRmse(K1 + 1);
     for (size_t k = 0; k <= K1; ++k)
-      rmseall[k] = std::sqrt(ee[k][k] / (N - static_cast<double>(L) - dofminus - sdofminus));
-    rmseRf = rmseall[0];
-    fsRmse = rmseall;
+      stageRmse[k] = std::sqrt(ee[k][k] / (N - static_cast<double>(L) - dofminus - sdofminus));
+    rmseRf = stageRmse[0];
+    fsRmse = stageRmse;
     const Mat Vcl = kron(sigall, ZZinv);
-    fsS = omega(eall, d.Z, c, fw, N, dofminus, vs);
+    fsS = omega(stageResid, d.Z, c, fw, N, dofminus, vs);
     const Mat IQ = kron([&] {
       Mat I = zeros(K1 + 1, K1 + 1);
       for (size_t k = 0; k <= K1; ++k) I[k][k] = 1;
@@ -2439,7 +2480,7 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
       sstatp = chi2p(sstatdf, sstat);
     }
     if (firstStats) {
-      firstmat = zeros(21, K1);
+      firstStageTable = zeros(21, K1);
       Mat Xhat = zeros(n, K);
       for (size_t i = 0; i < n; ++i) {
         for (size_t k = 0; k < K1; ++k) Xhat[i][k] = Yhat[i][k + 1];
@@ -2449,8 +2490,8 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
       const Mat QXhX1 = scale(wcross(Xhat, c, d.X), 1.0 / N);
       const bool robustF = vs.nonIid();
       for (size_t i1 = 0; i1 < K1; ++i1) {
-        const double rm = rmseall[i1 + 1];
-        const double shea = XXinv[i1][i1] / XPZXinv[i1][i1];
+        const double rm = stageRmse[i1 + 1];
+        const double shea = xxInverse[i1][i1] / XPZXinv[i1][i1];
         Mat Rb = zeros(L1, 1);
         for (size_t a = 0; a < L1; ++a) Rb[a][0] = fsB[a][i1 + 1];
         const size_t off = (i1 + 1) * L;
@@ -2540,41 +2581,42 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
         const double colv21[21] = {rm,    shea,  pr2,   Fs,     df,      dfr1,  pv,
                                    SWF,   Fdf1s, Fdf2s, SWFp,   SWchi2,  SWchi2p, SWr2,
                                    APF,   Fdf1s, Fdf2s, APFp,   APchi2,  APchi2p, APr2};
-        for (size_t r = 0; r < 21; ++r) firstmat[r][i1] = colv21[r];
+        for (size_t r = 0; r < 21; ++r) firstStageTable[r][i1] = colv21[r];
       }
     }
   }
 
   // ── post ──
   const bool hasCons = cons;
-  std::vector<std::string> cnb0 = endo0, cnb1 = endo1, cnZ1 = exexog1;
-  for (const auto& x : inexog0p) cnb0.push_back(x);
-  for (const auto& x : inexog1p) {
-    cnb1.push_back(x);
-    cnZ1.push_back(x);
-  }
-  if (hasCons) {
-    cnb0.push_back("_cons");
-    cnb1.push_back("_cons");
-    cnZ1.push_back("_cons");
-  }
+  // a name list: the leading terms, then the included instruments (net of partial()),
+  // then the constant when the equation keeps one
+  auto withCons = [&hasCons](std::vector<std::string> lead, const std::vector<std::string>& inexog) {
+    lead.insert(lead.end(), inexog.begin(), inexog.end());
+    if (hasCons) lead.push_back("_cons");
+    return lead;
+  };
+  // e(b)'s columns with (coefNames) and without (coefNamesUsed) base and omitted terms;
+  // e(S)'s rows and columns (instNamesUsed)
+  const std::vector<std::string> coefNames = withCons(endogKept, inexogKeptNet),
+                                 coefNamesUsed = withCons(endogUsed, inexogUsedNet),
+                                 instNamesUsed = withCons(exexogUsed, inexogUsedNet);
   // e(b)/e(V) with the base levels put back at zero
-  std::vector<double> b0(cnb0.size(), 0.0);
-  Mat V0 = zeros(cnb0.size(), cnb0.size());
+  std::vector<double> b0(coefNames.size(), 0.0);
+  Mat V0 = zeros(coefNames.size(), coefNames.size());
   {
-    std::vector<int> pos(cnb0.size(), -1);
-    for (size_t a = 0; a < cnb0.size(); ++a) {
-      auto it = std::find(cnb1.begin(), cnb1.end(), cnb0[a]);
-      if (it != cnb1.end()) pos[a] = static_cast<int>(it - cnb1.begin());
+    std::vector<int> pos(coefNames.size(), -1);
+    for (size_t a = 0; a < coefNames.size(); ++a) {
+      auto it = std::find(coefNamesUsed.begin(), coefNamesUsed.end(), coefNames[a]);
+      if (it != coefNamesUsed.end()) pos[a] = static_cast<int>(it - coefNamesUsed.begin());
     }
-    for (size_t a = 0; a < cnb0.size(); ++a) {
+    for (size_t a = 0; a < coefNames.size(); ++a) {
       if (pos[a] < 0) continue;
       b0[a] = f.b[static_cast<size_t>(pos[a])];
-      for (size_t bb = 0; bb < cnb0.size(); ++bb)
+      for (size_t bb = 0; bb < coefNames.size(); ++bb)
         if (pos[bb] >= 0) V0[a][bb] = V[static_cast<size_t>(pos[a])][static_cast<size_t>(pos[bb])];
     }
   }
-  e3::postBV(session, cnb0, b0, V0);
+  e3::postBV(session, coefNames, b0, V0);
   // the block's table and the estimates replay read the posted fit
   {
     // the interval at the table's level: level(#) as runIvRegress set it on the block
@@ -2587,8 +2629,8 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     ojson ct = ojson::array();
     const ojson old = block.contains("coeftable") && block["coeftable"].is_array() ? block["coeftable"]
                                                                                    : ojson::array();
-    for (size_t a = 0; a < cnb0.size(); ++a) {
-      const std::string rowName = cnb0[a] == "_cons" ? "(intercept)" : cnb0[a];
+    for (size_t a = 0; a < coefNames.size(); ++a) {
+      const std::string rowName = coefNames[a] == "_cons" ? "(intercept)" : coefNames[a];
       ojson r;
       for (const auto& o : old)
         if (o.is_object() && o.value("name", std::string()) == rowName) r = o;
@@ -2598,7 +2640,7 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
       r["b"] = bj;
       // (a regressor the fit's generalized inverse zeroes -- no variation left once the
       // absorbed effects are partialled out -- is shown omitted as well: bank 073412864)
-      if (termOmit(cnb0[a]) || (bj == 0.0 && vj == 0.0)) {
+      if (termOmit(coefNames[a]) || (bj == 0.0 && vj == 0.0)) {
         // a base level or an omitted (collinear) term: e(b) and e(V) hold 0, so _b[]
         // and _se[] read 0; the renderer draws the row as omitted
         r["b"] = 0.0;
@@ -2635,11 +2677,11 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     block["coeftable"] = ct;
     block["rmse"] = rmse;
     // the partialled-out variables, as ivreg2's footer lists them
-    if (!partial0.empty() || partialCons > 0) {
+    if (!partialKept.empty() || partialCons > 0) {
       ojson notes = block.contains("warnings") && block["warnings"].is_array() ? block["warnings"]
                                                                                : ojson::array();
       std::string list;
-      for (const auto& pv : partial1) list += pv + " ";
+      for (const auto& pv : partialUsed) list += pv + " ";
       notes.push_back("Partialled-out: " + list + (partialCons > 0 ? "_cons " : "") +
                       "(total SS, model F/chi2 and R2s are after partialling-out; small-sample "
                       "adjustments count the partialled-out variables in K)");
@@ -2692,7 +2734,7 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
              em.end());
   };
   put("N", std::floor(N));
-  put("inexog_ct", static_cast<double>(inexog1p.size()));
+  put("inexog_ct", static_cast<double>(inexogUsedNet.size()));
   put("exexog_ct", static_cast<double>(L1));
   put("endog_ct", static_cast<double>(K1));
   put("partial_ct", partialCt);
@@ -2740,20 +2782,20 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     }
     put("arubindf", jdf);
   }
-  if (!orthog1.empty()) {
+  if (!orthogUsed.empty()) {
     put("cstat", cstat);
     if (cstat != 0 && std::isfinite(cstat)) {
       put("cstatp", cstatp);
       put("cstatdf", cstatdf);
-      putS("clist", joinS(orthog1));
+      putS("clist", joinS(orthogUsed));
     }
   }
-  if (!endogt1.empty()) {
+  if (!endogTestUsed.empty()) {
     put("estat", estat);
     if (estat != 0 && std::isfinite(estat)) {
       put("estatp", estatp);
       put("estatdf", estatdf);
-      putS("elist", joinS(endogt1));
+      putS("elist", joinS(endogTestUsed));
     }
   }
   if (id.have) {
@@ -2780,21 +2822,21 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     // so none the engine's fit left behind may stay in e()
     for (const char* nm : {"idstat", "iddf", "idp", "cd", "widstat", "cdf", "ccev", "cdev", "rkf"}) dropE(nm);
   }
-  if (!red1.empty() && !in.noid) {
+  if (!redundUsed.empty() && !in.noid) {
     put("redstat", redstat);
     put("redp", redp);
     put("reddf", reddf);
-    putS("redlist", joinS(red1));
+    putS("redlist", joinS(redundUsed));
   } else if (in.noid) {
     for (const char* nm : {"redstat", "redp", "reddf"}) dropE(nm);
     putS("redlist", "");
   }
   if (wantFirst) {
-    if (!firstmat.empty())
-      putM("first", firstmat,
+    if (!firstStageTable.empty())
+      putM("first", firstStageTable,
            {"rmse", "sheapr2", "pr2", "F", "df", "df_r", "pvalue", "SWF", "SWFdf1", "SWFdf2", "SWFp",
             "SWchi2", "SWchi2p", "SWr2", "APF", "APFdf1", "APFdf2", "APFp", "APchi2", "APchi2p", "APr2"},
-           endo1);
+           endogUsed);
     put("arf", arf);
     put("arfp", arfp);
     put("archi2", archi2);
@@ -2806,8 +2848,8 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     put("sstatdf", sstatdf);
   }
   // S and W
-  putM("S", f.S, cnZ1, cnZ1);
-  if (f.hasW) putM("W", f.W, cnZ1, cnZ1);
+  putM("S", f.S, instNamesUsed, instNamesUsed);
+  if (f.hasW) putM("W", f.W, instNamesUsed, instNamesUsed);
   if (!vs.kernel.empty()) {
     putS("kernel", vs.kernel);
     put("bw", vs.bw);
@@ -2822,7 +2864,7 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
   if (!in.nopartialsmall) putS("partialsmall", "small");
   else session.eval.eStrings.erase("partialsmall");
   std::string vce;
-  // cluster() implies robust in ivreg2's parse (e(vce) `robust cluster`)
+  // cluster() implies robust (e(vce) `robust cluster`)
   // (dkraay()'s clustering on the time variable does not: bank 8f2605b0 `dkraay(2)`:
   // `cluster ac bartlett bw=2`)
   const bool vceRobust = vs.robust || (clustered && in.dkraay == 0);
@@ -2849,32 +2891,32 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     // e(inexog)/e(insts) keep the partialled-out variables; the 0 and 1 lists lose them
     // e(inexog), e(exexog), e(instd), e(insts): the lists as expanded, duplicates and
     // collinear terms included (bank 45f5a010: e(inexog) `make`, e(inexog0) `o.mpg o.make`)
-    std::vector<std::string> insts = exexogA, insts0 = exexog0, insts1 = exexog1;
-    for (const auto& x : inexogA) insts.push_back(x);
-    for (const auto& x : inexog0p) insts0.push_back(x);
-    for (const auto& x : inexog1p) insts1.push_back(x);
-    if (!partial0.empty()) {
-      putS("partial", joinS(partial0));
-      putS("partial1", joinS(partial1));
+    std::vector<std::string> instTyped = exexogTyped, instKept = exexogKept, instUsed = exexogUsed;
+    for (const auto& x : inexogTyped) instTyped.push_back(x);
+    for (const auto& x : inexogKeptNet) instKept.push_back(x);
+    for (const auto& x : inexogUsedNet) instUsed.push_back(x);
+    if (!partialKept.empty()) {
+      putS("partial", joinS(partialKept));
+      putS("partial1", joinS(partialUsed));
     }
-    putS("inexog1", joinS(inexog1p));
-    putS("inexog0", joinS(inexog0p));
-    putS("inexog", joinS(inexogA));
-    putS("exexog1", joinS(exexog1));
-    putS("exexog0", joinS(exexog0));
-    putS("exexog", joinS(exexogA));
-    putS("insts1", joinS(insts1));
-    putS("insts0", joinS(insts0));
-    putS("insts", joinS(insts));
-    putS("instd1", joinS(endo1));
-    putS("instd0", joinS(endo0));
-    putS("instd", joinS(endoA));
+    putS("inexog1", joinS(inexogUsedNet));
+    putS("inexog0", joinS(inexogKeptNet));
+    putS("inexog", joinS(inexogTyped));
+    putS("exexog1", joinS(exexogUsed));
+    putS("exexog0", joinS(exexogKept));
+    putS("exexog", joinS(exexogTyped));
+    putS("insts1", joinS(instUsed));
+    putS("insts0", joinS(instKept));
+    putS("insts", joinS(instTyped));
+    putS("instd1", joinS(endogUsed));
+    putS("instd0", joinS(endogKept));
+    putS("instd", joinS(endogTyped));
     putS("ecollin", joinS(ecollin));
     putS("collin", joinS(collin));
-    putS("dups", joinS(dups));
-    putS("depvar1", lhs0[0]);
-    putS("depvar0", lhs0[0]);
-    putS("depvar", lhs0[0]);
+    putS("dups", joinS(dupTerms));
+    putS("depvar1", depTerms[0]);
+    putS("depvar0", depTerms[0]);
+    putS("depvar", depTerms[0]);
   }
   const bool mok = partialCt == 0;
   if (mok && K1 > 0) {
@@ -2969,26 +3011,26 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
       put("df_m", clustered ? dfm : Ng + dfm);
     }
   }
-  // ivreg2's last `_ms_parse_parts` stays in r(): its footer parses each name of the
-  // lists it shows, in order: instrumented, included and excluded instruments (the
-  // "1" lists when there are duplicates, collinearities or partialled-out terms),
-  // the partialled-out terms (`_cons` last when the constant is one), duplicates,
-  // dropped collinear terms, regressors reclassified as exogenous. The last name
-  // shown is the one left (bank 8380f82e `partial(weight)`: _cons; 18be4322 xtivreg2
-  // `partial(unemp)`: unemp; c5953547 `red(hours)`, c180566a `orthog(turn)`, 14102e58
-  // `endog(mpg)`: the last excluded instrument; 45f5a010: the reclassified `mpg`)
+  // after the fit r() describes one name: the last name of the lists the footer shows,
+  // in order: instrumented, included and excluded instruments (the "1" lists when
+  // there are duplicates, collinearities or partialled-out terms), the partialled-out
+  // terms (`_cons` last when the constant is one), duplicates, dropped collinear
+  // terms, regressors reclassified as exogenous (bank 8380f82e `partial(weight)`:
+  // _cons; 18be4322 xtivreg2 `partial(unemp)`: unemp; c5953547 `red(hours)`, c180566a
+  // `orthog(turn)`, 14102e58 `endog(mpg)`: the last excluded instrument; 45f5a010: the
+  // reclassified `mpg`)
   {
-    const bool one = !collin.empty() || !dups.empty() || partialCt > 0;
+    const bool one = !collin.empty() || !dupTerms.empty() || partialCt > 0;
     std::vector<std::vector<std::string>> shown;
-    if (K1 > 0) shown.push_back(one ? endo1 : endoA);
-    if (!inexog1p.empty()) shown.push_back(one ? inexog1p : inexogA);
-    if (L1 > 0) shown.push_back(one ? exexog1 : exexogA);
+    if (K1 > 0) shown.push_back(one ? endogUsed : endogTyped);
+    if (!inexogUsedNet.empty()) shown.push_back(one ? inexogUsedNet : inexogTyped);
+    if (L1 > 0) shown.push_back(one ? exexogUsed : exexogTyped);
     if (partialCt > 0) {
-      std::vector<std::string> pl = partial1;
+      std::vector<std::string> pl = partialUsed;
       if (partialCons > 0) pl.push_back("_cons");
       shown.push_back(pl);
     }
-    shown.push_back(dups);
+    shown.push_back(dupTerms);
     shown.push_back(collin);
     shown.push_back(ecollin);
     std::string last;
@@ -3055,31 +3097,28 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
                                   : (N - dofminus) / (N - L_ - dofminus - sdofminus);
     const double dofS = N - L_ - dofminus - sdofminus;
     // A stage's e(b) and e(V) carry the base and omitted columns back at zero, in the
-    // order the instruments were given (ivreg2 puts them back unless bvclean: the
-    // excluded instruments, then the included exogenous ones, as cnZ0 lists them);
-    // e(S) keeps the columns the fit used. Under ivreghdfe's bvclean, or should a used
-    // column not be found in that list, the stage is posted on the used columns alone.
-    std::vector<std::string> cnZ0 = exexog0;
-    for (const auto& x : inexog0p) cnZ0.push_back(x);
-    if (hasCons) cnZ0.push_back("_cons");
-    std::vector<int> zpos(cnZ0.size(), -1);
-    for (size_t a = 0; a < cnZ0.size(); ++a) {
-      const auto it = std::find(cnZ1.begin(), cnZ1.end(), cnZ0[a]);
-      if (it != cnZ1.end()) zpos[a] = static_cast<int>(it - cnZ1.begin());
+    // order the instruments were given (unless bvclean): the excluded instruments, then
+    // the included exogenous ones, as instNamesAll lists them; e(S) keeps the columns the
+    // fit used. Under ivreghdfe's bvclean, or should a used column not be found in that
+    // list, the stage is posted on the used columns alone.
+    std::vector<std::string> instNamesAll = withCons(exexogKept, inexogKeptNet);
+    std::vector<int> zpos(instNamesAll.size(), -1);
+    for (size_t a = 0; a < instNamesAll.size(); ++a) {
+      const auto it = std::find(instNamesUsed.begin(), instNamesUsed.end(), instNamesAll[a]);
+      if (it != instNamesUsed.end()) zpos[a] = static_cast<int>(it - instNamesUsed.begin());
     }
     bool usedOnly = in.bvclean;
-    for (const auto& x : cnZ1)
-      usedOnly = usedOnly || std::find(cnZ0.begin(), cnZ0.end(), x) == cnZ0.end();
+    for (const auto& x : instNamesUsed)
+      usedOnly = usedOnly || std::find(instNamesAll.begin(), instNamesAll.end(), x) == instNamesAll.end();
     if (usedOnly) {
-      cnZ0 = cnZ1;
-      zpos.assign(cnZ1.size(), 0);
-      for (size_t a = 0; a < cnZ1.size(); ++a) zpos[a] = static_cast<int>(a);
+      instNamesAll = instNamesUsed;
+      zpos.assign(instNamesUsed.size(), 0);
+      for (size_t a = 0; a < instNamesUsed.size(); ++a) zpos[a] = static_cast<int>(a);
     }
-    // xtivreg2, fe re-posts the stored reduced form and first stages it gets back from
-    // ivreg2 (on the within-transformed data, inside `preserve`) with its panel results,
-    // e(cmd) xtivreg2 and the empty title of a restored result; the stored system is
-    // left as ivreg2 stored it. Under fd the stages are ivreg2's own postings on the
-    // differenced data, stored outside `preserve`.
+    // xtivreg2, fe: the stored reduced form and first stages are ivreg2's on the
+    // within-transformed data, carrying xtivreg2's panel results, e(cmd) xtivreg2 and an
+    // empty title; the stored system is ivreg2's unchanged. Under fd the stored stages
+    // are ivreg2's own on the differenced data.
     double gMin = kNaN, gAvg = kNaN, gMax = kNaN;
     if (xtHead.is_object()) {
       gMin = xtHead.value("g_min", kNaN);
@@ -3087,21 +3126,21 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
       gMax = xtHead.value("g_max", kNaN);
     }
     // eqs: the system's equations (empty: one equation); bv, Vv and Sv on the used
-    // columns cnZ1, equation by equation
+    // columns instNamesUsed, equation by equation
     auto storeOne = [&](const std::string& name, const std::string& title, const std::string& model,
                         const std::string& depvar, const std::vector<std::string>& eqs,
                         const std::vector<double>& bv, const Mat& Vv, const Mat& Sv, double rm) {
       const bool single = eqs.empty();
       const bool repost = xt && fe && single;
       const size_t nEq = single ? 1 : eqs.size();
-      const size_t L0 = cnZ0.size();
+      const size_t L0 = instNamesAll.size();
       std::vector<std::string> bn, bnS;
       std::vector<int> col;
       for (size_t e = 0; e < nEq; ++e) {
         const std::string eq = single ? std::string() : eqs[e] + ":";
-        for (size_t l = 0; l < L; ++l) bnS.push_back(eq + cnZ1[l]);
+        for (size_t l = 0; l < L; ++l) bnS.push_back(eq + instNamesUsed[l]);
         for (size_t a = 0; a < L0; ++a) {
-          bn.push_back(eq + cnZ0[a]);
+          bn.push_back(eq + instNamesAll[a]);
           col.push_back(zpos[a] < 0 ? -1 : static_cast<int>(e * L) + zpos[a]);
         }
       }
@@ -3206,7 +3245,7 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
         putS("tvar", tvarName);
       }
       (void)runEststo(name, repost ? std::string() : title, session, "", false);
-      // xtivreg2, fe stores inside `preserve`: no `_est_NAME` variable is left on the data
+      // xtivreg2, fe leaves no `_est_NAME` variable on the data for the stored stages
       // (bank 8104e3a5 `xtivreg2 ..., fe saverf saverfp(rf_)`: c(k) 37)
       if (xt && fe) {
         const auto it = session.estimatesModels.find(name);
@@ -3220,10 +3259,10 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     };
     if (in.rf || in.saverf) {
       const std::string pre = in.saverfprefix.empty() ? defPrefix : in.saverfprefix;
-      rfeq = eqName(pre + lhs0[0]);
+      rfeq = eqName(pre + depTerms[0]);
       std::vector<double> bv(L);
       for (size_t l = 0; l < L; ++l) bv[l] = fsB[l][0];
-      storeOne(rfeq, "Reduced-form regression: " + lhs0[0], "rf", lhs0[0], {}, bv,
+      storeOne(rfeq, "Reduced-form regression: " + depTerms[0], "rf", depTerms[0], {}, bv,
                scale(sub(fsV, 0, L, 0, L), vfac), sub(fsS, 0, L, 0, L), rmseRf);
     }
     if (refirst) {
@@ -3231,8 +3270,8 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
       for (size_t e = 1; e <= K1; ++e) {
         std::vector<double> bv(L);
         for (size_t l = 0; l < L; ++l) bv[l] = fsB[l][e];
-        const std::string nm = eqName(pre + endo1[e - 1]);
-        storeOne(nm, "First-stage regression: " + endo1[e - 1], "first", endo1[e - 1],
+        const std::string nm = eqName(pre + endogUsed[e - 1]);
+        storeOne(nm, "First-stage regression: " + endogUsed[e - 1], "first", endogUsed[e - 1],
                  {}, bv, scale(sub(fsV, e * L, (e + 1) * L, e * L, (e + 1) * L), vfac),
                  sub(fsS, e * L, (e + 1) * L, e * L, (e + 1) * L), fsRmse[e]);
         firsteqs += (firsteqs.empty() ? "" : " ") + nm;
@@ -3240,13 +3279,13 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     }
     if (in.sfirst || in.savesfirst) {
       const std::string pre = in.savesfprefix.empty() ? defPrefix : in.savesfprefix;
-      sfirsteq = eqName(pre + "sfirst_" + lhs0[0]);
+      sfirsteq = eqName(pre + "sfirst_" + depTerms[0]);
       std::vector<double> bv;
-      std::vector<std::string> eqs = {lhs0[0]};
-      for (const auto& x : endo1) eqs.push_back(x);
+      std::vector<std::string> eqs = {depTerms[0]};
+      for (const auto& x : endogUsed) eqs.push_back(x);
       for (size_t e = 0; e < eqs.size(); ++e)
         for (size_t l = 0; l < L; ++l) bv.push_back(fsB[l][e]);
-      storeOne(sfirsteq, "System of first-stage/reduced form regressions", "sfirst", lhs0[0], eqs, bv,
+      storeOne(sfirsteq, "System of first-stage/reduced form regressions", "sfirst", depTerms[0], eqs, bv,
                scale(fsV, vfac), fsS, kNaN);
     }
     session.setLastModel(parentLm);
@@ -3377,28 +3416,28 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
         sy.push_back(ojson{{"label", lab}, {"cv", cv}});
       iv["stock_yogo"] = sy;
     }
-    if (!red1.empty() && !in.noid) {
+    if (!redundUsed.empty() && !in.noid) {
       iv["redstat"] = jnum(redstat);
       iv["reddf"] = jnum(reddf);
       iv["redp"] = jnum(redp);
-      iv["redlist"] = drop0(red1);
+      iv["redlist"] = drop0(redundUsed);
     }
     iv["j"] = jnum(j);
     iv["jdf"] = jdf;
     iv["jp"] = jnum(j != 0 && std::isfinite(j) ? chi2p(jdf, j) : kNaN);
     iv["nocollin"] = in.nocollin;
-    if (!orthog1.empty()) {
+    if (!orthogUsed.empty()) {
       iv["cstat"] = jnum(cstat);
       iv["cstatdf"] = jnum(cstatdf);
       iv["cstatp"] = jnum(cstatp);
       iv["cjp"] = jnum(std::isfinite(cstat) ? chi2p(jdf - cstatdf, j - cstat) : kNaN);
-      iv["clist"] = orthog1;
+      iv["clist"] = orthogUsed;
     }
-    if (!endogt1.empty()) {
+    if (!endogTestUsed.empty()) {
       iv["estat"] = jnum(estat);
       iv["estatdf"] = jnum(estatdf);
       iv["estatp"] = jnum(estatp);
-      iv["elist"] = endogt1;
+      iv["elist"] = endogTestUsed;
     }
     if (in.est == "liml" && !vs.robust && !clustered && vs.kernel.empty()) {
       const double arubin = (N - dofminus) * std::log(f.lambda);
@@ -3408,15 +3447,15 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
     }
     // the footer's variable lists (base and omitted terms are not shown)
     {
-      const bool one = !collin.empty() || !dups.empty() || partialCt > 0;
+      const bool one = !collin.empty() || !dupTerms.empty() || partialCt > 0;
       ojson lists;
-      lists["instd"] = drop0(one ? endo1 : endoA);
-      lists["inexog"] = drop0(one ? inexog1p : inexogA);
-      lists["exexog"] = drop0(one ? exexog1 : exexogA);
-      std::vector<std::string> pl = drop0(partial1);
+      lists["instd"] = drop0(one ? endogUsed : endogTyped);
+      lists["inexog"] = drop0(one ? inexogUsedNet : inexogTyped);
+      lists["exexog"] = drop0(one ? exexogUsed : exexogTyped);
+      std::vector<std::string> pl = drop0(partialUsed);
       if (partialCons > 0) pl.push_back("_cons");
       lists["partial"] = pl;
-      lists["dups"] = drop0(dups);
+      lists["dups"] = drop0(dupTerms);
       lists["collin"] = drop0(collin);
       lists["ecollin"] = drop0(ecollin);
       iv["lists"] = lists;
@@ -3436,64 +3475,64 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
       auto eqTable = [&](size_t e) {  // column e of the system: 0 the depvar, k+1 endog k
         std::vector<double> bv(L);
         for (size_t l = 0; l < L; ++l) bv[l] = fsB[l][e];
-        return rowsOf(cnZ1, bv, scale(sub(fsV, e * L, (e + 1) * L, e * L, (e + 1) * L), vfac), dofS);
+        return rowsOf(instNamesUsed, bv, scale(sub(fsV, e * L, (e + 1) * L, e * L, (e + 1) * L), vfac), dofS);
       };
       if (in.rf) {
         ojson t;
         t["kind"] = "rf";
-        t["depvar"] = lhs0[0];
+        t["depvar"] = depTerms[0];
         t["coeftable"] = eqTable(0);
         t["df_r"] = dofS;
         pre.push_back(t);
       }
-      if (in.first && !firstmat.empty()) {
+      if (in.first && !firstStageTable.empty()) {
         for (size_t k = 0; k < K1; ++k) {
           ojson t;
           t["kind"] = "first";
-          t["depvar"] = endo1[k];
+          t["depvar"] = endogUsed[k];
           t["coeftable"] = eqTable(k + 1);
           t["df_r"] = dofS;
-          t["F"] = jnum(firstmat[3][k]);
-          t["df"] = jnum(firstmat[4][k]);
-          t["dfr"] = jnum(firstmat[5][k]);
-          t["pvalue"] = jnum(firstmat[6][k]);
-          t["SWF"] = jnum(firstmat[7][k]);
-          t["SWFdf1"] = jnum(firstmat[8][k]);
-          t["SWFdf2"] = jnum(firstmat[9][k]);
-          t["SWFp"] = jnum(firstmat[10][k]);
+          t["F"] = jnum(firstStageTable[3][k]);
+          t["df"] = jnum(firstStageTable[4][k]);
+          t["dfr"] = jnum(firstStageTable[5][k]);
+          t["pvalue"] = jnum(firstStageTable[6][k]);
+          t["SWF"] = jnum(firstStageTable[7][k]);
+          t["SWFdf1"] = jnum(firstStageTable[8][k]);
+          t["SWFdf2"] = jnum(firstStageTable[9][k]);
+          t["SWFp"] = jnum(firstStageTable[10][k]);
           pre.push_back(t);
         }
       }
       if (in.sfirst) {
-        std::vector<std::string> bn, eqs = {lhs0[0]};
+        std::vector<std::string> bn, eqs = {depTerms[0]};
         std::vector<double> bv;
-        for (const auto& x : endo1) eqs.push_back(x);
+        for (const auto& x : endogUsed) eqs.push_back(x);
         for (size_t e = 0; e < eqs.size(); ++e)
           for (size_t l = 0; l < L; ++l) {
-            bn.push_back(eqs[e] + ":" + cnZ1[l]);
+            bn.push_back(eqs[e] + ":" + instNamesUsed[l]);
             bv.push_back(fsB[l][e]);
           }
         ojson t;
         t["kind"] = "sfirst";
-        t["depvar"] = lhs0[0];
+        t["depvar"] = depTerms[0];
         t["coeftable"] = rowsOf(bn, bv, scale(fsV, vfac), 0);
         pre.push_back(t);
       }
-      if ((in.first || in.ffirst || in.sfirst) && !firstmat.empty()) {
+      if ((in.first || in.ffirst || in.sfirst) && !firstStageTable.empty()) {
         ojson ff;
         ojson rows = ojson::array();
         for (size_t k = 0; k < K1; ++k)
-          rows.push_back({{"var", endo1[k]},
-                          {"F", jnum(firstmat[3][k])},
-                          {"pvalue", jnum(firstmat[6][k])},
-                          {"SWchi2", jnum(firstmat[11][k])},
-                          {"SWchi2p", jnum(firstmat[12][k])},
-                          {"SWF", jnum(firstmat[7][k])}});
+          rows.push_back({{"var", endogUsed[k]},
+                          {"F", jnum(firstStageTable[3][k])},
+                          {"pvalue", jnum(firstStageTable[6][k])},
+                          {"SWchi2", jnum(firstStageTable[11][k])},
+                          {"SWchi2p", jnum(firstStageTable[12][k])},
+                          {"SWF", jnum(firstStageTable[7][k])}});
         ff["rows"] = rows;
-        ff["df"] = jnum(firstmat[4][0]);
-        ff["df_r"] = jnum(firstmat[5][0]);
-        ff["SWFdf1"] = jnum(firstmat[8][0]);
-        ff["SWFdf2"] = jnum(firstmat[9][0]);
+        ff["df"] = jnum(firstStageTable[4][0]);
+        ff["df_r"] = jnum(firstStageTable[5][0]);
+        ff["SWFdf1"] = jnum(firstStageTable[8][0]);
+        ff["SWFdf2"] = jnum(firstStageTable[9][0]);
         // the summary under the table: the Stock-Yogo values for one endogenous
         // regressor and for (K1, L1), the identification tests (absent under noid),
         // the weak-instrument-robust tests and the counts
@@ -3527,7 +3566,7 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
         ff["rankzz"] = rankzz;
         ff["endog_ct"] = static_cast<double>(K1);
         ff["exexog_ct"] = static_cast<double>(L1);
-        if (!partial1.empty()) ff["partial_ct"] = partialCt;
+        if (!partialUsed.empty()) ff["partial_ct"] = partialCt;
         iv["ffirst"] = ff;
       } else if (in.first || in.ffirst || in.sfirst) {
         // no first-stage matrix (missing values in a first stage): ivreg2 says so
@@ -3535,8 +3574,8 @@ std::optional<ojson> postIvreg2Native(SessionState& session, const Ivreg2NativeI
       }
       // the main block's first-stage F per endogenous regressor (this fit's statistic)
       ojson fsF = ojson::object();
-      if (!firstmat.empty())
-        for (size_t k = 0; k < K1; ++k) fsF[endo1[k]] = jnum(firstmat[3][k]);
+      if (!firstStageTable.empty())
+        for (size_t k = 0; k < K1; ++k) fsF[endogUsed[k]] = jnum(firstStageTable[3][k]);
       block["first_stage_F"] = fsF;
     } else {
       block.erase("first_stage_F");

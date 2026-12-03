@@ -24,9 +24,11 @@ Stata packages (reghdfe, csdid, rdrobust, esttab, and others — the full list i
 in NOTICE.txt section 2). PIET contains no code from those packages
 except the declared adoptions listed in this file's "Adopted code" register and
 notices: estout/esttab/estadd/eststo, coefplot and texsave (MIT); outreg2,
-mat2txt, acreg, qreg2, ritest, lassopack and swindex (GPL v3). Every other
-estimator behind those names is an independent implementation written for
-this project from published methods. Those names are accepted only while the
+mat2txt, acreg, qreg2, ritest, lassopack and swindex (GPL v3); and the
+SpookyHash routine bundled with gtools (BSD 3-Clause). Every other estimator
+behind those names is an independent implementation written for this project
+from published methods and each command's documented and observed behaviour.
+Those names are accepted only while the
 "external-library compatibility names" setting is enabled.
 
 Statistical output carries no warranty of accuracy or fitness for any purpose;
@@ -264,6 +266,18 @@ Format: <project> | <version/commit> | <license> | <our file(s)> | <scope>
     compressed entry is the size zlib-based zippers produce. Checked byte for
     byte against zlib's output. License: the zlib license. Notice:
     73-zlib-Zlib.txt.
+
+  centaurean-spookyhash (Guillaume Voirin's C SpookyHash, as bundled in stata-gtools) |
+    spookyhash.c dated 25/01/15, read from stata-gtools master
+    (src/github-issues/60/plugin/lib/spookyhash/src/spookyhash.c) on 2026-11-25 |
+    BSD-3-Clause |
+    piet/native/src/datamgmt/gtools_levels.cpp (namespace spooky) |
+    SpookyHash V2's short form (short mix, short end, the 32-byte block loop and
+    the tail) for glevelsof's unsorted order, which is gtools' hash order: the
+    first word of the 128-bit hash, seeds 0 and 0. The algorithm is Bob
+    Jenkins' (public domain); the C it was read from is Voirin's. Messages of
+    192 bytes or more (the long form) are not implemented. Notice:
+    74-spookyhash-BSD-3-Clause.txt.
 
 ────────────────────────────────────────────────────────────────────
 
@@ -770,3 +784,52 @@ this project's own C++ over one buffer; licence text as in zlib's README)
 
   Jean-loup Gailly        Mark Adler
   jloup@gzip.org          madler@alumni.caltech.edu
+
+────────────────────────────────────────────────────────────────────
+
+Centaurean SpookyHash (Guillaume Voirin; C implementation of Bob Jenkins'
+SpookyHash V2, as bundled in stata-gtools) — BSD-3-Clause
+Adopted at: piet/native/src/datamgmt/gtools_levels.cpp
+(SpookyHash V2's short form -- short mix, short end, the block loop and the
+tail -- used to reproduce gtools' unsorted group order; the row layout, the
+seeds, the ordering and the long-form refusal are this project's own. The
+SpookyHash algorithm itself is Bob Jenkins' and in the public domain,
+http://burtleburtle.net/bob/hash/spooky.html.)
+
+Upstream notice (from the head of spookyhash.c):
+
+  Centaurean SpookyHash
+
+  Copyright (c) 2015, Guillaume Voirin
+  All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions are met:
+
+      1. Redistributions of source code must retain the above copyright notice, this
+         list of conditions and the following disclaimer.
+
+      2. Redistributions in binary form must reproduce the above copyright notice,
+         this list of conditions and the following disclaimer in the documentation
+         and/or other materials provided with the distribution.
+
+      3. Neither the name of the copyright holder nor the names of its
+         contributors may be used to endorse or promote products derived from
+         this software without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+  AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+  DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+  FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+  SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+  CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+  OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+  25/01/15 12:21
+
+  SpookyHash
+  Author(s): Bob Jenkins (http://burtleburtle.net/bob/hash/spooky.html)
+  Description: Very fast non cryptographic hash

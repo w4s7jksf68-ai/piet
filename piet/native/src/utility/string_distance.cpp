@@ -183,7 +183,7 @@ ojson runStrdist(const eval::ParsedCommand& parsed, SessionState& session) {
     return utilSyntax("strdist: syntax is `strdist {var|\"literal\"} [{var|\"literal\"}] "
                       "[, generate(name) maxdist(#)]'");
   const bool unicode = strutil::lower(parsed.cmd) == "ustrdist";
-  // The ado reads its two arguments with gettoken's quote rule: a quoted
+  // strdist splits its two arguments at blanks outside quotes: a quoted
   // literal is ONE argument however many blanks it holds (vs-stata bank
   // 8b88d5726b7a7d93 `strdist make "AMC Pacer"`). The tokenizer split it at the
   // blank; the pieces are joined again from the line as typed.

@@ -2705,9 +2705,9 @@ ojson runIvRegress(const std::string& method, const eval::ParsedCommand& parsed,
     // ivreg2 `l(90)`: z, [90% conf. interval]; d5726474 ivreghdfe absorb() `l(90)`: t);
     // xtivreg2 accepts level(#) and still draws its limits at c(level) (bank 7d7de3e0
     // `fe l(90)` and 1be28616 `fe level(90)` print [95% conf. interval] -2.72...
-    // 26.69...): xtivreg2.ado's estimation `syntax` has no Level(), the option goes
-    // through `*` to the fit, and the table is ivreg2's replay, whose Level() defaults
-    // to $S_level. Its level is therefore `set level`'s (set after this loop).
+    // 26.69...): xtivreg2's table takes no level() of its own, the option is passed
+    // on to the fit, and the table is ivreg2's replay at its default level,
+    // $S_level. Its level is therefore `set level`'s (set after this loop).
     if (k == "level" && !v.isBool &&
         (stataCmd == "ivregress" || stataCmd == "ivreg2" || stataCmd == "ivreghdfe" ||
          stataCmd == "xtivreg2")) {
@@ -4383,7 +4383,7 @@ ojson runIvMl(const std::string& cobraCmd, const eval::ParsedCommand& parsed,
         return stataRefusalM4b("no uncensored observations", 2000);
     }
   }
-  // [fweight=] [iweight=] [pweight=] (ivprobit.ado / ivtobit.ado `[fw pw iw]`; aw is
+  // [fweight=] [iweight=] [pweight=] (ivprobit and ivtobit accept all three; aw is
   // refused upstream, r(101)). The two-step estimator takes fweights only: ivprobit
   // "pweights not allowed with option twostep; only fweights may be used with option
   // twostep", ivtobit "may only use fweights with two-step estimator", both r(498). A

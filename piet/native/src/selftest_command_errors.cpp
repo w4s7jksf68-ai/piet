@@ -102,9 +102,9 @@ void testExtcompatGate() {
     // 78 -> 79: package-007 lane LB adds `leebounds` (leebounds.ado's `*!` line
     // credits Harald Tauchmann); it landed on main as 68 -> 69 while the tier-1
     // branch was out, and the two counts met at its merge.
-    // 79 -> 80: m15 S12c adds `fasterxtile` (fasterxtile.ado's `*!` line credits Mauricio
-    // Caceres Bravo; gtools' wrapper of gquantiles' xtile form).
-    // 80 -> 81: m15 S12e adds `ustrdist` (the strdist package's own ustrdist.ado,
+    // 79 -> 80: m15 S12c adds `fasterxtile` (by Mauricio Caceres Bravo; gtools'
+    // wrapper of gquantiles' xtile form).
+    // 80 -> 81: m15 S12e adds `ustrdist` (part of the strdist package,
     // same authors); both lanes counted 79 -> 80 and the counts met at the S12 merge.
     check(fromTable.size() == 81,
           "extcompat: communityNameTable() carries exactly the 81 documented names, got " +

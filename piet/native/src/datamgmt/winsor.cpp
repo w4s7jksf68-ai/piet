@@ -271,7 +271,7 @@ ojson runWinsorCox(const eval::ParsedCommand& parsed, SessionState& session) {
     return wcError("winsor: variable " + genName + " already defined");
   }
   if (ds->dtype(varname) != "f64") {
-    // winsor.ado "works with strings" (its own header; marksample, strok): the
+    // winsor also takes a string variable: the
     // sample is the if/in rows whose string is not empty, sorted bytewise, and
     // the h smallest / largest become the (h+1)-th smallest / largest string
     // (vs-stata bank c3d0262b3a38a0a2 `winsor make, gen(pw) p(0.1)` rc 0, r(N) 74).
@@ -322,7 +322,7 @@ ojson runWinsorCox(const eval::ParsedCommand& parsed, SessionState& session) {
     if (!rs.ok) return wcError("winsor: " + cobraFailure(rs));
     if (!cecon::native_exists(outPathS))
       return wcError("winsor: failed writing output dataset (disk full or I/O error)");
-    // the new variable is the source's type (`gen `type' generate = varlist`)
+    // the new variable is the source's type
     const auto srcMeta = session.varMeta.find(varname);
     std::optional<std::string> srcType;
     if (srcMeta != session.varMeta.end()) srcType = srcMeta->second.stataType;

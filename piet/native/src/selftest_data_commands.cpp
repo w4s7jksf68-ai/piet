@@ -723,7 +723,7 @@ void testAerGtoolsBundle() {
         for (const auto& d : displays(dup.blocks))
           dupNote = dupNote || d == "warning: duplicate variables in absorb()";
         check(dupNote, "GTOOLS/gstats hdfe: absorb(foreign foreign) prints gtools' duplicate warning");
-        // gstats winsor: a new target has its source's type (gtools' st_addvar(:type source))
+        // gstats winsor: a new target has its source's type (as gtools makes it)
         // when every value is whole. When a cut point is not whole, an integer target is
         // promoted along replace's lattice -- byte/int to float, long to double -- and so is an
         // integer variable winsorized in place under replace (user ruling 2026-11-26, m15 S12
@@ -753,8 +753,8 @@ void testAerGtoolsBundle() {
               "replaced in place to float, the fractions kept");
       }
       {
-        // gstats hdfe's conjugate gradient (m15 S12c round 3; gtools' CG modelled independently
-        // in debug/lanes/m15_S12c/r3/classify.py): r(iter)/r(feval) are gtools' own on every
+        // gstats hdfe's conjugate gradient (m15 S12c round 3; expected values from an independent
+        // model of gtools' CG): r(iter)/r(feval) are gtools' own on every
         // source. y and y/2^8 are solved as gtools solves them; y/2^12, y/2^20 and y/2^40 end
         // at gtools' absolute 2.22e-16 test before their own improvement meets tolerance(), so
         // their residuals come from the source solved at a power-of-two scale -- and are then
@@ -799,7 +799,7 @@ void testAerGtoolsBundle() {
         bool pairOk = false;
         for (const auto& d : displays(pair.blocks)) pairOk = pairOk || d == "IT=5 7";
         check(pairOk, "GTOOLS/gstats hdfe CG: y with y/2^40 solved together counts gtools' 5 7");
-        // Using all maxiter() steps (gtools never reaches its writer): existing targets and
+        // Using all maxiter() steps (gtools then writes no results): existing targets and
         // in-place sources keep their values; only a target made anew holds missing.
         auto mx = exec("gen double keep = y\ngen double old = 5\n"
                        "capture gstats hdfe y, absorb(a b c) replace maxiter(1)\n"
@@ -818,7 +818,7 @@ void testAerGtoolsBundle() {
         // glevelsof, unsorted (m15 S12c round 3): every missing kind is a level of its own,
         // hashed as the double Stata holds (.a = 2^1023 + 2^1011); whole numbers whose ranges
         // multiply past 2^63 - 1 are hashed rather than mapped to the natural numbers.
-        // Expected orders: SpookyHash V2 (seeds 0 0) modelled in debug/lanes/m15_S12c/r3/spooky.py.
+        // Expected orders: from an independent model of SpookyHash V2 (seeds 0 0).
         piet::SessionState s(workdir);
         auto r = exec("clear\nset obs 7\ngen double x = 1.5 in 1\nreplace x = .a in 2\n"
                       "replace x = 1.5 in 3\nreplace x = 0.5 in 4\nreplace x = . in 5\n"
@@ -1156,7 +1156,7 @@ void testAerUtilCounts() {
   }
 
   // ── (iv/in) `distinct a b in 1/2`: b's `in` counts rows in the order a's ─
-  // sort left. distinct.ado runs `bysort touse a` before marking b, so the
+  // sort left. distinct sorts the data by a's sample and a before it marks b, so the
   // second variable's `in 1/2` lands on the rows that sorted first (vs-stata
   // bank c776f1e228a40a8e: `distinct foreign rep78 in 1/30` on auto is 28 / 5,
   // where the first 30 rows in file order hold only 4 rep78 values).
@@ -3821,7 +3821,7 @@ void testBUG105OptNetDataVerbs() {
                                         sf)) == "r(602)",
             "m15 S12e frames use/save: a frame already in memory is r(4); an existing file "
             "without replace is r(602)");
-      // frame_save.ado declares COMPlevel(numlist integer >=0 <10 max=1 min=1):
+      // complevel() takes one integer from 0 to 9:
       // 12 is r(125), 1.5 r(126), `x` r(121), `1 2` r(123).
       const std::string base =
           "frames save \"" + workdir + "/m15_s12e_cl\", frames(g) replace complevel(";

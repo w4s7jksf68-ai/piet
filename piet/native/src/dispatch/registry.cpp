@@ -1605,7 +1605,7 @@ const std::vector<CommandSpec>& commandRegistry() {
       // does not allow them.
       {"ihstrans", {}, Family::DataMgmt, true, true, WeightPolicy::None, false,
        {"keepusing", "prefix", "casewise"}, "runIhstrans", true, {"ihstrans"}},
-      // sctorezone.ado's syntax takes [if] [in] and never reads them: every
+      // sctorezone accepts [if] [in] and ignores them: every
       // observation is shifted (bank d88cc550e5891152 `sctorezone +2 in 1/10, force`
       // "74 observations shifted"; d76d3a74119e2103 `2 in 1/10` r(1) on the shift).
       {"sctorezone", {}, Family::DataMgmt, true, true, WeightPolicy::None, false,
@@ -1682,7 +1682,7 @@ const std::vector<CommandSpec>& commandRegistry() {
       {"strdist", {}, Family::DataMgmt, true, true, WeightPolicy::None, false, {},
        "runStrdist (byte-wise Levenshtein; default new variable is literally `strdist`)",
        true, {"strdist"}},
-      // ustrdist: the same package's character-wise twin (ustrdist.ado 1.2).
+      // ustrdist: the same package's character-wise twin (ustrdist 1.2).
       {"ustrdist", {}, Family::DataMgmt, true, true, WeightPolicy::None, false, {},
        "runStrdist (character-wise Levenshtein; default new variable is literally `strdist`)",
        false, {"ustrdist"}},  // by: ustrdist r(190) not measured
@@ -2209,11 +2209,11 @@ constexpr StataQualifiers kStataQualifiers[] = {
     {"frmttable", false, false, ""},  // frmttable.ado `syntax [using/], [...]`; StataBE if r(101)
     {"gduplicates", true, true, ""},  // StataBE weights r(101) "weights not allowed"
     {"generate", true, true, ""},  // StataBE weights r(101) "weights not allowed"
-    {"geonear", false, false, ""},  // geonear.ado's syntax takes a varlist, using and options only
+    {"geonear", false, false, ""},  // geonear takes a varlist, using and options only
     {"getmata", false, false, ""},  // getmata.ado `syntax [anything] [, ...]`; StataBE if r(101)
     {"gisid", true, true, ""},  // StataBE weights r(101) "weights not allowed"
     {"gquantiles", true, true, "aweight fweight pweight"},  // StataBE iw r(101); aw/fw/pw rc 0
-    {"fasterxtile", true, true, "aweight fweight pweight"},  // fasterxtile.ado _parsewt "aweight fweight pweight"
+    {"fasterxtile", true, true, "aweight fweight pweight"},  // fasterxtile accepts aweight, fweight and pweight
     {"graph", true, true, "aweight fweight pweight"},  // StataBE `graph twoway ... [iw=]` r(101); aw/fw/pw rc 0
     {"greshape", false, false, ""},  // greshape.ado `syntax anything, ...`; StataBE if r(101)
     {"grstyle", false, false, nullptr},  // StataBE if/in r(101) (its `[aw=]` is read as a name, r(198))
@@ -2303,7 +2303,7 @@ constexpr StataQualifiers kStataQualifiers[] = {
     {"stcox", true, true, ""},  // StataBE weights r(101) "weights not allowed"
     {"streg", true, true, ""},  // StataBE `streg ... [pweight=]` r(101) "weights must be stset" (vs-stata bank 850cc61d)
     {"strdist", true, true, ""},  // StataBE weights r(101) "weights not allowed"
-    {"ustrdist", true, true, ""},  // ustrdist.ado `syntax anything [if] [in]`: no weights
+    {"ustrdist", true, true, ""},  // ustrdist takes [if] [in] but no weights
     {"stset", true, false, "fweight pweight iweight"},  // stset.ado `syntax varlist [if/] [fw pw iw/]`; StataBE in/aw r(101)
     {"sureg", true, true, "aweight fweight"},  // sureg.ado `[aw fw]`; StataBE iw/pw r(101)
     {"svyset", false, false, "pweight iweight"},  // svyset.ado `[pweight iweight/]`; StataBE if/in/aw/fw r(101)
