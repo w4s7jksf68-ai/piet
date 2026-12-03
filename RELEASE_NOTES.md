@@ -1,3 +1,98 @@
+# PIET A.4.0 / CoBrA 2.0.0 — a working Data Editor, foldable results, a reorganised Settings panel and a new De Stijl look
+
+The app reports PIET `A.4.0`, the engine CoBrA `2.0.0`. This release changes the app's interface and adds
+one command, `edit`. The engine contract stays at 2.0.0 and the app contract at 2.13.0. The engine and
+its comparison results against Stata are unchanged from A.3.0: the 35,680 matching cells and the
+categories of differing cells reported in the A.3.0 section below still stand. Corresponding source:
+this repository at tag `A.4.0`.
+
+Downloads are available for macOS arm64, Windows x64 and Ubuntu 24.04+ x86-64. The release workflow
+builds each file from this repository at tag `A.4.0`. SHA-256 files are provided alongside the
+downloads. If macOS or Windows shows a security warning the first time you open PIET, the illustrated
+First launch guides walk through it step by step:
+[English](https://w4s7jksf68-ai.github.io/piet/PIET_FIRST_LAUNCH_EN.html) and
+[Korean](https://w4s7jksf68-ai.github.io/piet/PIET_FIRST_LAUNCH_KO.html).
+
+**Data Editor**
+
+- Data ▾ > Data Editor, or the `edit` command (abbreviations `ed` and `edi`), now opens the grid for
+  editing. Before this release `edit` answered that the command was not supported. `edit` takes the same
+  variable list, `if`, `in` and `nolabel` as `browse`, so `edit fatal beertax`, `edit if year == 1988` and
+  `edit in 10/20` open an editable selection. `browse` and `list` stay read-only.
+- Click a cell, type, and press Enter. The edit is run as an ordinary command,
+  `replace var = value in N`, so it appears in Results and in History, and you can copy it into a
+  do-file. The edit is therefore as reproducible as anything else you type.
+- Enter moves down to the next cell, Tab to the next one on the right, Shift+Tab to the one on the
+  left; Escape cancels the edit. Leaving a cell by clicking elsewhere also commits it. A cell you did not
+  change issues no command.
+- Numeric cells take a number, `.` or an extended missing value `.a` to `.z`; an empty cell is `.`.
+  A cell with a value label takes the label's text or its code. String cells take any text that can be
+  written as one Stata string.
+- Input that is not valid for the variable is refused with a message in the status bar and the cell
+  keeps its old value; so is a `replace` the engine refuses ("Not changed — …").
+- The grid bar has a BROWSE / EDIT switch, so you can open the Data Browser, turn editing on to fix a
+  value, and turn it off again.
+- Editing needs to know which observation each row is. A selection from `in` or `if` says so; if a
+  selection ever does not, it is shown read-only with a note.
+
+**Results: folding command output**
+
+- Every command line that has output now shows a fold chevron, always visible. Click it, or press Enter
+  or Space on the focused command line, to hide that command's output and keep the line.
+- A folded command shows what it hides: for example `⋯ 14 lines · 1 graph`, and a red `error` marker
+  when the hidden output contains an error, so a folded failure is not missed.
+- A Fold all / Unfold all button in the Results header folds or unfolds every command at once. It is
+  hidden until some command has output.
+- ← and → on a focused command line fold and unfold it. ⌥← and ⌥→ fold and unfold the command that the
+  ⌥↑ and ⌥↓ group navigation has selected (they do nothing while you are typing in a text field).
+- Output that keeps arriving for a command you have folded, such as a do-file still running, stays
+  folded, and its summary keeps counting.
+- Find (⌘F) opens a folded command when the current match is inside it.
+
+**Settings**
+
+- The Settings panel is organised into four categories: Engine, Paths, Display and Features. Each says
+  whether its changes apply at once or when you press Apply; a few paths take effect after a restart,
+  and the field says so.
+- Apply is marked ("Apply •") while there are unsaved changes in Engine, Paths or Features.
+- Style (Boring or De Stijl) and Theme (Light or Dark) can now be chosen in Display, as well as with the
+  toolbar buttons; the two stay in step.
+
+**Do-file Editor**
+
+- File ▾ > Open sample do-file loads a short commented do-file into the Do-file Editor without running
+  it. It works on the bundled `fatalities` data: describing the data, building a rate, pooled and robust
+  regressions, a state fixed-effects fit and a scatter plot. Press Run to execute it. Like Open do-file,
+  it replaces what is in the editor.
+- Fixed: the line numbers beside the editor did not update when a file was opened (or when Clear was
+  pressed) until you typed something. They now refresh at once.
+
+**De Stijl style (light theme)**
+
+The light De Stijl look now follows its original design: a wordmark drawn in orthogonal letterforms,
+blue planes for the active view tabs and the Results header, heavier black rules between panes, a yellow
+strip while a command is running, and a square status indicator (filled blue when the engine is ready,
+hollow red when it cannot be reached). The Boring style and the dark De Stijl look are unchanged.
+
+**Known gaps**
+
+- An edit in the Data Editor cannot be undone with ⌘Z. To go back, run another `replace` with the old
+  value.
+- Extended missing values `.a` to `.z` can be typed into a cell and are stored, but the grid displays
+  every missing value as `.`.
+- Text that cannot be written safely as a Stata string, such as line breaks or a backslash in front of
+  a backtick or `$`, is refused in a string cell.
+- The Do-file Editor still has no Save. Open do-file and Run work, but changes made in the editor
+  cannot be written back from it.
+- The engine's known gaps are those of A.3.0, listed in its section below.
+
+**Checks on this tree:** before publication, the full internal gate on the code of this release
+(the application self-test, the ten wave answer books, 365 frozen
+outputs, 112 engine unit tests, 148 correctness gates, 1,404 interface checks, the native interface
+smoke journey of 25 steps, registry, transport and probe checks) passed. In GitHub Actions, as before:
+the build and tests on macOS, Windows and Ubuntu, and the downloads built from the commit at this tag
+by `.github/workflows/release.yml`.
+
 # PIET A.3.0 / CoBrA 2.0.0 — 35,680 of 39,290 recorded Stata 19.5 cells match; IV, quantile and nonlinear fits reworked
 
 The app reports PIET `A.3.0`, the engine CoBrA `2.0.0`. The engine contract moves from 1.28.0 to

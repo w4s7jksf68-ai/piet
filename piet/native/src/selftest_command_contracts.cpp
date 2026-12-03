@@ -3828,3 +3828,114 @@ void testAerB4AbbrevFloor() {
 
   fs::remove_all(workdir, ec);
 }
+
+
+// --- `edit` / `ed` / `edi`: the Data Editor's command (toolbar Data > Data
+// Editor (edit)). Stata's edit takes browse's syntax (varlist, if, in,
+// nolabel) and opens the same grid with editing switched on. The expected
+// values here are that contract, not a Stata number: every `edit` form must
+// produce exactly the block its `browse` twin produces, except that the
+// block's `editable` is true (the frontend's grid reads that flag in
+// grid.js load()), while browse and list stay read-only. With no data, edit
+// answers browse's own no_data_loaded.
+// Oracle: the frozen piet2 cell corpus tests/eval/piet2/cells/test_cell_edit.jsonl
+// (line 1: `edit` -> one browse block with "editable": true; line 2: `browse`
+// -> the same shape with "editable": false), recorded from the pre-native
+// backend that served this command.
+// Seeded RED: main 0092d3996 (no `edit` registry row) answered every `edit`,
+// `ed` and `edi` here with unsupported_command, with and without data
+// (measured through piet_native --run-block, 2026-12-03).
+void testEditOpensEditableBrowse() {
+  std::printf("[selftest] --- edit/ed/edi: browse's block with an editable grid ---\n");
+  namespace fs = std::filesystem;
+  const std::string workdir =
+      (fs::temp_directory_path() / "piet_native_selftest_edit_editable").u8string();
+  std::error_code ec;
+  fs::remove_all(workdir, ec);
+  fs::create_directories(workdir, ec);
+
+  // The command's own echo names the spelling typed, so it is left out of
+  // every comparison.
+  auto meat = [](const nlohmann::json& blocks) {
+    nlohmann::json out = nlohmann::json::array();
+    for (const auto& b : blocks) {
+      if (b.is_object() && b.value("type", std::string()) == "echo") continue;
+      out.push_back(b);
+    }
+    return out;
+  };
+  auto firstOf = [](const nlohmann::json& blocks, const std::string& type) {
+    for (const auto& b : blocks)
+      if (b.is_object() && b.value("type", std::string()) == type) return b;
+    return nlohmann::json();
+  };
+  auto editableText = [](const nlohmann::json& b) {
+    return b.is_object() && b.contains("editable") ? b["editable"].dump() : std::string("absent");
+  };
+
+  // No data: the same refusal browse gives.
+  {
+    piet::SessionState session(workdir);
+    const nlohmann::json e = firstOf(meat(piet::dispatch("edit", session)), "error");
+    const nlohmann::json b = firstOf(meat(piet::dispatch("browse", session)), "error");
+    check(e.value("code", std::string()) == "no_data_loaded" &&
+              e.value("code", std::string()) == b.value("code", std::string()),
+          "edit with no data answers browse's no_data_loaded. Got edit code `" +
+              e.value("code", std::string()) + "`, browse code `" +
+              b.value("code", std::string()) + "`");
+  }
+
+  piet::SessionState session(workdir);
+  (void)piet::dispatch("sysuse fatalities, clear", session);
+
+  // Each pair: the edit spelling, and the browse command it must mirror.
+  static const std::vector<std::pair<std::string, std::string>> kPairs = {
+      {"edit", "browse"},
+      {"ed", "browse"},
+      {"edi", "browse"},
+      {"edit beertax year if beertax > 2", "browse beertax year if beertax > 2"},
+      {"edit in 1/5", "browse in 1/5"},
+      {"ed state year beertax", "browse state year beertax"},
+      {"edit in 1/3, nolabel", "browse in 1/3, nolabel"},
+  };
+  for (const auto& [editCmd, browseCmd] : kPairs) {
+    const nlohmann::json eb = meat(piet::dispatch(editCmd, session));
+    const nlohmann::json bb = meat(piet::dispatch(browseCmd, session));
+    const nlohmann::json e = firstOf(eb, "browse");
+    const nlohmann::json b = firstOf(bb, "browse");
+    check(e.is_object() && e.value("editable", false) == true,
+          "`" + editCmd + "` returns a browse block with editable true. Got editable " +
+              editableText(e) + " in " + std::to_string(eb.size()) + " block(s)");
+    check(b.is_object() && b.value("editable", true) == false,
+          "`" + browseCmd + "` stays read-only (editable false). Got editable " + editableText(b));
+    // Apart from the flag, the two blocks are the same block.
+    nlohmann::json eAsBrowse = eb;
+    for (auto& blk : eAsBrowse)
+      if (blk.is_object() && blk.value("type", std::string()) == "browse") blk["editable"] = false;
+    check(eb.size() == bb.size() && eAsBrowse == bb,
+          "`" + editCmd + "` carries the same rows, columns and window as `" + browseCmd +
+              "`. Got " + std::to_string(eb.size()) + " vs " + std::to_string(bb.size()) +
+              " block(s)");
+  }
+
+  // list keeps its read-only listing.
+  {
+    const nlohmann::json l = firstOf(meat(piet::dispatch("list in 1/2", session)), "browse");
+    check(l.is_object() && l.value("editable", true) == false,
+          "`list in 1/2` stays read-only beside edit. Got editable " + editableText(l));
+  }
+
+  // A refusal passes through unchanged: a bad option or an unknown variable is
+  // browse's error, not an editable grid.
+  for (const auto& [editCmd, browseCmd] :
+       std::vector<std::pair<std::string, std::string>>{{"edit, bogusopt", "browse, bogusopt"},
+                                                        {"edit nosuchvar", "browse nosuchvar"}}) {
+    const nlohmann::json e = firstOf(meat(piet::dispatch(editCmd, session)), "error");
+    const nlohmann::json b = firstOf(meat(piet::dispatch(browseCmd, session)), "error");
+    check(e.is_object() && b.is_object() && e == b,
+          "`" + editCmd + "` refuses exactly as `" + browseCmd + "` does. Got edit `" +
+              e.value("message", std::string()) + "`");
+  }
+
+  fs::remove_all(workdir, ec);
+}

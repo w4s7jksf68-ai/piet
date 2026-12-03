@@ -3,21 +3,27 @@
 // Do-file buffer identity, dirty state, selection, and editor-run interaction.
 
 import { normalizeSmartQuotes } from './input-text.js';
-import { setGutterErrorLine } from './gutter.js';
+import { setGutterErrorLine, refreshGutter } from './gutter.js';
+import { SAMPLE_DO_TEXT } from './sample-do.js';
 
 export function createEditorController({ layout, isBusy, setBusy, runDoSourceCore, flashStatus }) {
   let _doEditorPath = null;
+  // A name for a buffer with no file behind it (the bundled sample): shown in
+  // the title only, never as a path. Any real file path replaces it.
+  let _doEditorLabel = null;
   let _doEditorDirty = false;
   const { dockSurface, closeAllOverlays, syncViewTabs, _isOverlayOpen, isSplitOn, onViewTabClick } = layout;
 
   function setDoEditorText(src) {
     const ta = document.getElementById('doedit-text');
     if (ta && typeof src === 'string') ta.value = src;
+    refreshGutter();       // a programmatic load fires no 'input' event
     markDoEditorClean();   // a fresh load has no unsaved changes yet
   }
 
   function setDoEditorPath(path) {
     _doEditorPath = (path && typeof path === 'string') ? path : null;
+    _doEditorLabel = null;
     renderDoEditorTitle();
   }
 
@@ -30,9 +36,25 @@ export function createEditorController({ layout, isBusy, setBusy, runDoSourceCor
       el.textContent = `Do-file Editor — ${base}${mark}`;
       el.title = _doEditorPath;
     } else {
-      el.textContent = `Do-file Editor${mark}`;
+      el.textContent = _doEditorLabel ? `Do-file Editor — ${_doEditorLabel}${mark}` : `Do-file Editor${mark}`;
       el.removeAttribute('title');
     }
+  }
+
+  // File ▾ > Open sample do-file: load the bundled sample WITHOUT running it.
+  // Like Open do-file…, it replaces the buffer without asking (the editor has
+  // no Save); the flash says so when unsaved text was replaced. Not a file, so
+  // no path and no Recent entry.
+  function openSampleDoFile() {
+    const ta = document.getElementById('doedit-text');
+    const replacedUnsaved = _doEditorDirty && !!ta && ta.value.trim() !== '';
+    setDoEditorText(SAMPLE_DO_TEXT);
+    setDoEditorPath(null);
+    _doEditorLabel = 'sample';
+    renderDoEditorTitle();
+    openDoEditor();
+    flashStatus('Sample do-file loaded — press ▶ Run to execute it'
+      + (replacedUnsaved ? ' (replaced unsaved text)' : ''), 4000);
   }
 
   function markDoEditorDirty() {
@@ -136,6 +158,10 @@ export function createEditorController({ layout, isBusy, setBusy, runDoSourceCor
     // column in split-view, opens the exclusive overlay in single-view.
     const doEditLink = document.querySelector('[data-action="doedit"]');
     if (doEditLink) doEditLink.addEventListener('click', e => { e.preventDefault(); onViewTabClick('doedit-overlay', openDoEditor, closeDoEditor); });
+    // File ▾ > Open sample do-file (the menu closes itself on any item click —
+    // app-navigation.js).
+    const sampleLink = document.querySelector('[data-action="do-sample"]');
+    if (sampleLink) sampleLink.addEventListener('click', e => { e.preventDefault(); openSampleDoFile(); });
     // UX-047: #doedit-close (the "← Back to Results" button) was removed from
     // index.html — Escape + the Results view tab generalize it (III-6). Its
     // wiring is gone too, not just left as a guarded no-op.
@@ -143,6 +169,7 @@ export function createEditorController({ layout, isBusy, setBusy, runDoSourceCor
     if (doEditClear) doEditClear.addEventListener('click', () => {
       const ta = document.getElementById('doedit-text');
       if (ta) { ta.value = ''; ta.focus(); }
+      refreshGutter();
       markDoEditorClean();   // dirty dot (P8.1-T5): Clear is itself a no-unsaved-changes state
     });
     const doEditRun = document.getElementById('doedit-run');
@@ -227,5 +254,5 @@ export function createEditorController({ layout, isBusy, setBusy, runDoSourceCor
     });
   }
 
-  return { setDoEditorText, setDoEditorPath, renderDoEditorTitle, markDoEditorDirty, markDoEditorClean, selectEditorLine, openDoEditor, closeDoEditor, runDoEditor, runDoEditorSelection, _runEditorBuffer, bindControls, bindNavigationEvents };
+  return { setDoEditorText, setDoEditorPath, renderDoEditorTitle, openSampleDoFile, markDoEditorDirty, markDoEditorClean, selectEditorLine, openDoEditor, closeDoEditor, runDoEditor, runDoEditorSelection, _runEditorBuffer, bindControls, bindNavigationEvents };
 }

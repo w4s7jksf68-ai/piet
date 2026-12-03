@@ -987,7 +987,7 @@ bool route_describe(std::string& cmd,
   // the tokenizer's registry-driven `in` gate exactly as `list in 1/5` does
   // (that gate resolves the command token through registry::findByName, so
   // a dispatcher-only alias would route but then be rejected for `in`).
-  if (cmd == "list" || cmd == "browse" || cmd == "br" || cmd == "l") {
+  if (cmd == "list" || cmd == "browse" || cmd == "br" || cmd == "l" || cmd == "edit") {
     // BUG-336 (batch 2): known set measured from the handler body -- runList renders a GUI grid: noobs/clean are presentation flags whose effect the grid already
     // satisfies (output byte-identical, measured) and the p8 wave + maxperf corpus use them.
     if (auto err = eval::rejectUnknownOptions(parsed.opts, kVocabList.known, kVocabList.unimplemented)) {
@@ -1101,8 +1101,12 @@ bool route_describe(std::string& cmd,
       blocks.push_back(ojson(handlers::runListStata(names, parsed, session, lo)));
       return true;
     }
-    blocks.push_back(ojson(handlers::runList(vl, parsed.ifExpr, parsed.inRange, session,
-                                             listNoLabel, /*wholeSelection=*/true)));
+    ojson browseBlock = ojson(handlers::runList(vl, parsed.ifExpr, parsed.inRange, session,
+                                                listNoLabel, /*wholeSelection=*/true));
+    // `edit` is browse with the grid open for editing; errors pass through as-is.
+    if (cmd == "edit" && browseBlock.value("type", std::string()) == "browse")
+      browseBlock["editable"] = true;
+    blocks.push_back(std::move(browseBlock));
     return true;
   }
 

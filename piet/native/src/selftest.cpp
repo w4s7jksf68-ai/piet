@@ -263,6 +263,8 @@ int runSelftest() {
   // regression W2 shipped. Every leg cites the StataBE line that settles it.
   testW1bVceAbbrev();
   testAerB4AbbrevFloor();
+  // edit/ed/edi: browse's block, with the grid open for editing.
+  testEditOpensEditableBrowse();
   // AER scope-2 B4 P0-C: ivreg2 certified `robust` and `small` while dropping
   // both. The assertion is the standard ERROR, and the discriminator is that
   // the three arms must differ — an rc-only test passes on the broken build.

@@ -44,9 +44,26 @@
 
   <!-- ── Toolbar (row 1) ────────────────────────────────────────────────── -->
   <header id="toolbar" role="banner">
-    <!-- Maker's mark: Mondrian mini-composition (hidden in Boring mode via CSS) -->
+    <!-- Maker's mark: Mondrian mini-composition (hidden in Boring mode via CSS).
+         Two compositions, switched by CSS: .mark-classic (18px, shown in
+         De Stijl dark) and .mark-framed (22px, closed outer frame — the
+         De Stijl mockup's mark, shown in De Stijl light). -->
     <span class="toolbar-mark" aria-hidden="true">
-      <svg viewBox="0 0 18 18" xmlns="http://www.w3.org/2000/svg">
+      <svg class="mark-framed" viewBox="0 0 22 22" xmlns="http://www.w3.org/2000/svg">
+        <rect width="22" height="22" fill="#faf9f8"/>
+        <!-- black rules, outer frame included -->
+        <rect x="0"    y="0"    width="2.4" height="22"  fill="#111"/>
+        <rect x="0"    y="0"    width="22"  height="2.4" fill="#111"/>
+        <rect x="0"    y="13"   width="22"  height="2.4" fill="#111"/>
+        <rect x="13"   y="0"    width="2.4" height="22"  fill="#111"/>
+        <rect x="19.6" y="0"    width="2.4" height="22"  fill="#111"/>
+        <rect x="0"    y="19.6" width="22"  height="2.4" fill="#111"/>
+        <!-- composition blocks -->
+        <rect x="2.4"  y="2.4"  width="10.6" height="10.6" fill="#d42a1c"/>  <!-- red -->
+        <rect x="15.4" y="2.4"  width="4.2"  height="10.6" fill="#1850a8"/>  <!-- blue -->
+        <rect x="2.4"  y="15.4" width="10.6" height="4.2"  fill="#f4c20d"/>  <!-- yellow -->
+      </svg>
+      <svg class="mark-classic" viewBox="0 0 18 18" xmlns="http://www.w3.org/2000/svg">
         <!-- Mondrian maker's-mark: black rules + one block each of the three primaries -->
         <rect width="18" height="18" fill="#faf9f8"/>
         <!-- black grid rules -->
@@ -61,7 +78,16 @@
       </svg>
     </span>
 
-    <span class="toolbar-wordmark" aria-label="PIET">PIET</span>
+    <!-- Wordmark: plain text "PIET" (Boring, De Stijl dark) or, in De Stijl
+         light, orthogonal straight-stroke letterforms in white on a black
+         block — switched by CSS. No whitespace text nodes anywhere inside
+         (line breaks live in the comments), so its text is still just
+         "PIET" and the text-only rendering is unchanged. -->
+    <span class="toolbar-wordmark" aria-label="PIET"><span class="wordmark-text">PIET</span><svg class="wordmark-svg" viewBox="0 0 49 16" xmlns="http://www.w3.org/2000/svg" fill="#ffffff" aria-hidden="true"><!--
+      P --><rect x="0" y="0" width="4" height="16"/><rect x="4" y="0" width="8" height="4"/><rect x="8" y="4" width="4" height="4"/><rect x="4" y="8" width="8" height="4"/><!--
+      I --><rect x="15" y="0" width="4" height="16"/><!--
+      E --><rect x="22" y="0" width="4" height="16"/><rect x="26" y="0" width="8" height="4"/><rect x="26" y="6" width="6" height="4"/><rect x="26" y="12" width="8" height="4"/><!--
+      T --><rect x="37" y="0" width="12" height="4"/><rect x="41" y="4" width="4" height="12"/></svg></span>
 
     <span class="toolbar-file" id="toolbar-filename">&nbsp;</span>
 
@@ -126,6 +152,9 @@
                app.js's existing generic "[data-run] -> runCommand()" wiring
                (init(), same mechanism as the Data ▾ items below), no new JS. -->
           <a href="#" data-run="sysuse fatalities">Open sample dataset</a>
+          <!-- Loads js/sample-do.js into the Do-file Editor without running it
+               (editor.js's openSampleDoFile). -->
+          <a href="#" data-action="do-sample">Open sample do-file</a>
           <!-- B3 (P8-S6): Recent files — last ~8 opened data/do files,
                persisted in localStorage (app.js's trackRecentFile/
                renderRecentFiles). Hidden as a whole group until there is at
@@ -194,6 +223,9 @@
              same Blob→URL.createObjectURL→a.download idiom as the PNG graph
              export and the esttab CSV export). Confirmation is a status-bar
              flash (W10: no modal), not a dialog. -->
+        <!-- Fold all / Unfold all command groups; console.js owns its label
+             and keeps it hidden while no command has output to fold. -->
+        <button class="btn-fold-all" id="btn-fold-all" type="button" hidden>Fold all</button>
         <button class="btn-save-results" id="btn-save-results" title="Save the results log to a text file">Save Results…</button>
         <button class="btn-clear" id="btn-clear" title="Clear console">× clear</button>
       </div>
@@ -235,7 +267,7 @@
           <!-- white cells (breathing room) -->
           <rect x="64"  y="104" width="172" height="52"  fill="#faf9f8"/>
         </svg>
-        <div class="empty-text">. Try sysuse fatalities, then regress fatal beertax unemp, robust — or File ▾ &gt; Open sample dataset</div>
+        <div class="empty-text">. Try sysuse fatalities, then regress fatal beertax unemp, robust — or File ▾ &gt; Open sample dataset / sample do-file</div>
       </div>
 
       <!-- Append-only block log (z-index 2) -->
@@ -432,51 +464,48 @@
     </div>
 
     <!-- Settings overlay (2.2.0 item D) (console-overlay; visibility = .open
-         class). Two groups: engine/scratch settings persisted natively via the
+         class). Four categories, a vertical tab list on the left (a row above
+         the content when the overlay is narrow). Two kinds of setting: engine,
+         path and feature settings persisted natively via the
          settings.get/settings.set app-shell bridge routes (restart-to-apply
-         where noted), and display settings persisted in localStorage (apply
-         live). "Apply" writes the native group; the localStorage group applies
-         on change. -->
+         where noted), saved by "Apply"; and display settings persisted in
+         localStorage, applied on change. Every pane stays in the DOM (inactive
+         ones [hidden]), so Apply reads every field whichever one is showing.
+         settings.js marks Apply ("Apply •") while an Apply field differs from
+         what was loaded. -->
     <div id="settings-overlay" class="console-overlay">
       <div class="doedit-bar">
         <span class="doedit-title">Settings</span>
         <span class="doedit-actions">
-          <button id="settings-apply" class="doedit-btn doedit-run" type="button">Apply</button>
+          <button id="settings-apply" class="doedit-btn" type="button">Apply</button>
           <!-- BUG-095 (P8.1-T1): visible exit — see About's note. -->
           <button id="settings-close" class="doedit-btn" type="button" title="Close (Esc)" aria-label="Close Settings">&#x2715;</button>
         </span>
       </div>
+      <div class="settings-main">
+      <div class="settings-nav" role="tablist" aria-label="Settings categories" aria-orientation="vertical">
+        <button type="button" role="tab" class="settings-tab" id="settings-tab-engine" data-cat="engine"
+                aria-controls="settings-pane-engine" aria-selected="true">Engine</button>
+        <button type="button" role="tab" class="settings-tab" id="settings-tab-paths" data-cat="paths"
+                aria-controls="settings-pane-paths" aria-selected="false" tabindex="-1">Paths</button>
+        <button type="button" role="tab" class="settings-tab" id="settings-tab-display" data-cat="display"
+                aria-controls="settings-pane-display" aria-selected="false" tabindex="-1">Display</button>
+        <button type="button" role="tab" class="settings-tab" id="settings-tab-features" data-cat="features"
+                aria-controls="settings-pane-features" aria-selected="false" tabindex="-1">Features</button>
+      </div>
       <div id="settings-body" class="settings-body">
+      <section id="settings-pane-engine" class="settings-pane" role="tabpanel" data-cat="engine"
+               aria-labelledby="settings-tab-engine">
+        <h3 class="settings-h">Engine</h3>
+        <p class="settings-applies">Saved when you press Apply.</p>
         <p id="settings-sysinfo" class="settings-sysinfo"></p>
 
-        <h3 class="settings-h">Engine &amp; scratch <span class="settings-note">(persisted on this machine)</span></h3>
-
         <div class="settings-row">
-          <label for="set-scratch-path">Scratch directory</label>
-          <input type="text" id="set-scratch-path" class="settings-input" spellcheck="false"
-                 autocomplete="off" placeholder="(default: $PIET_WORKDIR or /tmp)">
-          <span class="settings-hint">Where per-command scratch datasets are written. <em>Restart to apply.</em></span>
-        </div>
-
-        <div class="settings-row">
-          <label for="set-workdir">Default working directory</label>
-          <input type="text" id="set-workdir" class="settings-input" spellcheck="false"
-                 autocomplete="off" placeholder="(default: ~/Documents)">
-          <span class="settings-hint">Where relative <code>use</code>/<code>save</code> paths resolve. <em>Restart to apply.</em></span>
-        </div>
-
-        <!-- N1 (P8.1-W2, contract_B v2.4.0): "Export folder" — bound to the
-             native settings' default_export_dir. Empty (default) = ask every
-             time via a native Save panel; a real save (app.js's svgToPng()/
-             onSaveResults()) writes straight here with no dialog when set —
-             composeDefaultPath(). Applies immediately (no restart), unlike
-             scratch/working directory above, since it's only consulted at
-             the moment of a save click. -->
-        <div class="settings-row">
-          <label for="set-export-dir">Export folder</label>
-          <input type="text" id="set-export-dir" class="settings-input" spellcheck="false"
-                 autocomplete="off" placeholder="(empty = ask every time)">
-          <span class="settings-hint">Where PNG graph exports and Save Results write to. Empty = ask every time (a native Save panel).</span>
+          <label for="set-cores">Compute cores</label>
+          <select id="set-cores" class="settings-input settings-select">
+            <option value="0">Auto (all available)</option>
+          </select>
+          <span class="settings-hint">Total core budget: the engine's threads and BLAS pool follow it, and a parallel block divides it among its workers. Applies to the next command.</span>
         </div>
 
         <div class="settings-row">
@@ -491,20 +520,18 @@
         </div>
 
         <div class="settings-row">
-          <label for="set-cores">Compute cores</label>
-          <select id="set-cores" class="settings-input settings-select">
-            <option value="0">Auto (all available)</option>
-          </select>
-          <span class="settings-hint">Total core budget: the engine's threads and BLAS pool follow it, and a parallel block divides it among its workers. Applies to the next command.</span>
-        </div>
-
-        <div class="settings-row">
           <label for="set-provenance">Provenance hash</label>
           <span class="settings-checkbox-wrap">
             <input type="checkbox" id="set-provenance">
           </span>
           <span class="settings-hint">Provenance embeds a hash of your exact input data in each result (for reproducibility). Off by default to keep results lean; turn on before archiving results you'll need to reproduce.</span>
         </div>
+      </section>
+
+      <section id="settings-pane-paths" class="settings-pane" role="tabpanel" data-cat="paths"
+               aria-labelledby="settings-tab-paths" hidden>
+        <h3 class="settings-h">Paths</h3>
+        <p class="settings-applies">Saved when you press Apply.</p>
 
         <div class="settings-row">
           <label for="set-follow-do-folder">Open do-files in their own folder</label>
@@ -513,6 +540,114 @@
           </span>
           <span class="settings-hint">Opening a do-file moves the working directory to its folder, so relative paths find the files beside it, unless you have chosen a directory yourself with cd or a default working directory. Turn off to match Stata, which stays put. Applies to the next do-file you open.</span>
         </div>
+
+        <!-- N1 (P8.1-W2, contract_B v2.4.0): "Export folder" — bound to the
+             native settings' default_export_dir. Empty (default) = ask every
+             time via a native Save panel; a real save (app.js's svgToPng()/
+             onSaveResults()) writes straight here with no dialog when set —
+             composeDefaultPath(). Applies immediately (no restart), unlike
+             scratch/working directory below, since it's only consulted at
+             the moment of a save click. -->
+        <div class="settings-row">
+          <label for="set-export-dir">Export folder</label>
+          <input type="text" id="set-export-dir" class="settings-input" spellcheck="false"
+                 autocomplete="off" placeholder="(empty = ask every time)">
+          <span class="settings-hint">Where PNG graph exports and Save Results write to. Empty = ask every time (a native Save panel).</span>
+        </div>
+
+        <div class="settings-row">
+          <label for="set-workdir">Default working directory</label>
+          <input type="text" id="set-workdir" class="settings-input" spellcheck="false"
+                 autocomplete="off" placeholder="(default: ~/Documents)">
+          <span class="settings-hint">Where relative <code>use</code>/<code>save</code> paths resolve. <em>Restart to apply.</em></span>
+        </div>
+
+        <div class="settings-row">
+          <label for="set-scratch-path">Scratch directory</label>
+          <input type="text" id="set-scratch-path" class="settings-input" spellcheck="false"
+                 autocomplete="off" placeholder="(default: $PIET_WORKDIR or /tmp)">
+          <span class="settings-hint">Where per-command scratch datasets are written. <em>Restart to apply.</em></span>
+        </div>
+      </section>
+
+      <section id="settings-pane-display" class="settings-pane" role="tabpanel" data-cat="display"
+               aria-labelledby="settings-tab-display" hidden>
+        <h3 class="settings-h">Display</h3>
+        <p class="settings-applies">Applies immediately.</p>
+
+        <div class="settings-row">
+          <label for="set-fontsize">Editor &amp; results font size</label>
+          <select id="set-fontsize" class="settings-input settings-select">
+            <option value="small">Small</option>
+            <option value="medium">Medium (default)</option>
+            <option value="large">Large</option>
+          </select>
+          <span class="settings-hint">Scales the monospace console, do-file editor, and data browser text.</span>
+        </div>
+
+        <!-- Style and Theme mirror the toolbar's #mode-toggle / #theme-toggle:
+             the same toggleMode()/toggleTheme() in settings.js, kept in step
+             both ways by syncThemeButtons(). -->
+        <div class="settings-row">
+          <label for="set-style">Style</label>
+          <select id="set-style" class="settings-input settings-select">
+            <option value="boring">Boring</option>
+            <option value="destijl">De Stijl</option>
+          </select>
+          <span class="settings-hint">Same as the toolbar's style button.</span>
+        </div>
+
+        <div class="settings-row">
+          <label for="set-theme">Theme</label>
+          <select id="set-theme" class="settings-input settings-select">
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+          <span class="settings-hint">Same as the toolbar's Light/Dark button. Choosing one turns off Follow system appearance.</span>
+        </div>
+
+        <!-- D5 (mockup UIUX-P8-mockup-v3-pipboy.html §1a/§5): Light/Dark follows
+             the OS's prefers-color-scheme instead of the manually-persisted
+             choice. Off by default (byte-stable Boring-Light on a fresh
+             install); localStorage-only, same idiom as auto-summarize
+             (app.js's setFollowSystemTheme()). A manual Light/Dark toolbar
+             click turns this back off. -->
+        <div class="settings-row">
+          <label for="set-follow-system-theme">Follow system appearance</label>
+          <span class="settings-checkbox-wrap">
+            <input type="checkbox" id="set-follow-system-theme">
+          </span>
+          <span class="settings-hint">Light/Dark automatically tracks your OS setting. Clicking the toolbar's Light/Dark toggle switches to manual and turns this off.</span>
+        </div>
+      </section>
+
+      <section id="settings-pane-features" class="settings-pane" role="tabpanel" data-cat="features"
+               aria-labelledby="settings-tab-features" hidden>
+        <h3 class="settings-h">Features</h3>
+        <h4 class="settings-sub">Applies immediately</h4>
+
+        <div class="settings-row">
+          <label for="set-paste-autorun">Run pasted blocks immediately</label>
+          <span class="settings-checkbox-wrap">
+            <input type="checkbox" id="set-paste-autorun">
+          </span>
+          <span class="settings-hint">Mirror of the do-file editor's paste toggle: run a multi-line paste at once instead of loading the editor.</span>
+        </div>
+
+        <!-- B14(b): frontend-only quick-stats convenience for the Variables
+             panel's detail card (B13) — auto-dispatches `summarize` through
+             the same command path a typed command uses, echoed "(auto)" in
+             the log. Off by default; localStorage-only, same idiom as the
+             paste-autorun checkbox above (app.js's setAutoSummarize()). -->
+        <div class="settings-row">
+          <label for="set-auto-summarize">Auto-summarize on load</label>
+          <span class="settings-checkbox-wrap">
+            <input type="checkbox" id="set-auto-summarize">
+          </span>
+          <span class="settings-hint">Runs <code>summarize</code> automatically after a dataset loads, so the variable card's quick-stats are ready without typing it yourself. Off by default — keeps the log free of commands you didn't ask for.</span>
+        </div>
+
+        <h4 class="settings-sub">Saved when you press Apply</h4>
 
         <!-- WS-B (extcompat): the durable half of the first-run choice. The
              `set extcompat on|off` command moves the SESSION only, on purpose;
@@ -562,54 +697,11 @@
             <span id="set-tab-summarize-ceiling">200,000</span> with summarize(). Apply, and the next
             command uses the new limits.</span>
         </div>
-
-        <h3 class="settings-h">Display <span class="settings-note">(applied immediately)</span></h3>
-
-        <div class="settings-row">
-          <label for="set-fontsize">Editor &amp; results font size</label>
-          <select id="set-fontsize" class="settings-input settings-select">
-            <option value="small">Small</option>
-            <option value="medium">Medium (default)</option>
-            <option value="large">Large</option>
-          </select>
-          <span class="settings-hint">Scales the monospace console, do-file editor, and data browser text.</span>
-        </div>
-
-        <div class="settings-row">
-          <label for="set-paste-autorun">Run pasted blocks immediately</label>
-          <span class="settings-checkbox-wrap">
-            <input type="checkbox" id="set-paste-autorun">
-          </span>
-          <span class="settings-hint">Mirror of the do-file editor's paste toggle: run a multi-line paste at once instead of loading the editor.</span>
-        </div>
-
-        <!-- B14(b): frontend-only quick-stats convenience for the Variables
-             panel's detail card (B13) — auto-dispatches `summarize` through
-             the same command path a typed command uses, echoed "(auto)" in
-             the log. Off by default; localStorage-only, same idiom as the
-             paste-autorun checkbox above (app.js's setAutoSummarize()). -->
-        <div class="settings-row">
-          <label for="set-auto-summarize">Auto-summarize on load</label>
-          <span class="settings-checkbox-wrap">
-            <input type="checkbox" id="set-auto-summarize">
-          </span>
-          <span class="settings-hint">Runs <code>summarize</code> automatically after a dataset loads, so the variable card's quick-stats are ready without typing it yourself. Off by default — keeps the log free of commands you didn't ask for.</span>
-        </div>
-
-        <!-- D5 (mockup UIUX-P8-mockup-v3-pipboy.html §1a/§5): Light/Dark follows
-             the OS's prefers-color-scheme instead of the manually-persisted
-             choice. Off by default (byte-stable Boring-Light on a fresh
-             install); localStorage-only, same idiom as auto-summarize above
-             (app.js's setFollowSystemTheme()). A manual Light/Dark toolbar
-             click turns this back off. -->
-        <div class="settings-row">
-          <label for="set-follow-system-theme">Follow system appearance</label>
-          <span class="settings-checkbox-wrap">
-            <input type="checkbox" id="set-follow-system-theme">
-          </span>
-          <span class="settings-hint">Light/Dark automatically tracks your OS setting. Clicking the toolbar's Light/Dark toggle switches to manual and turns this off.</span>
-        </div>
-
+      </section>
+      </div><!-- /#settings-body -->
+      </div><!-- /.settings-main -->
+      <!-- Outside the panes, so a save's result shows whichever category is open. -->
+      <div class="settings-foot">
         <p id="settings-status" class="settings-status" role="status" aria-live="polite"></p>
       </div>
     </div>

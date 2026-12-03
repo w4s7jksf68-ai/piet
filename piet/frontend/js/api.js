@@ -37,7 +37,7 @@
 // transport-error family in contract_B) — see internal note piet/CONTRACT.md's
 // 2.0.0 entry for the ratified rationale.
 import { ApiError } from './api-error.js';
-import { MOCK_VARLIST, MOCK_BROWSE, MOCK_HISTORY, mockCommand, mockVarDetail } from './api-mock.js';
+import { MOCK_VARLIST, MOCK_HISTORY, mockCommand, mockVarDetail, mockBrowsePage } from './api-mock.js';
 
 export { ApiError };
 
@@ -208,10 +208,7 @@ export class HTTPClient {
 
   // ── GET /api/browse ─────────────────────────────────────────────────────────
   async browse(offset = 0, limit = 200, vars) {
-    if (this.mock) {
-      const page = { ...MOCK_BROWSE, offset, limit };
-      return page;
-    }
+    if (this.mock) return mockBrowsePage({ offset, limit });
     const params = { offset, limit };
     if (vars) params.vars = Array.isArray(vars) ? vars.join(',') : vars;
     return this._get('/api/browse', params);

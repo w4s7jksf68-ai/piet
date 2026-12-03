@@ -9,19 +9,20 @@ cache-busting queries by the DOM runner, so their state must stay in those files
 
 | Feature | Owner |
 |---|---|
-| Do-file contents, selection, editing and dirty state | `editor.js` |
+| Do-file contents, selection, editing and dirty state; File ▾ > Open sample do-file | `editor.js` |
+| The bundled sample do-file's text | `sample-do.js` |
 | Single-line input and command history navigation | `command-input.js` |
 | Command/do execution, busy state, dataset mutation and file routing | `execution.js` |
 | Progress polling/events, cancel control and dropped-file events | `run-progress.js` |
 | Kernel input requests and completion dialogs | `request-dialog.js` |
 | Pane composition, split ratios and view tabs | `layout.js` |
-| Appearance, settings cache/consent and native UI-state persistence | `settings.js` |
+| Appearance, Settings panel (categories, Apply state), settings cache/consent and native UI-state persistence | `settings.js` |
 | Recent-file storage/order/menu | `recent-files.js` |
 | Gallery navigation and viewing | `graphics-gallery.js` |
 | File exports, clearing results and image conversion | `file-export.js` |
 | Top-level keyboard/menu navigation | `app-navigation.js` |
 | Result-block summaries and command text helpers | `result-blocks.js`, `input-text.js` |
-| Results console: append, scrollback cap, fold, copy bar, per-block DOM | `console.js` |
+| Results console: append, scrollback cap, fold (incl. the Fold all button), copy bar, per-block DOM | `console.js` |
 | Scrollback/gallery byte and block budgets | `console-budget.js` |
 | Coefficient table and model header/footer text | `estimation-format.js` |
 | correlate / summarize / tabulate / describe / esttab text | `table-format.js` |
@@ -31,7 +32,8 @@ cache-busting queries by the DOM runner, so their state must stay in those files
 | Graph block to SVG | `graph.js` |
 | Bridge client, routing keys, version cache | `api.js`, `api-error.js` |
 | Demo-mode fixtures and mock commands | `api-mock.js` |
-| Data browser grid, cell display formats | `grid.js` |
+| Data Browser / Data Editor grid, cell display formats, BROWSE ⇄ EDIT switch, building a cell edit's `replace … in N` | `grid.js` |
+| Running a cell edit's command (Results, History, variables) | `execution.js` (`runGridEdit`) |
 | Variables pane, detail card, History pane | `panels.js`, `varstats.js` |
 | Pane resizers, find bar, editor gutter, number/string helpers | `panes.js`, `find.js`, `gutter.js`, `util.js` |
 | About/legal overlay, status flash | `about-panel.js`, `status-flash.js` |

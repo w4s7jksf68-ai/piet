@@ -1668,6 +1668,49 @@ suite('A3-01 regression guard: .g-point/.g-line resolve to a real color in Borin
 });
 
 // ════════════════════════════════════════════════════════════════════════════
+// Gutter refresh after a programmatic load: setting #doedit-text's value from
+//   code fires no 'input' event, so editor.js must ask gutter.js to re-count.
+//   Runs BEFORE the first app.js init() below on purpose: gutter.js is a
+//   one-shot singleton, and editor.js imports the canonical instance — this is
+//   the only point where that instance can be initialized on a DOM we hold.
+// ════════════════════════════════════════════════════════════════════════════
+const gutterRefreshObs = await (async () => {
+  document.body.innerHTML = `
+    <div id="doedit-overlay"><span id="doedit-title"></span>
+      <button id="doedit-clear" type="button">Clear</button>
+      <textarea id="doedit-text"></textarea></div>
+    <span id="status-flash" hidden></span>`;
+  localStorage.removeItem('piet-editor-gutter');
+  const { initGutter } = await import(JS('gutter.js'));
+  const { createEditorController } = await import(JS('editor.js'));
+  initGutter();
+  const noop = () => {};
+  const editor = createEditorController({
+    layout: { dockSurface: noop, closeAllOverlays: noop, syncViewTabs: noop, _isOverlayOpen: () => false,
+              isSplitOn: () => false, onViewTabClick: noop },
+    isBusy: () => false, setBusy: noop, runDoSourceCore: async () => {}, flashStatus: noop,
+  });
+  editor.bindControls();
+  const lines = () => document.querySelectorAll('#doedit-gutter .gutter-line').length;
+  const obs = { built: !!document.getElementById('doedit-gutter'), before: lines() };
+  editor.setDoEditorText('use auto\nsummarize price\nregress price mpg\nlist in 1/3');
+  obs.afterLoad = lines();
+  document.getElementById('doedit-clear').click();
+  obs.afterClear = lines();
+  document.body.innerHTML = '';
+  return obs;
+})();
+
+suite('Do-file gutter: a programmatic load (Open do-file…, sample) and Clear refresh the line numbers', (ctx) => {
+  check(ctx, gutterRefreshObs.built && gutterRefreshObs.before === 1,
+    `the gutter starts at 1 line for an empty editor (built ${gutterRefreshObs.built}, lines ${gutterRefreshObs.before})`);
+  check(ctx, gutterRefreshObs.afterLoad === 4,
+    `setDoEditorText with 4 lines shows 4 line numbers with no typing (got ${gutterRefreshObs.afterLoad})`);
+  check(ctx, gutterRefreshObs.afterClear === 1,
+    `Clear drops the gutter back to 1 line (got ${gutterRefreshObs.afterClear})`);
+});
+
+// ════════════════════════════════════════════════════════════════════════════
 // Paste auto-run preference (WS-F1 follow-up to design decision 4)
 //   Integration-drives the REAL app.js: init() + the actual #cmd-input paste
 //   listener, inside jsdom, against a RECORDING fake window.pietNative bridge
@@ -2220,6 +2263,106 @@ suite('BUG-046: File ▾ > Open do-file… loads the editor WITHOUT running it',
   check(ctx, openDoFileObs.editorText === 'sysuse auto\nregress price mpg weight',
     "the picked file's source is loaded into the editor buffer");
 });
+
+// ── File ▾ > Open sample do-file: the bundled sample, loaded, never run ───────
+// The sample's text is pinned to the copy that was run through the real engine
+// with no error block (862 bytes, 28 lines, SHA-256 below) — change both together.
+const { SAMPLE_DO_TEXT } = await import(JS('sample-do.js'));
+const { createHash } = await import('node:crypto');
+suite('Sample do-file: js/sample-do.js holds exactly the engine-verified text', (ctx) => {
+  const sha = createHash('sha256').update(SAMPLE_DO_TEXT, 'utf8').digest('hex');
+  check(ctx, sha === 'f635d77f80a9d20655dde548c6f4293a1034d0311a664683fec0c1482249b773',
+    `SHA-256 of the sample text (got ${sha})`);
+  const lines = SAMPLE_DO_TEXT.split('\n');
+  check(ctx, SAMPLE_DO_TEXT.length === 862 && lines.length === 29 && lines[28] === '',
+    `862 characters, 28 lines, one final newline (got ${SAMPLE_DO_TEXT.length} chars, ${lines.length - 1} lines)`);
+  check(ctx, lines[0] === '* PIET sample do-file: beer taxes and traffic fatalities' && lines[27] === 'scatter frate beertax',
+    'first and last lines');
+});
+
+// Run further down, after the ⌘, (Settings) suites: every init() adds one more
+// document-level keydown listener, and the T2 suite's ⌘, toggle depends on how
+// many came before it (see the ⌥↑/↓ suite's harness caveat).
+async function sampleDoJourney() {
+  const obs = {};
+  const bridgeCalls = [];
+  dom.window.pietNative = {
+    request: async (key, body) => {
+      bridgeCalls.push(key);
+      switch (key) {
+        case 'varlist':      return { varlist: [], n_rows: 0, n_cols: 0 };
+        case 'history':      return { history: [] };
+        case 'dialog.open':  return { path: '/fake/dir/real.do' };
+        case 'file.read':    return { source: 'summarize price', resolved_path: '/fake/dir/real.do' };
+        default:             return {};
+      }
+    },
+  };
+  const realDoc = new JSDOM(readFileSync(resolve(__dirname, '../index.html'), 'utf8')).window.document;
+  const items = [...realDoc.querySelectorAll('.menu-dropdown-content > a')];
+  const at = items.findIndex(a => a.dataset.action === 'do-sample');
+  obs.menuItem = at >= 0 ? [items[at].textContent, items[at - 1]?.dataset.run] : null;
+  obs.emptyText = realDoc.querySelector('#console-empty .empty-text')?.textContent ?? '';
+  document.body.innerHTML = `
+    <div id="pane-console">
+      <div id="console-wrap"><div id="console-empty"></div><div id="console-body"></div></div>
+      <div id="cmd-bar"><input id="cmd-input" type="text"><button id="btn-run" type="button">Run</button></div>
+      <div id="doedit-overlay" class="console-overlay">
+        <div class="doedit-bar"><span class="doedit-title" id="doedit-title">Do-file Editor</span>
+          <button id="doedit-run" type="button">Run</button></div>
+        <textarea id="doedit-text"></textarea>
+      </div>
+    </div>
+    <nav class="toolbar-menu">
+      <div class="menu-dropdown">
+        <a href="#" tabindex="0">File ▾</a>
+        <div class="menu-dropdown-content">
+          <a href="#" data-action="do-open">Open do-file…</a>
+          <a href="#" data-run="sysuse fatalities">Open sample dataset</a>
+          <a href="#" data-action="do-sample">Open sample do-file</a>
+        </div>
+      </div>
+    </nav>
+    <div id="var-list-wrap"></div><ul id="hist-list"></ul>
+    <span id="status-file"></span><span id="status-dims"></span><span id="status-flash" hidden></span>
+    <span class="kernel-dot" id="kernel-dot"></span>`;
+  localStorage.removeItem('piet-recent-files');
+  const recentBefore = JSON.stringify(Object.entries(localStorage).filter(([k]) => /recent/i.test(k)));
+  const { init } = await import(JS('app.js'));
+  await init();
+  const settle = () => new Promise((r) => setTimeout(r, 10));
+  const $ = (id) => document.getElementById(id);
+  const menu = document.querySelector('.menu-dropdown');
+  const callsBefore = bridgeCalls.length;
+
+  menu.classList.add('open');
+  document.querySelector('[data-action="do-sample"]').click();
+  await settle();
+  obs.text = $('doedit-text').value;
+  obs.title = [$('doedit-title').textContent, $('doedit-title').hasAttribute('title')];
+  obs.open = $('doedit-overlay').classList.contains('open');
+  obs.menuClosed = !menu.classList.contains('open');
+  obs.flash = $('status-flash').textContent;
+  obs.bridgeAfter = bridgeCalls.slice(callsBefore);
+  obs.recentUnchanged = JSON.stringify(Object.entries(localStorage).filter(([k]) => /recent/i.test(k))) === recentBefore;
+
+  // Edited (dirty) text is replaced without asking, and the flash says so.
+  $('doedit-text').value += '\nlist in 1/5';
+  $('doedit-text').dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  obs.dirtyTitle = $('doedit-title').textContent;
+  document.querySelector('[data-action="do-sample"]').click();
+  await settle();
+  obs.replacedFlash = $('status-flash').textContent;
+  obs.replacedText = $('doedit-text').value === SAMPLE_DO_TEXT;
+
+  // The next real file resets the title as usual.
+  document.querySelector('[data-action="do-open"]').click();
+  await settle(); await settle();
+  obs.realTitle = [$('doedit-title').textContent, $('doedit-title').title];
+  document.body.innerHTML = '';
+  delete dom.window.pietNative;
+  return obs;
+}
 
 // ════════════════════════════════════════════════════════════════════════════
 // UX-047 (static) — toolbar IA structural checks against the REAL index.html.
@@ -3958,6 +4101,262 @@ suite("Settings: tabulate's table-size limits show Stata's limit for an empty bo
     `the ceiling itself is a limit that can be saved (got ${JSON.stringify(c)}, status=${JSON.stringify(tabLimitObs.atCeiling.status)})`);
 });
 
+// ── Settings in four categories (Engine / Paths / Display / Features) ─────────
+// The REAL #settings-overlay from index.html, driven through app.js's init().
+const SETTINGS_CATS = {
+  engine:   ['settings-sysinfo', 'set-cores', 'set-mem-budget', 'set-provenance'],
+  paths:    ['set-follow-do-folder', 'set-export-dir', 'set-workdir', 'set-scratch-path'],
+  display:  ['set-fontsize', 'set-follow-system-theme', 'set-style', 'set-theme'],
+  features: ['set-paste-autorun', 'set-auto-summarize', 'set-extcompat', 'set-tab-oneway-rows',
+             'set-tab-twoway-rows', 'set-tab-twoway-cols', 'set-tab-summarize-cells'],
+};
+const settingsStaticObs = (() => {
+  const doc = new JSDOM(readFileSync(resolve(__dirname, '../index.html'), 'utf8')).window.document;
+  const ov = doc.getElementById('settings-overlay');
+  const tabs = [...ov.querySelectorAll('[role="tablist"] [role="tab"]')];
+  return {
+    tabs: tabs.map(t => [t.dataset.cat, t.textContent.trim(), t.getAttribute('aria-selected'), t.getAttribute('aria-controls')]),
+    panes: [...ov.querySelectorAll('[role="tabpanel"]')].map(p => [p.id, p.hidden, p.getAttribute('aria-labelledby')]),
+    paneOf: Object.fromEntries(Object.values(SETTINGS_CATS).flat().map(id => [id, doc.getElementById(id)?.closest('[role="tabpanel"]')?.dataset.cat ?? null])),
+    statusOutsidePanes: !!doc.getElementById('settings-status') && !doc.getElementById('settings-status').closest('[role="tabpanel"]'),
+    applyPlain: doc.getElementById('settings-apply')?.className,
+    extcompatHint: ov.querySelector('#set-extcompat')?.closest('.settings-row')?.querySelector('.settings-hint')?.textContent.replace(/\s+/g, ' ').trim(),
+    applies: [...ov.querySelectorAll('.settings-applies, .settings-sub')].map(e => [e.closest('[role="tabpanel"]').dataset.cat, e.textContent.trim()]),
+    smokeIds: ['settings-sysinfo', 'settings-apply', 'settings-status', 'settings-close', 'set-fontsize', 'set-mem-budget']
+      .filter(id => !doc.querySelector(`#settings-overlay #${id}`)),
+    settingsLink: !!doc.querySelector('[data-action="settings"]'),
+  };
+})();
+
+suite('Settings categories (static): four tabs and panes with tab semantics, every row in its category, status outside the panes, notice text intact', (ctx) => {
+  const o = settingsStaticObs;
+  check(ctx, JSON.stringify(o.tabs) === JSON.stringify([
+    ['engine', 'Engine', 'true', 'settings-pane-engine'], ['paths', 'Paths', 'false', 'settings-pane-paths'],
+    ['display', 'Display', 'false', 'settings-pane-display'], ['features', 'Features', 'false', 'settings-pane-features']]),
+    `role=tab buttons in order, Engine selected (got ${JSON.stringify(o.tabs)})`);
+  check(ctx, JSON.stringify(o.panes) === JSON.stringify([
+    ['settings-pane-engine', false, 'settings-tab-engine'], ['settings-pane-paths', true, 'settings-tab-paths'],
+    ['settings-pane-display', true, 'settings-tab-display'], ['settings-pane-features', true, 'settings-tab-features']]),
+    `four tabpanels, all in the DOM, only Engine shown (got ${JSON.stringify(o.panes)})`);
+  for (const [cat, ids] of Object.entries(SETTINGS_CATS)) {
+    check(ctx, ids.every(id => o.paneOf[id] === cat), `${cat}: ${ids.join(', ')} (got ${JSON.stringify(ids.map(id => o.paneOf[id]))})`);
+  }
+  check(ctx, o.statusOutsidePanes, '#settings-status sits outside every pane');
+  check(ctx, o.applyPlain === 'doedit-btn', `Apply starts plain, not emphasised (got ${JSON.stringify(o.applyPlain)})`);
+  check(ctx, (o.extcompatHint || '').includes('Apart from the declared adoptions, PIET contains no code from those packages, and it is not affiliated with their authors'),
+    'the extcompat notice sentence is unchanged');
+  check(ctx, JSON.stringify(o.applies) === JSON.stringify([['engine', 'Saved when you press Apply.'], ['paths', 'Saved when you press Apply.'],
+    ['display', 'Applies immediately.'], ['features', 'Applies immediately'], ['features', 'Saved when you press Apply']]),
+    `each pane says how it applies (got ${JSON.stringify(o.applies)})`);
+  check(ctx, o.smokeIds.length === 0 && o.settingsLink, `the ui-smoke driver's Settings ids are all present (missing ${JSON.stringify(o.smokeIds)})`);
+});
+
+const settingsCatObs = await (async () => {
+  const obs = { setBodies: [] };
+  const realDoc = new JSDOM(readFileSync(resolve(__dirname, '../index.html'), 'utf8')).window.document;
+  dom.window.pietNative = {
+    request: async (key, body) => {
+      switch (key) {
+        case 'varlist': return { varlist: [], n_rows: 0, n_cols: 0 };
+        case 'history': return { history: [] };
+        case 'settings.get':
+          return { scratch_path: '/s', default_working_dir: '/w', default_export_dir: '', memory_budget_mb: 2048,
+            compute_cores: 0, provenance_hash: false, extcompat: true, follow_do_file_folder: true,
+            tab_oneway_max_rows: 0, tab_twoway_max_rows: 0, tab_twoway_max_cols: 0, tab_summarize_max_cells: 0,
+            sys: { total_ram_mb: 8192, cpu_count: 4, recommended_budget_mb: 4096 } };
+        case 'settings.set': obs.setBodies.push(body); return { ok: true };
+        default: return {};
+      }
+    },
+  };
+  document.body.innerHTML = `
+    <a href="#" data-action="settings">Settings</a>
+    <button id="mode-toggle" type="button">x</button><button id="theme-toggle" type="button">x</button>
+    <div id="pane-console">
+      <div id="console-wrap"><div id="console-empty"></div><div id="console-body"></div></div>
+      <div id="cmd-bar"><input id="cmd-input" type="text"><button id="btn-run" type="button">Run</button></div>
+      ${realDoc.getElementById('settings-overlay').outerHTML}
+    </div>
+    <div id="var-list-wrap"></div><ul id="hist-list"></ul>
+    <span id="status-file"></span><span id="status-dims"></span><span id="status-flash" hidden></span>
+    <span class="kernel-dot" id="kernel-dot"></span>`;
+  const html = document.documentElement;
+  html.dataset.mode = 'boring'; delete html.dataset.theme;
+  for (const k of ['piet-settings-cat', 'piet-theme-follow-system', 'piet-mode', 'piet-theme']) localStorage.removeItem(k);
+  const { init } = await import(JS('app.js'));
+  await init();
+  const settle = () => new Promise(r => setTimeout(r, 10));
+  const $ = (id) => document.getElementById(id);
+  const link = document.querySelector('[data-action="settings"]');
+  const isOpen = () => $('settings-overlay').classList.contains('open');
+  const shown = () => [...document.querySelectorAll('#settings-overlay [role="tabpanel"]')].filter(p => !p.hidden).map(p => p.dataset.cat);
+  const fire = (el, type) => el.dispatchEvent(new dom.window.Event(type, { bubbles: true }));
+
+  // Open: the active category's tab takes focus; switch, persist, reopen.
+  link.click(); await settle();
+  obs.openShown = shown();
+  obs.focusOnTab = document.activeElement?.id;
+  $('settings-tab-paths').click();
+  obs.afterClickShown = shown();
+  obs.afterClickSelected = [...document.querySelectorAll('#settings-overlay [role="tab"]')].map(t => t.getAttribute('aria-selected') + ':' + t.tabIndex);
+  obs.stored = localStorage.getItem('piet-settings-cat');
+  link.click(); await settle();   // close
+  link.click(); await settle();   // reopen
+  obs.reopenShown = shown();
+  obs.reopenFocus = document.activeElement?.id;
+  const tablist = document.querySelector('#settings-overlay [role="tablist"]');
+  tablist.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+  obs.arrowDownShown = shown();
+  obs.arrowDownFocus = document.activeElement?.id;
+  tablist.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+  tablist.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+  tablist.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+  obs.arrowWrapShown = shown();
+
+  // Dirty marker: plain after load; marked after an edit in a hidden pane; plain after Apply.
+  obs.applyLoaded = [$('settings-apply').textContent, $('settings-apply').classList.contains('doedit-run')];
+  $('set-workdir').value = '/elsewhere'; fire($('set-workdir'), 'input');
+  obs.applyDirty = [$('settings-apply').textContent, $('settings-apply').classList.contains('doedit-run')];
+  $('set-workdir').value = '/w'; fire($('set-workdir'), 'input');
+  obs.applyUndone = $('settings-apply').textContent;
+  $('set-fontsize').value = 'large'; fire($('set-fontsize'), 'change');
+  obs.applyAfterDisplay = $('settings-apply').textContent;
+  $('set-fontsize').value = 'medium'; fire($('set-fontsize'), 'change');
+
+  // Apply sends every field from every pane, whichever pane is showing.
+  $('set-scratch-path').value = '/scratch2';
+  $('set-export-dir').value = '/exports';
+  $('set-cores').value = '3';
+  $('set-provenance').checked = true;
+  $('set-extcompat').checked = false;
+  $('set-follow-do-folder').checked = false;
+  $('set-tab-oneway-rows').value = '20000';
+  $('set-mem-budget').value = '1024';   // set without an event, as the ui-smoke driver does
+  obs.applyDirtyNoEvent = (() => { fire($('set-mem-budget'), 'input'); return $('settings-apply').textContent; })();
+  $('settings-apply').click(); await settle();
+  obs.sent = obs.setBodies.filter(b => b && 'scratch_path' in b).pop() ?? null;
+  obs.status = $('settings-status').textContent;
+  obs.statusVisible = !$('settings-status').closest('[hidden]');
+  obs.applyAfterSave = [$('settings-apply').textContent, $('settings-apply').classList.contains('doedit-run')];
+
+  // Validation switches to Features before focusing the bad box.
+  $('settings-tab-engine').click();
+  $('set-tab-twoway-rows').value = '1.5';
+  const before = obs.setBodies.length;
+  $('settings-apply').click(); await settle();
+  obs.invalidSent = obs.setBodies.length - before;
+  obs.invalidShown = shown();
+  obs.invalidFocus = document.activeElement?.id;
+  obs.invalidStatus = $('settings-status').textContent;
+  obs.invalidStatusVisible = !$('settings-status').closest('[hidden]');
+
+  // Closing with un-applied changes: no dialog, one status-bar line.
+  $('status-flash').hidden = true; $('status-flash').textContent = '';
+  link.click(); await settle();
+  obs.closedWithChanges = [isOpen(), $('status-flash').hidden, $('status-flash').textContent];
+  $('status-flash').hidden = true; $('status-flash').textContent = '';
+  link.click(); await settle();   // reopen: fields reload from settings.get
+  link.click(); await settle();   // close untouched
+  obs.closedClean = $('status-flash').hidden;
+
+  // Style / Theme rows and the toolbar toggles stay in step both ways.
+  link.click(); await settle();
+  obs.styleLoaded = [$('set-style').value, $('set-theme').value, $('set-theme').disabled];
+  $('set-style').value = 'destijl'; fire($('set-style'), 'change');
+  obs.afterStyleSelect = [html.dataset.mode, $('mode-toggle').textContent, $('theme-toggle').textContent];
+  $('theme-toggle').click();
+  obs.afterThemeButton = [$('set-theme').value, html.dataset.theme];
+  $('mode-toggle').click();
+  obs.afterModeButton = $('set-style').value;
+  $('set-theme').value = 'light'; fire($('set-theme'), 'change');
+  obs.afterThemeSelect = [html.dataset.theme ?? 'light', $('theme-toggle').textContent];
+  $('set-follow-system-theme').checked = true; fire($('set-follow-system-theme'), 'change');
+  obs.followOn = $('set-theme').disabled;
+  $('theme-toggle').click();   // a manual choice turns Follow system off
+  obs.followOffByButton = [$('set-follow-system-theme').checked, $('set-theme').disabled, $('set-theme').value, html.dataset.theme ?? 'light'];
+  link.click(); await settle();
+
+  html.setAttribute('data-mode', 'boring');
+  html.removeAttribute('data-theme');
+  for (const k of ['piet-settings-cat', 'piet-theme-follow-system', 'piet-mode', 'piet-theme', 'piet-font-size']) localStorage.removeItem(k);
+  delete html.dataset.fontsize;
+  document.body.innerHTML = '';
+  delete dom.window.pietNative;
+  return obs;
+})();
+
+suite('Settings categories: opening focuses the active tab; click and ↑/↓ switch panes; the choice is remembered', (ctx) => {
+  const o = settingsCatObs;
+  check(ctx, JSON.stringify(o.openShown) === '["engine"]' && o.focusOnTab === 'settings-tab-engine',
+    `first open shows Engine and focuses its tab (got ${JSON.stringify(o.openShown)}, focus=${o.focusOnTab})`);
+  check(ctx, JSON.stringify(o.afterClickShown) === '["paths"]', `clicking Paths shows only Paths (got ${JSON.stringify(o.afterClickShown)})`);
+  check(ctx, JSON.stringify(o.afterClickSelected) === '["false:-1","true:0","false:-1","false:-1"]',
+    `aria-selected and the roving tabindex follow (got ${JSON.stringify(o.afterClickSelected)})`);
+  check(ctx, o.stored === 'paths', `piet-settings-cat is stored (got ${JSON.stringify(o.stored)})`);
+  check(ctx, JSON.stringify(o.reopenShown) === '["paths"]' && o.reopenFocus === 'settings-tab-paths',
+    `reopening returns to Paths with its tab focused (got ${JSON.stringify(o.reopenShown)}, focus=${o.reopenFocus})`);
+  check(ctx, JSON.stringify(o.arrowDownShown) === '["display"]' && o.arrowDownFocus === 'settings-tab-display',
+    `↓ moves to the next category and focuses it (got ${JSON.stringify(o.arrowDownShown)}, ${o.arrowDownFocus})`);
+  check(ctx, JSON.stringify(o.arrowWrapShown) === '["features"]', `↑ past the first wraps to the last (got ${JSON.stringify(o.arrowWrapShown)})`);
+});
+
+suite('Settings categories: Apply is marked only while an Apply field differs, sends every field from every pane, and closing unsaved says so', (ctx) => {
+  const o = settingsCatObs;
+  check(ctx, JSON.stringify(o.applyLoaded) === '["Apply",false]', `plain after loading (got ${JSON.stringify(o.applyLoaded)})`);
+  check(ctx, JSON.stringify(o.applyDirty) === '["Apply •",true]', `an edit in a hidden pane marks it (got ${JSON.stringify(o.applyDirty)})`);
+  check(ctx, o.applyUndone === 'Apply', 'typing the loaded value back clears the mark');
+  check(ctx, o.applyAfterDisplay === 'Apply', 'a Display change (applies at once) does not mark Apply');
+  check(ctx, o.applyDirtyNoEvent === 'Apply •', 'a value set in a hidden pane counts on the next edit event');
+  const s = o.sent || {};
+  check(ctx, s.scratch_path === '/scratch2' && s.default_working_dir === '/w' && s.default_export_dir === '/exports'
+      && s.memory_budget_mb === 1024 && s.compute_cores === 3 && s.provenance_hash === true && s.extcompat === false
+      && s.follow_do_file_folder === false && s.tab_oneway_max_rows === 20000 && s.tab_twoway_max_rows === 0
+      && s.tab_twoway_max_cols === 0 && s.tab_summarize_max_cells === 0,
+    `Apply sends the same fields as before, from every pane (got ${JSON.stringify(o.sent)})`);
+  check(ctx, /^Saved\./.test(o.status) && o.statusVisible, `the Saved line shows outside the panes (got ${JSON.stringify(o.status)})`);
+  check(ctx, JSON.stringify(o.applyAfterSave) === '["Apply",false]', `plain again after a save (got ${JSON.stringify(o.applyAfterSave)})`);
+  check(ctx, o.invalidSent === 0 && JSON.stringify(o.invalidShown) === '["features"]' && o.invalidFocus === 'set-tab-twoway-rows',
+    `a rejected limit box switches to Features and focuses it (sent=${o.invalidSent}, shown=${JSON.stringify(o.invalidShown)}, focus=${o.invalidFocus})`);
+  check(ctx, /Not saved/.test(o.invalidStatus) && o.invalidStatusVisible, 'the rejection message is visible');
+  check(ctx, o.closedWithChanges[0] === false && o.closedWithChanges[1] === false && /without Apply/.test(o.closedWithChanges[2]),
+    `closing with un-applied changes closes and flashes one status line (got ${JSON.stringify(o.closedWithChanges)})`);
+  check(ctx, o.closedClean === true, 'closing with nothing to apply flashes nothing');
+});
+
+suite('Settings categories: Display\'s Style and Theme follow the toolbar toggles both ways; Follow system disables Theme', (ctx) => {
+  const o = settingsCatObs;
+  check(ctx, JSON.stringify(o.styleLoaded) === '["boring","light",false]', `rows show the current state (got ${JSON.stringify(o.styleLoaded)})`);
+  check(ctx, JSON.stringify(o.afterStyleSelect) === '["destijl","go boring","De Stijl"]',
+    `choosing De Stijl runs the toolbar's toggle (got ${JSON.stringify(o.afterStyleSelect)})`);
+  check(ctx, JSON.stringify(o.afterThemeButton) === '["dark","dark"]', `the toolbar theme button updates the Theme row (got ${JSON.stringify(o.afterThemeButton)})`);
+  check(ctx, o.afterModeButton === 'boring', 'the toolbar style button updates the Style row');
+  check(ctx, JSON.stringify(o.afterThemeSelect) === '["light","Light"]', `choosing Light updates the page and the toolbar label (got ${JSON.stringify(o.afterThemeSelect)})`);
+  check(ctx, o.followOn === true, 'Follow system appearance on: the Theme row is disabled');
+  check(ctx, o.followOffByButton[0] === false && o.followOffByButton[1] === false && o.followOffByButton[2] === o.followOffByButton[3],
+    `a manual toolbar choice turns Follow off and re-enables a Theme row showing the real theme (got ${JSON.stringify(o.followOffByButton)})`);
+});
+
+// File ▾ > Open sample do-file (the journey is defined next to BUG-046 above).
+const sampleDoObs = await sampleDoJourney();
+
+suite('Sample do-file: File ▾ > Open sample do-file loads the editor without running it', (ctx) => {
+  const o = sampleDoObs;
+  check(ctx, JSON.stringify(o.menuItem) === JSON.stringify(['Open sample do-file', 'sysuse fatalities']),
+    `index.html: the item sits right below Open sample dataset (got ${JSON.stringify(o.menuItem)})`);
+  check(ctx, /sample do-file/.test(o.emptyText) && !o.emptyText.includes('\n'), `the empty-state hint mentions it, on one line (got ${JSON.stringify(o.emptyText)})`);
+  check(ctx, o.text === SAMPLE_DO_TEXT, '#doedit-text holds the sample text');
+  check(ctx, JSON.stringify(o.title) === JSON.stringify(['Do-file Editor — sample', false]), `title names the sample, no path tooltip (got ${JSON.stringify(o.title)})`);
+  check(ctx, o.open && o.menuClosed, 'the editor opens and the menu closes');
+  check(ctx, o.flash === 'Sample do-file loaded — press ▶ Run to execute it', `flash (got ${JSON.stringify(o.flash)})`);
+  check(ctx, !o.bridgeAfter.includes('do_string') && !o.bridgeAfter.includes('command'), `nothing runs (bridge calls: ${JSON.stringify(o.bridgeAfter)})`);
+  check(ctx, o.recentUnchanged, 'the sample is not added to Recent files');
+  check(ctx, o.dirtyTitle === 'Do-file Editor — sample *', `an edit marks the sample dirty (got ${JSON.stringify(o.dirtyTitle)})`);
+  check(ctx, o.replacedText && o.replacedFlash === 'Sample do-file loaded — press ▶ Run to execute it (replaced unsaved text)',
+    `reloading over edited text replaces it and says so (got ${JSON.stringify(o.replacedFlash)})`);
+  check(ctx, JSON.stringify(o.realTitle) === JSON.stringify(['Do-file Editor — real.do', '/fake/dir/real.do']),
+    `a real file opened next takes the title back (got ${JSON.stringify(o.realTitle)})`);
+});
+
 // ── A6 — ▶ Run selection button: existence + shared busy-guard ────────────────
 const a6Obs = await (async () => {
   const obs = {};
@@ -4020,7 +4419,7 @@ suite('A6 (P8.1-T2): #doedit-run-selection exists and shares _runEditorBuffer\'s
 });
 
 // ── T3 — output fold/unfold: positional grouping, textContent stability ───────
-suite('T3 (P8.1): echo fold-heads group following siblings (.block-folded/.fold-closed/data-fold-count/aria-expanded); textContent is byte-identical across a fold cycle; pre-echo blocks are untouched', (ctx) => {
+suite('T3 (P8.1): echo fold-heads group following siblings (.block-folded/.fold-closed/data-fold-summary/aria-expanded); textContent is byte-identical across a fold cycle; pre-echo blocks are untouched', (ctx) => {
   document.body.innerHTML =
     '<div id="console-wrap"><div id="console-body"></div></div><div id="console-empty"></div>';
   const body = document.getElementById('console-body');
@@ -4052,7 +4451,10 @@ suite('T3 (P8.1): echo fold-heads group following siblings (.block-folded/.fold-
   check(ctx, trailingDisplayEl.classList.contains('block-folded'), 'the trailing display member gets .block-folded on fold');
   check(ctx, !preEchoEl.classList.contains('block-folded'), 'the pre-echo display block (no fold head to its left) is never folded');
   check(ctx, headEl.classList.contains('fold-closed'), 'fold head gets .fold-closed');
-  check(ctx, headEl.dataset.foldCount === '2', `fold head data-fold-count === '2' (got ${JSON.stringify(headEl.dataset.foldCount)})`);
+  // The summary counts the hidden text lines: the estimation table's <pre> lines plus the one display line.
+  const estLines = [...estEl.querySelectorAll('pre')].reduce((n, p) => n + p.textContent.replace(/\n+$/, '').split('\n').length, 0);
+  check(ctx, headEl.dataset.foldSummary === `⋯ ${estLines + 1} lines`,
+    `fold head data-fold-summary === '⋯ ${estLines + 1} lines' (got ${JSON.stringify(headEl.dataset.foldSummary)})`);
   check(ctx, headEl.getAttribute('aria-expanded') === 'false', 'fold head aria-expanded flips to false');
 
   headEl.click();   // unfold
@@ -4060,7 +4462,7 @@ suite('T3 (P8.1): echo fold-heads group following siblings (.block-folded/.fold-
   check(ctx, !estEl.classList.contains('block-folded'), 'estimation member restored after the second click');
   check(ctx, !trailingDisplayEl.classList.contains('block-folded'), 'trailing display member restored after the second click');
   check(ctx, !headEl.classList.contains('fold-closed'), 'fold head loses .fold-closed on unfold');
-  check(ctx, headEl.dataset.foldCount === undefined, 'fold head loses data-fold-count on unfold');
+  check(ctx, headEl.dataset.foldSummary === undefined, 'fold head loses data-fold-summary on unfold');
   check(ctx, headEl.getAttribute('aria-expanded') === 'true', 'fold head aria-expanded restored to true');
 
   const textAfter = [...body.children].map(b => b.textContent);
@@ -4070,6 +4472,305 @@ suite('T3 (P8.1): echo fold-heads group following siblings (.block-folded/.fold-
   window.getSelection().removeAllRanges();
   clearConsole();
   document.body.innerHTML = '';
+});
+
+// ── Fold/unfold, second pass: affordance, summary, streaming, eviction, bulk,
+//    keyboard, find. Same direct console.js calls as the T3 suite above. ──────
+const { setFold, setAllFolds } = await import(JS('console.js'));
+const { createFileExportController } = await import(JS('file-export.js'));
+function foldFixture() {
+  document.body.innerHTML = `
+    <button id="btn-fold-all" type="button" hidden>Fold all</button>
+    <div id="console-wrap"><div id="console-body"></div></div><div id="console-empty"></div>`;
+  const body = document.getElementById('console-body');
+  initConsole(body, document.getElementById('console-empty'), null);
+  clearConsole();
+  window.getSelection().removeAllRanges();
+  return body;
+}
+const HAS_OUTPUT = '.block-fold-head:where(:has(+ .block:not(.block-fold-head)))';
+// What HAS_OUTPUT selects, spelled out: jsdom's selector engine cannot evaluate
+// `:has(+ … :not(…))` (it throws, or answers false under :where), so the suite
+// checks the CSS text for the rule and this equivalent for the DOM side.
+const matchesHasOutput = (el) => {
+  const next = el.nextElementSibling;
+  return el.classList.contains('block-fold-head') && !!next
+    && next.classList.contains('block') && !next.classList.contains('block-fold-head');
+};
+
+suite('Fold A1: only a command line with output is foldable (chevron selector, click, aria); appending output stamps nothing on the head', (ctx) => {
+  const body = foldFixture();
+  appendBlock({ type: 'echo', text: 'set more off' });
+  const bare = body.lastElementChild;
+  const bareHtml = bare.outerHTML;
+  check(ctx, !matchesHasOutput(bare), 'a command line with nothing after it does not match the chevron selector');
+  bare.click();
+  check(ctx, !bare.classList.contains('fold-closed') && bare.getAttribute('aria-expanded') === 'true',
+    'clicking a command line with no output does nothing');
+  appendBlock({ type: 'echo', text: 'summarize price' });
+  const head = body.lastElementChild;
+  const headHtml = head.outerHTML;
+  appendBlock({ type: 'display', text: 'out' });
+  check(ctx, bare.outerHTML === bareHtml, 'the output-less head is unchanged once the next command arrives');
+  check(ctx, head.outerHTML === headHtml, 'the head\'s outerHTML is unchanged when its output arrives (no state stamped at append time)');
+  check(ctx, matchesHasOutput(head) && !matchesHasOutput(bare), 'a command line followed by output matches the chevron selector; one followed by another command does not');
+  head.click();
+  check(ctx, head.classList.contains('fold-closed') && matchesHasOutput(head),
+    'folded, it keeps its chevron (the hidden output is still its next sibling)');
+  const css = readFileSync(resolve(__dirname, '../css/piet.css'), 'utf8');
+  const rule = css.slice(css.indexOf(`${HAS_OUTPUT}::before {`));
+  check(ctx, /^[^}]*position:\s*absolute/.test(rule), 'the chevron is absolutely positioned in the gutter (no layout shift)');
+  check(ctx, !/\.block-fold-head:hover::before\s*\{[^}]*content/.test(css), 'hover changes the chevron\'s colour only, never inserts content');
+  check(ctx, /\.block-fold-head:focus-visible\s*\{[^}]*var\(--focus-ring\)/.test(css), 'a focused head shows a --focus-ring outline');
+  clearConsole();
+  document.body.innerHTML = '';
+});
+
+suite('Fold A2: a closed head summarizes what it hides — lines, graphs, and a visible error', (ctx) => {
+  const body = foldFixture();
+  appendBlock({ type: 'echo', text: 'scatter y x' });
+  const g = body.lastElementChild;
+  appendBlock({ type: 'display', text: 'first\nsecond' });
+  appendBlock(loadFix('dom/marginsplot_graph.json'));
+  appendBlock({ type: 'echo', text: 'regress y' });
+  const e = body.lastElementChild;
+  appendBlock({ type: 'display', text: 'one line' });
+  appendBlock({ type: 'error', code: 'syntax_error', message: 'bad syntax' });
+  setFold(g, true);
+  setFold(e, true);
+  check(ctx, g.dataset.foldSummary === '⋯ 2 lines · 1 graph', `lines and graphs (got ${JSON.stringify(g.dataset.foldSummary)})`);
+  check(ctx, !g.classList.contains('fold-has-error'), 'no error marker without an error block');
+  check(ctx, /^⋯ \d+ lines · error$/.test(e.dataset.foldSummary || ''), `a folded error says "error" (got ${JSON.stringify(e.dataset.foldSummary)})`);
+  check(ctx, e.classList.contains('fold-has-error'), 'and carries the error-colour marker class');
+  check(ctx, g.textContent === '. scatter y x' && e.textContent === '. regress y', 'the summary is not text: textContent is unchanged');
+  setFold(e, false);
+  check(ctx, !e.classList.contains('fold-has-error') && e.dataset.foldSummary === undefined, 'unfolding clears the summary and the marker');
+  clearConsole();
+  clearGraphGallery();
+  document.body.innerHTML = '';
+});
+
+suite('Fold A3: output streaming into a closed group joins the fold and updates the summary', (ctx) => {
+  const body = foldFixture();
+  appendBlock({ type: 'echo', text: 'do long.do' });
+  const head = body.lastElementChild;
+  appendBlock({ type: 'display', text: 'part 1' });
+  setFold(head, true);
+  check(ctx, head.dataset.foldSummary === '⋯ 1 line', `before (got ${JSON.stringify(head.dataset.foldSummary)})`);
+  appendBlock({ type: 'display', text: 'part 2\npart 3' });
+  const late = body.lastElementChild;
+  check(ctx, late.classList.contains('block-folded'), 'a block appended after a closed head arrives folded');
+  check(ctx, head.dataset.foldSummary === '⋯ 3 lines', `the summary counts it (got ${JSON.stringify(head.dataset.foldSummary)})`);
+  appendBlock({ type: 'display', text: 'more', continue: true });
+  appendBlock({ type: 'display', text: ' and more' });
+  check(ctx, head.dataset.foldSummary === '⋯ 4 lines', `a joined _continue line keeps the count right (got ${JSON.stringify(head.dataset.foldSummary)})`);
+  appendBlock({ type: 'error', code: 'r(198)', message: 'invalid syntax' });
+  check(ctx, head.classList.contains('fold-has-error') && / · error$/.test(head.dataset.foldSummary),
+    'an error streaming into a closed group shows on the head');
+  appendBlock({ type: 'echo', text: 'next' });
+  appendBlock({ type: 'display', text: 'visible' });
+  check(ctx, !body.lastElementChild.classList.contains('block-folded') && !body.lastElementChild.previousElementSibling.classList.contains('block-folded'),
+    'the next command and its output are not folded');
+  setFold(head, false);
+  check(ctx, !late.classList.contains('block-folded'), 'unfolding shows the late block too');
+  clearConsole();
+  document.body.innerHTML = '';
+});
+
+suite('Fold A4: evicting a closed head shows its followers again (no orphaned hidden blocks)', (ctx) => {
+  const body = foldFixture();
+  setMemoryBudgetMb(5 / 24);   // block-count cap 5 (see the P7 suite)
+  appendBlock({ type: 'echo', text: 'cmd A' });
+  const headA = body.lastElementChild;
+  appendBlock({ type: 'display', text: 'a1' });
+  appendBlock({ type: 'display', text: 'a2' });
+  setFold(headA, true);
+  appendBlock({ type: 'echo', text: 'cmd B' });
+  appendBlock({ type: 'display', text: 'b1' });
+  appendBlock({ type: 'display', text: 'b2' });   // 6th block: head A goes
+  check(ctx, !headA.isConnected, 'the closed head was evicted by the cap');
+  const survivors = [...body.querySelectorAll('.block-display')].map(b => b.textContent);
+  check(ctx, JSON.stringify(survivors) === JSON.stringify(['a1', 'a2', 'b1', 'b2']), `followers survive (got ${JSON.stringify(survivors)})`);
+  check(ctx, body.querySelectorAll('.block-folded').length === 0, 'no block is left hidden without a head to reopen it');
+  const btn = document.getElementById('btn-fold-all');
+  check(ctx, !btn.hidden && btn.textContent === 'Fold all', `the bulk button counts only the live open group (got hidden=${btn.hidden}, ${JSON.stringify(btn.textContent)})`);
+  setMemoryBudgetMb(DEFAULT_MEMORY_BUDGET_MB);
+  clearConsole();
+  document.body.innerHTML = '';
+});
+
+suite('Fold A5: the Results header\'s Fold all / Unfold all button', (ctx) => {
+  const body = foldFixture();
+  const btn = document.getElementById('btn-fold-all');
+  initConsole(body, document.getElementById('console-empty'), null);   // a second init must not add a second listener
+  check(ctx, btn.hidden, 'hidden on an empty log');
+  appendBlock({ type: 'echo', text: 'one' });
+  check(ctx, btn.hidden, 'hidden while no command has output');
+  appendBlock({ type: 'display', text: 'out 1' });
+  appendBlock({ type: 'echo', text: 'two' });
+  appendBlock({ type: 'display', text: 'out 2' });
+  appendBlock({ type: 'echo', text: 'three (no output)' });
+  check(ctx, !btn.hidden && btn.textContent === 'Fold all', 'shown as "Fold all" once something can fold');
+  btn.click();
+  const heads = [...body.querySelectorAll('.block-fold-head')];
+  check(ctx, heads[0].classList.contains('fold-closed') && heads[1].classList.contains('fold-closed') && !heads[2].classList.contains('fold-closed'),
+    'one click folds every group with output (and only those)');
+  check(ctx, btn.textContent === 'Unfold all', 'then it reads "Unfold all"');
+  heads[0].click();
+  check(ctx, btn.textContent === 'Fold all', 'unfolding one group by hand turns it back to "Fold all"');
+  btn.click();
+  check(ctx, heads[0].classList.contains('fold-closed') && btn.textContent === 'Unfold all', '"Fold all" folds the rest');
+  btn.click();
+  check(ctx, body.querySelectorAll('.block-folded').length === 0 && btn.textContent === 'Fold all', '"Unfold all" opens everything');
+  clearConsole();
+  check(ctx, btn.hidden, 'cls/clear hides it again');
+  document.body.innerHTML = '';
+});
+
+suite('Fold A6: ←/→ (and Enter/Space) on a focused head; nothing on a head without output', (ctx) => {
+  const body = foldFixture();
+  appendBlock({ type: 'echo', text: 'regress y x' });
+  const head = body.lastElementChild;
+  appendBlock({ type: 'display', text: 'out' });
+  appendBlock({ type: 'echo', text: 'no output' });
+  const bare = body.lastElementChild;
+  const key = (el, k, extra = {}) => {
+    const ev = new dom.window.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...extra });
+    el.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  };
+  key(head, 'ArrowLeft');
+  check(ctx, head.classList.contains('fold-closed'), '← folds');
+  key(head, 'ArrowLeft');
+  check(ctx, head.classList.contains('fold-closed'), '← again keeps it folded (not a toggle)');
+  key(head, 'ArrowRight');
+  check(ctx, !head.classList.contains('fold-closed'), '→ unfolds');
+  key(head, 'Enter');
+  check(ctx, head.classList.contains('fold-closed'), 'Enter toggles');
+  key(head, ' ');
+  check(ctx, !head.classList.contains('fold-closed'), 'Space toggles');
+  check(ctx, key(bare, 'ArrowLeft') === false && !bare.classList.contains('fold-closed'),
+    'on a head with no output the keys do nothing (not even preventDefault)');
+  clearConsole();
+  document.body.innerHTML = '';
+});
+
+const foldAltObs = await (async () => {
+  const obs = {};
+  dom.window.pietNative = {
+    request: async (key) => (key === 'varlist' ? { varlist: [], n_rows: 0, n_cols: 0 } : key === 'history' ? { history: [] } : {}),
+  };
+  document.body.innerHTML = `
+    <div id="pane-console">
+      <div id="console-wrap"><div id="console-empty"></div><div id="console-body"></div></div>
+      <div id="cmd-bar"><input id="cmd-input" type="text"><button id="btn-run" type="button">Run</button></div>
+    </div>
+    <div id="var-list-wrap"></div><ul id="hist-list"></ul>
+    <span id="status-file"></span><span id="status-dims"></span><span id="kernel-dot"></span>`;
+  const { init } = await import(JS('app.js'));
+  await init();
+  appendBlock({ type: 'echo', text: 'first cmd' });
+  appendBlock({ type: 'display', text: 'out 1' });
+  appendBlock({ type: 'echo', text: 'second cmd' });
+  appendBlock({ type: 'display', text: 'out 2' });
+  const body = document.getElementById('console-body');
+  // Several init()s share this document's keydown listeners (see the ⌥↑/↓
+  // suite's caveat), so only fixed points are asserted: ⌥←/⌥→ set, not toggle.
+  const press = (key) => document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key, altKey: true, bubbles: true, cancelable: true }));
+  press('ArrowUp'); press('ArrowUp'); press('ArrowUp');   // anchor on the first head
+  const anchor = body.querySelector('.block-nav-anchor');
+  obs.anchorText = anchor?.textContent ?? null;
+  press('ArrowLeft');
+  obs.foldedByAlt = !!anchor?.classList.contains('fold-closed');
+  obs.otherUntouched = !body.querySelectorAll('.block-fold-head')[1].classList.contains('fold-closed');
+  document.getElementById('cmd-input').focus();
+  press('ArrowRight');
+  obs.inertInInput = !!anchor?.classList.contains('fold-closed');
+  document.getElementById('cmd-input').blur();
+  press('ArrowRight');
+  obs.unfoldedByAlt = !anchor?.classList.contains('fold-closed');
+  document.body.innerHTML = '';
+  delete dom.window.pietNative;
+  return obs;
+})();
+
+suite('Fold A6: ⌥← / ⌥→ fold and unfold the group ⌥↑/↓ anchored; inert in an editable field', (ctx) => {
+  check(ctx, foldAltObs.anchorText === '. first cmd', `the anchor sits on the first head (got ${JSON.stringify(foldAltObs.anchorText)})`);
+  check(ctx, foldAltObs.foldedByAlt && foldAltObs.otherUntouched, '⌥← folds the anchored group only');
+  check(ctx, foldAltObs.inertInInput, 'with focus in #cmd-input ⌥→ does nothing');
+  check(ctx, foldAltObs.unfoldedByAlt, '⌥→ unfolds the anchored group');
+});
+
+suite('Fold A7: Find landing on a match inside a folded group unfolds that group (only that one)', (ctx) => {
+  document.body.innerHTML = `
+    <div id="find-bar-results" class="find-bar" hidden>
+      <input type="text" id="find-input-results"><span id="find-cnt-results">0/0</span>
+      <button type="button" id="find-prev-results"></button><button type="button" id="find-next-results"></button>
+      <button type="button" id="find-case-results" aria-pressed="false"></button><button type="button" id="find-close-results"></button>
+    </div>
+    <div id="console-wrap"><div id="console-body"></div></div><div id="console-empty"></div>`;
+  const body = document.getElementById('console-body');
+  initConsole(body, document.getElementById('console-empty'), null);
+  clearConsole();
+  initFind();
+  appendBlock({ type: 'echo', text: 'display "alpha"' });
+  const a = body.lastElementChild;
+  appendBlock({ type: 'display', text: 'the needle is here' });
+  appendBlock({ type: 'echo', text: 'display "beta"' });
+  const b = body.lastElementChild;
+  appendBlock({ type: 'display', text: 'nothing to see' });
+  setAllFolds(true);
+  openFind();
+  const q = document.getElementById('find-input-results');
+  q.value = 'needle';
+  q.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  check(ctx, document.querySelectorAll('#console-body mark.find-hit').length === 1, 'the hidden text is found');
+  check(ctx, !a.classList.contains('fold-closed') && !a.nextElementSibling.classList.contains('block-folded'),
+    'the group holding the current match is unfolded');
+  check(ctx, b.classList.contains('fold-closed'), 'a folded group without the match stays folded');
+  closeFind();
+  check(ctx, body.querySelectorAll('mark.find-hit').length === 0, 'closing find still restores the log');
+  clearConsole();
+  document.body.innerHTML = '';
+});
+
+const foldA8Obs = await (async () => {
+  const obs = {};
+  const body = foldFixture();
+  appendBlock({ type: 'echo', text: 'summarize price' });
+  const head = body.lastElementChild;
+  appendBlock({ type: 'display', text: 'hidden but saved' });
+  setFold(head, true);
+  let saved = null;
+  const fx = createFileExportController({
+    getClient: () => ({ native: true, saveFile: async (o) => { saved = o; return { ok: false, cancelled: true }; } }),
+    composeDefaultPath: () => undefined, flashStatus: () => {},
+  });
+  await fx.onSaveResults();
+  obs.savedText = saved?.text ?? null;
+  // A drag-selection over the echo line is a copy gesture, not a fold click.
+  setFold(head, false);
+  const range = document.createRange();
+  range.selectNodeContents(head);
+  window.getSelection().removeAllRanges();
+  window.getSelection().addRange(range);
+  head.click();
+  obs.toggledDuringSelection = head.classList.contains('fold-closed');
+  window.getSelection().removeAllRanges();
+  setFold(head, true);
+  obs.storageKeys = Object.keys(localStorage).filter(k => /fold/i.test(k));
+  clearConsole();
+  obs.afterClear = body.children.length;
+  document.body.innerHTML = '';
+  return obs;
+})();
+
+suite('Fold A8: Save Results keeps folded output; a selection drag never toggles; fold state is not stored; clear resets', (ctx) => {
+  check(ctx, typeof foldA8Obs.savedText === 'string' && foldA8Obs.savedText.includes('hidden but saved'),
+    `the saved log includes folded output (got ${JSON.stringify(foldA8Obs.savedText)})`);
+  check(ctx, foldA8Obs.toggledDuringSelection === false, 'a click with text selected on the head does not fold');
+  check(ctx, foldA8Obs.storageKeys.length === 0, `no fold state in localStorage (got ${JSON.stringify(foldA8Obs.storageKeys)})`);
+  check(ctx, foldA8Obs.afterClear === 0, 'clearConsole empties the log, folded blocks included');
 });
 
 // ── A10 — generalized "Copy table" bar ─────────────────────────────────────────
@@ -6436,6 +7137,384 @@ suite('FIX:GRID-TFMT-DETAIL: %td detail-string token map renders Stata\'s exact 
   for (const tok of ['CCYY', 'NN', 'DD', 'dd', 'Mon', 'Month', 'YY', '_']) {
     check(ctx, fmtsJoined.includes(tok), `oracle exercises the ${tok} detail token at least once`);
   }
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// Data Editor — a cell edit is issued as `replace <var> = <value> in <obs>`
+//   (Stata's own Data Editor does the same), run like a typed command. The
+//   string forms below were round-tripped through the real engine
+//   (piet_native --run-block) when this was written: every accepted string
+//   came back byte-identical, macros ($g, `x') included.
+// ════════════════════════════════════════════════════════════════════════════
+const { cellEditCommand } = await import(JS('grid.js'));
+
+suite('Data Editor: cellEditCommand builds the replace command (number, missing, extended missing, string, embedded quote, value label)', (ctx) => {
+  const num = { name: 'beertax', dtype: 'f64' };
+  const str = { name: 'state', dtype: 'factor' };
+  const lab = { name: 'lab', dtype: 'f64', value_labels: { 0: 'no', 1: 'yes' } };
+  const cmd = (col, obs, text) => cellEditCommand(col, obs, text).cmd;
+  check(ctx, cmd(num, 3, '9.5') === 'replace beertax = 9.5 in 3', 'a plain number');
+  for (const t of ['.5', '-2.', '+3E+2', '1e-3']) {
+    check(ctx, cmd(num, 1, t) === `replace beertax = ${t} in 1`, `Stata number form ${t} is passed through`);
+  }
+  check(ctx, cmd(num, 1, ' 7 ') === 'replace beertax = 7 in 1', 'surrounding blanks are dropped from a number');
+  check(ctx, cmd(num, 5, '.') === 'replace beertax = . in 5', '. is system missing');
+  check(ctx, cmd(num, 5, '') === 'replace beertax = . in 5', 'an empty numeric cell means .');
+  check(ctx, cmd(num, 6, '.a') === 'replace beertax = .a in 6' && cmd(num, 6, '.z') === 'replace beertax = .z in 6',
+    'extended missing .a and .z');
+  check(ctx, cmd(str, 3, 'zz') === 'replace state = "zz" in 3', 'a string is double-quoted');
+  check(ctx, cmd(str, 7, '') === 'replace state = "" in 7', 'an empty string cell means ""');
+  check(ctx, cmd(str, 2, 'say "hi"') === 'replace state = `"say "hi""\' in 2',
+    'a string holding " uses compound quotes');
+  check(ctx, cmd(str, 2, 'a$g b`x\'') === 'replace state = "a\\$g b\\`x\'" in 2',
+    '$ and ` are escaped so no macro expands inside the value');
+  check(ctx, cmd(lab, 4, 'yes') === 'replace lab = 1 in 4', 'the exact text of a value label becomes its code');
+  check(ctx, cmd(lab, 4, '0') === 'replace lab = 0 in 4', 'a value-labelled column still takes its numeric code');
+});
+
+suite('Data Editor: input that cannot be one value is refused locally, with a reason', (ctx) => {
+  const num = { name: 'beertax', dtype: 'f64' };
+  const str = { name: 'state', dtype: 'factor' };
+  const lab = { name: 'lab', dtype: 'f64', value_labels: { 0: 'no', 1: 'yes' } };
+  const err = (col, text, obs = 1) => cellEditCommand(col, obs, text).error;
+  check(ctx, err(num, 'abc') === '"abc" is not a number — beertax is numeric', `non-number: ${err(num, 'abc')}`);
+  for (const t of ['1,5', '1 in 2', '..', '.A', '0x10', '3 if 1']) {
+    check(ctx, !!err(num, t) && !cellEditCommand(num, 1, t).cmd, `numeric "${t}" is refused`);
+  }
+  check(ctx, /value label/.test(err(lab, 'maybe') ?? ''), 'a labelled column names labels in its refusal');
+  check(ctx, !!err(str, 'two\nlines'), 'a line break is refused (it would end the command)');
+  check(ctx, !!err(str, 'a"\'b') && !!err(str, 'p`"q') && !!err(str, 'x"y`'),
+    '"\' and `" (which would close or nest the compound quotes) are refused');
+  check(ctx, !!err(str, 'x\\$y'), 'a backslash before $ is refused (it would change the escape)');
+  check(ctx, !!cellEditCommand(num, 0, '1').error && !!cellEditCommand(num, 1.5, '1').error,
+    'an observation number that is not a positive integer is refused');
+  check(ctx, !!cellEditCommand({ name: 'bad name', dtype: 'f64' }, 1, '1').error, 'a column name that is not a Stata name is refused');
+});
+
+// One grid, driven through clicks and keys. commitCell is a fake engine: it
+// records each command and stores the value in its own rows (rounding numbers
+// to 2 decimals so a re-read is visible), unless told to fail.
+const editorGridObs = await (async () => {
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  // Both tolerate "no cell open", so a broken move fails a check instead of
+  // throwing out of the whole runner.
+  const key = (el, k, shift = false) => el?.dispatchEvent(new dom.window.KeyboardEvent('keydown',
+    { key: k, shiftKey: shift, bubbles: true, cancelable: true }));
+  const type = (v) => { const i = container.querySelector('.cell-input'); if (i) i.value = v; };
+  document.body.innerHTML = '<span id="status-flash" hidden></span>';
+  const flash = () => document.getElementById('status-flash').textContent;
+  const columns = [
+    { name: 'beertax', dtype: 'f64' },
+    { name: 'state', dtype: 'factor' },
+    { name: 'lab', dtype: 'f64', value_labels: { 0: 'no', 1: 'yes' } },
+  ];
+  const server = [[1.5, 'al', 'yes'], [1.7, 'al', 'no'], [2.1, 'az', 'yes'], [0.4, 'ar', 'yes'], [0.9, 'ca', 'no']];
+  const cmds = [];
+  let failNext = null, fetches = 0;
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const grid = new VirtualizedGrid(container,
+    async () => { fetches++; return { columns, rows: server.map((r) => [...r]) }; },
+    async (cmd) => {
+      cmds.push(cmd);
+      if (failNext) { const message = failNext; failNext = null; return { ok: false, message }; }
+      const m = /^replace (\w+) = (.*) in (\d+)$/.exec(cmd);
+      const c = columns.findIndex((x) => x.name === m[1]);
+      const v = /^"/.test(m[2]) ? m[2].slice(1, -1) : /^`"/.test(m[2]) ? m[2].slice(2, -2) : Number(m[2]);
+      server[Number(m[3]) - 1][c] = typeof v === 'number' ? (Number.isNaN(v) ? null : Math.round(v * 100) / 100) : v;
+      return { ok: true };
+    });
+  await grid.load({ n_rows_total: 5, columns, rows: server.map((r) => [...r]), editable: true });
+  const cell = (r, c) => container.querySelector(`.browser-cell[data-row="${r}"][data-col="${c}"]`);
+  const input = () => container.querySelector('.cell-input');
+  const openAt = () => { const i = input(); const p = i?.parentElement; return i ? `${p.dataset.row},${p.dataset.col}` : null; };
+  const obs = {};
+
+  // Local rejection: no command, a message, the cell reverts, no move.
+  cell(0, 0).click();
+  obs.prefill = input()?.value;
+  type('abc'); key(input(), 'Enter'); await settle();
+  obs.reject = { cmds: cmds.length, flash: flash(), text: cell(0, 0).textContent, open: openAt() };
+
+  // Unchanged value: no command, but Enter still moves down.
+  cell(0, 0).click(); key(input(), 'Enter'); await settle();
+  obs.unchanged = { cmds: cmds.length, open: openAt() };
+
+  // Enter commits and opens the cell below; the page is re-read.
+  type('9.456'); key(input(), 'Enter'); await settle(); await settle();
+  obs.enter = { cmd: cmds.at(-1), open: openAt(), text: cell(1, 0).textContent, fetches };
+
+  // Tab commits and opens the cell to the right; Shift+Tab to the left.
+  type('.a'); key(input(), 'Tab'); await settle(); await settle();
+  obs.tab = { cmd: cmds.at(-1), open: openAt() };
+  type('say "hi"'); key(input(), 'Tab', true); await settle(); await settle();
+  obs.shiftTab = { cmd: cmds.at(-1), open: openAt(), text: cell(2, 1).textContent };
+  key(input(), 'Escape'); await settle();
+  obs.escape = { open: openAt(), cmds: cmds.length };
+
+  // A value-labelled cell opens on its code; an engine error reverts and flashes.
+  cell(3, 2).click();
+  obs.labelPrefill = input()?.value;
+  failNext = 'type mismatch';
+  type('no'); key(input(), 'Enter'); await settle(); await settle();
+  obs.engineErr = { cmd: cmds.at(-1), flash: flash(), text: cell(3, 2).textContent, open: openAt() };
+
+  // An empty string cell; Enter on the last row stays on the last row.
+  cell(4, 1).click(); type(''); key(input(), 'Enter'); await settle(); await settle();
+  obs.lastRow = { cmd: cmds.at(-1), open: openAt() };
+  key(input(), 'Escape'); await settle();
+  // Shift+Tab on the first column clamps there.
+  cell(4, 0).click(); key(input(), 'Tab', true); await settle();
+  obs.leftEdge = openAt();
+  key(input(), 'Escape'); await settle();
+  container.remove();
+  document.body.innerHTML = '';
+  return obs;
+})();
+
+suite('Data Editor grid: a non-number is refused with a visible reason, nothing is sent, the cell reverts', (ctx) => {
+  const o = editorGridObs.reject;
+  check(ctx, editorGridObs.prefill === '1.5', `the input opens on the cell's value (got ${JSON.stringify(editorGridObs.prefill)})`);
+  check(ctx, o.cmds === 0, `no command was sent (got ${o.cmds})`);
+  check(ctx, o.flash === '"abc" is not a number — beertax is numeric', `the status flash says why: ${JSON.stringify(o.flash)}`);
+  check(ctx, o.text === '1.5' && o.open === null, `the cell reverts and no cell is left open (text ${JSON.stringify(o.text)}, open ${o.open})`);
+});
+
+suite('Data Editor grid: an unchanged value sends nothing', (ctx) => {
+  check(ctx, editorGridObs.unchanged.cmds === 0, `no command for an unchanged Enter (got ${editorGridObs.unchanged.cmds})`);
+  check(ctx, editorGridObs.unchanged.open === '1,0', `Enter still moves down (open at ${editorGridObs.unchanged.open})`);
+  check(ctx, editorGridObs.escape.cmds === 3, `Escape sends nothing either (commands so far ${editorGridObs.escape.cmds})`);
+});
+
+suite('Data Editor grid: Enter / Tab / Shift+Tab commit and move like a spreadsheet; Escape cancels; edges clamp', (ctx) => {
+  const g = editorGridObs;
+  check(ctx, g.enter.cmd === 'replace beertax = 9.456 in 2', `Enter sends the replace for observation 2 (${g.enter.cmd})`);
+  check(ctx, g.enter.open === '2,0', `Enter opens the cell below (${g.enter.open})`);
+  check(ctx, g.enter.fetches >= 1 && g.enter.text === '9.46',
+    `the page is re-read, so the cell shows what was stored, not what was typed (fetches ${g.enter.fetches}, text ${JSON.stringify(g.enter.text)})`);
+  check(ctx, g.tab.cmd === 'replace beertax = .a in 3' && g.tab.open === '2,1', `Tab: ${g.tab.cmd}, opens ${g.tab.open}`);
+  check(ctx, g.shiftTab.cmd === 'replace state = `"say "hi""\' in 3' && g.shiftTab.open === '2,0',
+    `Shift+Tab: ${g.shiftTab.cmd}, opens ${g.shiftTab.open}`);
+  check(ctx, g.shiftTab.text === 'say "hi"', `the string cell shows the stored text (${JSON.stringify(g.shiftTab.text)})`);
+  check(ctx, g.escape.open === null, 'Escape closes the open cell');
+  check(ctx, g.lastRow.cmd === 'replace state = "" in 5' && g.lastRow.open === '4,1',
+    `an empty string cell sends ""; Enter on the last row stays there (${g.lastRow.cmd}, open ${g.lastRow.open})`);
+  check(ctx, g.leftEdge === '4,0', `Shift+Tab on the first column stays there (${g.leftEdge})`);
+});
+
+suite('Data Editor grid: an engine error reverts the cell, flashes the message and does not move', (ctx) => {
+  const e = editorGridObs.engineErr;
+  check(ctx, editorGridObs.labelPrefill === '1', `a value-labelled cell ("yes") opens on its code (got ${JSON.stringify(editorGridObs.labelPrefill)})`);
+  check(ctx, e.cmd === 'replace lab = 0 in 4', `typing the label "no" sends its code (${e.cmd})`);
+  check(ctx, e.flash === 'Not changed — type mismatch', `the flash carries the engine's message (${JSON.stringify(e.flash)})`);
+  check(ctx, e.text === 'yes' && e.open === null, `the cell reverts and nothing opens (text ${JSON.stringify(e.text)}, open ${e.open})`);
+});
+
+// Windowed results (`edit … if`, `edit in a/b`): rows map to observations
+// through `obs` or `offset`; without either the grid stays read-only.
+const editorWindowObs = await (async () => {
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  document.body.innerHTML = '<span id="status-flash" hidden></span>';
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const cmds = [];
+  let fetches = 0;
+  const grid = new VirtualizedGrid(container, async () => { fetches++; return {}; },
+    async (cmd) => { cmds.push(cmd); return { ok: true }; });
+  const columns = [{ name: 'year', dtype: 'f64' }];
+  const editAt = async (r, v) => {
+    container.querySelector(`.browser-cell[data-row="${r}"][data-col="0"]`).click();
+    const i = container.querySelector('.cell-input');
+    i.value = v;
+    i.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await settle();
+    container.querySelector('.cell-input')?.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  };
+  const obs = {};
+  await grid.load({ n_rows_total: 3, columns, rows: [[1982], [1982], [1982]], obs: [1, 8, 15],
+                    offset: 0, editable: true, windowed: true });
+  await editAt(1, '1990');
+  obs.ifCmd = cmds.at(-1);
+  obs.ifText = container.querySelector('.browser-cell[data-row="1"][data-col="0"]').textContent;
+  await grid.load({ n_rows_total: 3, columns, rows: [[1986], [1987], [1988]], offset: 4,
+                    editable: true, windowed: true });
+  await editAt(0, '2000');
+  obs.inCmd = cmds.at(-1);
+  obs.fetches = fetches;
+  await grid.load({ n_rows_total: 3, columns, rows: [[1], [2], [3]], editable: true, windowed: true });
+  const mode = container.querySelector('.browser-mode');
+  obs.noMap = {
+    editable: container.classList.contains('grid-editable'),
+    disabled: mode.disabled, text: mode.textContent,
+    note: container.querySelector('.browser-note').hidden ? '' : container.querySelector('.browser-note').textContent,
+  };
+  container.querySelector('.browser-cell[data-row="0"][data-col="0"]').click();
+  obs.noMap.inputOpened = !!container.querySelector('.cell-input');
+  container.remove();
+  document.body.innerHTML = '';
+  return obs;
+})();
+
+suite('Data Editor grid: windowed results write to the right observation (obs for `if`, offset for `in`) or stay read-only', (ctx) => {
+  const w = editorWindowObs;
+  check(ctx, w.ifCmd === 'replace year = 1990 in 8', `row 2 of an \`if\` selection is observation obs[1] = 8 (${w.ifCmd})`);
+  check(ctx, w.ifText === '1990', `a windowed result updates the cell in place (${JSON.stringify(w.ifText)})`);
+  check(ctx, w.inCmd === 'replace year = 2000 in 5', `row 1 of \`in 5/7\` (offset 4) is observation 5 (${w.inCmd})`);
+  check(ctx, w.fetches === 0, `a windowed result is never re-fetched from the paged route (fetches ${w.fetches})`);
+  check(ctx, !w.noMap.editable && w.noMap.disabled && w.noMap.text === 'BROWSE' && !w.noMap.inputOpened,
+    'a selection with neither obs nor offset stays read-only, and its switch is disabled');
+  check(ctx, /Read-only/.test(w.noMap.note), `the bar note says why: ${JSON.stringify(w.noMap.note)}`);
+});
+
+// The BROWSE ⇄ EDIT switch in the bar.
+const editorSwitchObs = await (async () => {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const grid = new VirtualizedGrid(container, async () => ({}), async () => ({ ok: true }));
+  const columns = [{ name: 'fatal', dtype: 'f64' }];
+  await grid.load({ n_rows_total: 2, columns, rows: [[839], [930]], editable: false });
+  const mode = container.querySelector('.browser-mode');
+  const title = container.querySelector('.browser-bar .doedit-title');
+  const snap = () => ({
+    text: mode.textContent, pressed: mode.getAttribute('aria-pressed'), cls: mode.classList.contains('mode-edit'),
+    title: title.textContent, editable: container.classList.contains('grid-editable'),
+  });
+  const tryEdit = () => {
+    container.querySelector('.browser-cell[data-row="0"][data-col="0"]').click();
+    const open = !!container.querySelector('.cell-input');
+    container.querySelector('.cell-input')?.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    return open;
+  };
+  const obs = { tag: mode.tagName, type: mode.type, browse: snap(), browseEdits: tryEdit() };
+  mode.click();
+  obs.edit = snap(); obs.editEdits = tryEdit();
+  mode.click();
+  obs.back = snap(); obs.backEdits = tryEdit();
+  await grid.load({ n_rows_total: 2, columns, rows: [[839], [930]], editable: true });
+  obs.openedByEdit = snap();
+  container.remove();
+  return obs;
+})();
+
+suite('Data Editor grid: the BROWSE ⇄ EDIT switch turns editing on and off', (ctx) => {
+  const s = editorSwitchObs;
+  check(ctx, s.tag === 'BUTTON' && s.type === 'button', 'the switch is a real <button> (keyboard-operable)');
+  check(ctx, s.browse.text === 'BROWSE' && s.browse.pressed === 'false' && !s.browse.cls && s.browse.title === 'Data Browser',
+    `opened by browse: ${JSON.stringify(s.browse)}`);
+  check(ctx, !s.browseEdits, 'in BROWSE a cell click opens no editor');
+  check(ctx, s.edit.text === 'EDIT' && s.edit.pressed === 'true' && s.edit.cls && s.edit.title === 'Data Editor' && s.edit.editable,
+    `after one click: ${JSON.stringify(s.edit)}`);
+  check(ctx, s.editEdits, 'in EDIT a cell click opens the editor');
+  check(ctx, s.back.text === 'BROWSE' && s.back.pressed === 'false' && !s.back.editable && !s.backEdits,
+    `a second click turns editing off: ${JSON.stringify(s.back)}`);
+  check(ctx, s.openedByEdit.text === 'EDIT' && s.openedByEdit.title === 'Data Editor',
+    `a result opened by edit starts in EDIT: ${JSON.stringify(s.openedByEdit)}`);
+});
+
+// The commit path through the real app: Data ▾ > Data Editor runs `edit`, a
+// cell edit runs `replace … in N` through execution.js like a typed command.
+// Fake bridge: `edit` answers like the engine; `replace` succeeds unless its
+// value is `999`, which answers an error block.
+const editorAppObs = await (async () => {
+  const bridge = [];
+  const rows = [[839, 'al'], [930, 'al']];
+  const columns = [{ name: 'fatal', dtype: 'f64', index: 0 }, { name: 'state', dtype: 'factor', index: 1 }];
+  const varlist = [{ name: 'fatal', dtype: 'f64', format: '%9.0g' }, { name: 'state', dtype: 'factor', format: '%9s' }];
+  dom.window.pietNative = {
+    request: async (key, body) => {
+      bridge.push({ key, body });
+      switch (key) {
+        case 'varlist': return { varlist, n_rows: 2, n_cols: 2 };
+        case 'history': return { history: [] };
+        case 'browse':  return { type: 'browse', offset: 0, n_rows_total: 2, columns, rows: rows.map((r) => [...r]) };
+        case 'command': {
+          const echo = { type: 'echo', text: `.  ${body.cmd}` };
+          if (body.cmd === 'edit') {
+            return { blocks: [echo, { type: 'browse', offset: 0, limit: 2, n_rows_total: 2, columns,
+                                      rows: rows.map((r) => [...r]), editable: true }] };
+          }
+          const m = /^replace fatal = (\S+) in (\d+)$/.exec(body.cmd);
+          if (m && m[1] === '999') {
+            return { blocks: [echo, { type: 'error', code: 'engine_error', message: 'invalid observation' }] };
+          }
+          if (m) {
+            rows[Number(m[2]) - 1][0] = Number(m[1]);
+            return { blocks: [echo, { type: 'data_mutation', action: 'gen', varlist_after: varlist, n_rows_after: 2 }],
+                     varlist_after: varlist };
+          }
+          return { blocks: [echo] };
+        }
+        default: return {};
+      }
+    },
+  };
+  document.body.innerHTML = `
+    <div id="pane-console">
+      <div id="console-wrap"><div id="console-empty"></div><div id="console-body"></div></div>
+      <div id="browser-overlay" hidden></div>
+      <div id="cmd-bar"><input id="cmd-input" type="text"><button id="btn-run" type="button">Run</button></div>
+      <div id="doedit-overlay" class="console-overlay"><textarea id="doedit-text"></textarea></div>
+    </div>
+    <nav class="toolbar-menu"><div class="menu-dropdown"><a href="#" tabindex="0">Data ▾</a>
+      <div class="menu-dropdown-content"><a href="#" data-run="edit">Data Editor (edit)</a></div></div></nav>
+    <div id="var-list-wrap"></div><ul id="hist-list"></ul>
+    <span id="status-file"></span><span id="status-dims"></span><span id="status-flash" hidden></span>
+    <span class="kernel-dot" id="kernel-dot"></span>`;
+  const { init } = await import(JS('app.js'));
+  await init();
+  const settle = () => new Promise((r) => setTimeout(r, 10));
+  const $ = (id) => document.getElementById(id);
+  const ov = $('browser-overlay');
+  const cell = (r, c) => ov.querySelector(`.browser-cell[data-row="${r}"][data-col="${c}"]`);
+  const commit = async (r, c, v) => {
+    cell(r, c).click();
+    const i = ov.querySelector('.cell-input');
+    i.value = v;
+    i.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await settle(); await settle();
+    ov.querySelector('.cell-input')?.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  };
+  const obs = {};
+  document.querySelector('[data-run="edit"]').click();
+  await settle(); await settle();
+  obs.opened = { visible: !ov.hidden, mode: ov.querySelector('.browser-mode')?.textContent };
+  const histBefore = $('hist-list').textContent;
+  await commit(0, 0, '5');
+  obs.ok = {
+    sent: bridge.filter((b) => b.key === 'command').map((b) => b.body.cmd),
+    results: $('console-body').textContent.includes('replace fatal = 5 in 1'),
+    history: !histBefore.includes('replace fatal = 5 in 1') && $('hist-list').textContent.includes('replace fatal = 5 in 1'),
+    cell: cell(0, 0).textContent,
+    varRefresh: bridge.some((b) => b.key === 'browse'),
+    cellRoute: bridge.some((b) => b.key === 'cell'),
+  };
+  await commit(1, 0, '999');
+  obs.err = {
+    results: $('console-body').textContent.includes('invalid observation'),
+    flash: $('status-flash').textContent,
+    cell: cell(1, 0).textContent,
+  };
+  await commit(1, 0, 'abc');
+  obs.local = {
+    sent: bridge.filter((b) => b.key === 'command' && /abc/.test(b.body.cmd)).length,
+    results: $('console-body').textContent.includes('abc'),
+  };
+  document.body.innerHTML = '';
+  delete dom.window.pietNative;
+  return obs;
+})();
+
+suite('Data Editor in the app: Data ▾ > Data Editor opens in EDIT; a cell edit runs `replace … in N` into Results and History', (ctx) => {
+  const a = editorAppObs;
+  check(ctx, a.opened.visible && a.opened.mode === 'EDIT', `the menu item opens the grid in EDIT (${JSON.stringify(a.opened)})`);
+  check(ctx, a.ok.sent.includes('replace fatal = 5 in 1'), `the edit goes through the command route: ${JSON.stringify(a.ok.sent)}`);
+  check(ctx, !a.ok.cellRoute, 'the old cell route is not used by the grid');
+  check(ctx, a.ok.results, 'the replace echo lands in Results');
+  check(ctx, a.ok.history, 'the replace is recorded in History');
+  check(ctx, a.ok.cell === '5', `the cell shows the stored value after the page re-read (${JSON.stringify(a.ok.cell)})`);
+  check(ctx, a.err.results && a.err.flash === 'Not changed — invalid observation' && a.err.cell === '930',
+    `an engine error lands in Results, flashes and reverts (${JSON.stringify(a.err)})`);
+  check(ctx, a.local.sent === 0 && !a.local.results, 'a local rejection reaches neither the engine nor Results');
 });
 
 // ════════════════════════════════════════════════════════════════════════════

@@ -225,6 +225,7 @@ piet/frontend/js/recent-files.js
 piet/frontend/js/request-dialog.js
 piet/frontend/js/result-blocks.js
 piet/frontend/js/run-progress.js
+piet/frontend/js/sample-do.js
 piet/frontend/js/settings.js
 piet/frontend/js/status-flash.js
 piet/frontend/js/table-format.js

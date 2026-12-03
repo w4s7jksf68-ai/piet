@@ -10,9 +10,10 @@ PIET (the application) and CoBrA (the engine) carry separate version strings.
   engine remains CoBrA `1.1.0`. `A.2.0` expands compatibility and ships CoBrA `1.2.0` with Contract A `1.28.0` and Contract B `2.12.0`.
   `A.3.0` is a minor release of the app and ships CoBrA `2.0.0`, a major engine
   release because Contract A `2.0.0` changes a reply incompatibly (`nl`), with
-  Contract B `2.13.0`.
+  Contract B `2.13.0`. `A.4.0` is a minor release of the app and ships CoBrA
+  `2.0.0` unchanged, with Contract A `2.0.0` and Contract B `2.13.0`.
   Earlier `B.y.z` versions were beta cuts and `2.y.z` the MVP line.
-- **CoBrA** uses ordinary semantic versions (`1.0.0` at PIET A.0.0, `1.0.1` at A.0.1, `1.0.2` at A.0.2, `1.1.0` at A.1.0, `1.2.0` at A.2.0, `2.0.0` at A.3.0).
+- **CoBrA** uses ordinary semantic versions (`1.0.0` at PIET A.0.0, `1.0.1` at A.0.1, `1.0.2` at A.0.2, `1.1.0` at A.1.0, `1.2.0` at A.2.0, `2.0.0` at A.3.0 and A.4.0).
 - `piet_native --version` prints the compiled PIET version; About shows the
   engine version separately.
 

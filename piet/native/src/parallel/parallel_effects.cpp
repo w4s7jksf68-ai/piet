@@ -46,6 +46,7 @@ const std::map<std::string, Effects>& table() {
       {"describe", mk(0, 1, 0, 1, 0, 0, 0, 0)},
       {"codebook", mk(0, 0, 0, 1, 0, 0, 0, 0)},
       {"browse", mk(0, 0, 0, 1, 0, 0, 0, 0)},
+      {"edit", mk(0, 0, 0, 1, 0, 0, 0, 0)},  // browse's block; the command itself only reads the frame
       // -- r-class readers ---------------------------------------------------
       {"summarize", mk(0, 1, 0, 1, 0, 0, 0, 0)},
       {"tabulate", mk(0, 1, 0, 1, 0, 0, 0, 0)},

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 M.K. Kim
 // Menu gestures and application-level keyboard navigation; controllers own state.
 import { openFind, closeFind, isFindOpen } from './find.js';
+import { setFold } from './console.js';
 
 export function bindAppNavigation({ layout, settings, execution, onClear }) {
   const { _isOverlayOpen, isSwapArmed, _disarmSwap } = layout;
@@ -124,6 +125,16 @@ export function bindAppNavigation({ layout, settings, execution, onClear }) {
           heads[idx].classList.add('block-nav-anchor');
           heads[idx].scrollIntoView?.({ block: 'center' });
         }
+      }
+    }
+    // ⌥←/→ fold / unfold the group ⌥↑/↓ anchored (same editable-field skip).
+    if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      const ae = document.activeElement;
+      const inEditable = !!ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable);
+      const anchor = document.querySelector('#console-body .block-nav-anchor');
+      if (!inEditable && anchor) {
+        e.preventDefault();
+        setFold(anchor, e.key === 'ArrowLeft');
       }
     }
   });

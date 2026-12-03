@@ -64,7 +64,7 @@ const { render: renderRecentFiles } = recent;
 const { restoreSplit, syncViewTabs } = layout;
 const { hydrateUiState, maybeShowConsent, cachedSettings } = settings;
 const { initPietEventsBridge } = progress;
-const { checkKernel, isBusy, applyViewMutation, seedMockDataset } = execution;
+const { checkKernel, seedMockDataset } = execution;
 
 export async function init() {
   // Transport: the native bridge when the shell installed it, mock fixtures
@@ -108,20 +108,9 @@ export async function init() {
     grid = new VirtualizedGrid(
       gridEl,
       (offset, limit, vars) => client.browse(offset, limit, vars),
-      // Cell-commit callback (edit mode): write value at (row, varname) to the kernel.
-      async (varname, row, value) => {
-        // A1-02: don't race a concurrent command/mutation already in flight —
-        // decline honestly; grid.js treats a {type:'error'} return as "revert
-        // this edit" (its existing error path), so no grid.js change needed.
-        if (isBusy()) {
-          return { type: 'error', code: 'busy', message: 'Kernel is busy — try again in a moment.' };
-        }
-        const res = await client.cell(varname, row, value);
-        if (res && res.type !== 'error' && res.varlist_after) {
-          applyViewMutation(res);
-        }
-        return res;
-      },
+      // Cell commit (edit mode): the grid builds a `replace … in N` command and
+      // it runs like a typed one (busy guard, Results, History) — see runGridEdit.
+      cmd => execution.runGridEdit(cmd),
     );
     gridEl.hidden = true;
   }

@@ -104,6 +104,13 @@ export function initGutter() {
   _renderLines();
 }
 
+/** Re-count the lines after the textarea's text was set from code (a file
+ *  load, Clear): that fires no `input` event, so the gutter would otherwise
+ *  keep the old count until the user types. No-op when the gutter is off. */
+export function refreshGutter() {
+  _renderLines();
+}
+
 /** Highlight line `n` (1-based) in the gutter, clearing any previous
  *  highlight. No-op if the gutter isn't initialized (feature off, or
  *  initGutter() hasn't run/found the textarea yet). */

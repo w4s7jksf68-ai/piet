@@ -925,12 +925,62 @@ std::string smokeDriverJs(const std::string& dataPath, const std::string& doFixt
                    'POST /api/window/title -> {ok:true} (native title set verbatim; not JS-observable) (N2)');
           });
       }).then(function () {
+        // 21. DATA EDITOR: Data > Data Editor runs `edit`, which must open the
+        // grid in EDIT on the loaded sample. Editing a beertax cell is issued
+        // as `replace beertax = 9.5 in 3` (the menu item once always errored
+        // and nothing drove it): its echo must land in Results with no new
+        // error block, and the cell must show the value the engine stored.
+        // Ends with the grid closed.
+        var item = document.querySelector('[data-run="edit"]');
+        var ov = document.getElementById('browser-overlay');
+        if (!item || !ov) throw new Error('[data-run="edit"] / #browser-overlay not in DOM');
+        var errsBefore = document.querySelectorAll('#console-body .block-error').length;
+        var col = -1;
+        var cellAt = function (r) {
+          return ov.querySelector('.browser-cell[data-row="' + r + '"][data-col="' + col + '"]');
+        };
+        item.click();
+        return waitFor('Data Editor open in EDIT with the beertax column loaded', function () {
+          if (ov.hidden) return null;
+          var mode = ov.querySelector('.browser-mode');
+          if (!mode || mode.textContent !== 'EDIT' || !mode.classList.contains('mode-edit')) return null;
+          var heads = ov.querySelectorAll('.browser-header-cell:not(.browser-gutter)');
+          col = Array.prototype.map.call(heads, function (h) { return h.textContent; }).indexOf('beertax');
+          return col >= 0 ? cellAt(2) : null;
+        }, STEP_TIMEOUT_MS).then(function (cell) {
+          cell.click();
+          var input = ov.querySelector('.cell-input');
+          if (!input) throw new Error('clicking a beertax cell opened no editor');
+          input.value = '9.5';
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+          return waitFor('replace echo in Results and 9.5 in the grid', function () {
+            var txt = document.getElementById('console-body').textContent || '';
+            var c = cellAt(2);
+            return txt.indexOf('replace beertax = 9.5 in 3') !== -1 && c && c.textContent === '9.5';
+          }, STEP_TIMEOUT_MS);
+        }).then(function () {
+          var errs = document.querySelectorAll('#console-body .block-error');
+          if (errs.length > errsBefore) {
+            throw new Error('the cell edit added an error block: ' +
+                            (errs[errs.length - 1].textContent || '').slice(0, 200));
+          }
+          // Enter opened the cell below; cancel it, then close the grid.
+          var next = ov.querySelector('.cell-input');
+          if (next) next.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+          ov.querySelector('.browser-back').click();
+          return waitFor('Data Editor closed', function () { return ov.hidden; }, STEP_TIMEOUT_MS);
+        }).then(function () {
+          report(false, true, 'data_editor_edit',
+                 'Data > Data Editor opened in EDIT; beertax obs 3 typed 9.5 -> `replace beertax = 9.5 in 3` ' +
+                 'echoed in Results, no error block, grid shows 9.5');
+        });
+      }).then(function () {
         report(true, true, 'journey',
                'boot -> bridge -> kernel dot green -> use -> varlist -> statusbar honest -> regress -> ' +
                'rendered block -> paste routing -> editor-first run -> overlay exclusivity -> ' +
                'transition sanity -> busy lock -> toolbar order -> run-selection -> split+reset -> ' +
                'settings apply -> png export paint check -> request dialog journey -> resizer geometry -> ' +
-               'settings toggle -> file save roundtrip -> window title route');
+               'settings toggle -> file save roundtrip -> window title route -> data editor edit');
       }).catch(function (e) {
         var detail = String((e && e.message) || e);
         try {

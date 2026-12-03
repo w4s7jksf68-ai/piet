@@ -643,6 +643,10 @@ const std::vector<CommandSpec>& commandRegistry() {
       // genuine abbreviation of browse. ----
       {"list", {"l", "li", "lis"}, Family::DataMgmt, true, true, WeightPolicy::None, false, {}, "runList"},
       {"browse", {"br", "bro", "brow", "brows"}, Family::DataMgmt, true, true, WeightPolicy::None, false, {}, "runList (identical to `list`)"},
+      // `edit` (`ed`, `edi`) shares browse's arm and its varlist/if/in/nolabel
+      // handling; the only difference is that its block marks the grid
+      // editable, so the Data Editor opens in edit mode.
+      {"edit", {"ed", "edi"}, Family::DataMgmt, true, true, WeightPolicy::None, false, {}, "runList (browse, editable grid)"},
 
       // ---- BETA B-data BS-005/D6: `format` — a display-layer session
       // attribute (session.varMeta[...].format) honored by list/browse

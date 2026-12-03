@@ -111,6 +111,42 @@ const MOCK_BROWSE = {
   ],
 };
 
+// Mock Data Editor writes (`replace v = x in N`) land in this copy of the
+// rows, so a page re-read after an edit shows them. Callers get copies.
+const mockBrowseRows = MOCK_BROWSE.rows.map(r => [...r]);
+
+function mockBrowsePage(extra) {
+  return { ...MOCK_BROWSE, rows: mockBrowseRows.map(r => [...r]), ...extra };
+}
+
+// `replace <var> = <literal> in <N>`, the command the grid issues: the literal
+// is a number, a missing value, or a (compound-)quoted string.
+function mockReplace(cmd) {
+  const m = /^replace\s+(\w+)\s*=\s*(.+?)\s+in\s+(\d+)$/.exec(cmd.trim());
+  const echo = { type: 'echo', text: `.  ${cmd}` };
+  if (!m) return null;
+  const [, name, lit, obsText] = m;
+  const v = MOCK_VARLIST.varlist.find(x => x.name === name);
+  if (!v) return { source: 'mock', blocks: [echo, { type: 'error', code: 'engine_error', message: `variable ${name} not found` }] };
+  let value;
+  const str = /^"(.*)"$/.exec(lit) ?? /^`"(.*)"'$/.exec(lit);
+  if (str) value = str[1].replace(/\\([`$])/g, '$1');
+  else if (/^\.[a-z]?$/.test(lit)) value = null;
+  else if (Number.isFinite(Number(lit))) value = Number(lit);
+  else return { source: 'mock', blocks: [echo, { type: 'error', code: 'engine_error', message: `${lit} not found` }] };
+  if ((v.dtype === 'factor') !== !!str) {
+    return { source: 'mock', blocks: [echo, { type: 'error', code: 'engine_error', message: 'type mismatch' }] };
+  }
+  const col = MOCK_BROWSE.columns.findIndex(c => c.name === name);
+  const row = mockBrowseRows[Number(obsText) - 1];
+  if (col >= 0 && row) row[col] = value === '' ? null : value;
+  return {
+    source: 'mock',
+    blocks: [echo, { type: 'data_mutation', action: 'gen', varlist_after: MOCK_VARLIST.varlist, n_rows_after: MOCK_VARLIST.n_rows }],
+    varlist_after: MOCK_VARLIST.varlist,
+  };
+}
+
 const MOCK_HISTORY = {
   source: 'mock',
   history: [
@@ -132,7 +168,14 @@ function mockCommand(cmd) {
     return { ...MOCK_SUMMARIZE, blocks: [{ type: 'echo', text: `.  ${cmd}` }, ...MOCK_SUMMARIZE.blocks.slice(1)] };
   }
   if (/^(br|browse)\b/.test(lc)) {
-    return { source: 'mock', blocks: [{ type: 'echo', text: `.  ${cmd}` }, { ...MOCK_BROWSE }] };
+    return { source: 'mock', blocks: [{ type: 'echo', text: `.  ${cmd}` }, mockBrowsePage()] };
+  }
+  if (/^(ed|edi|edit)\b/.test(lc)) {
+    return { source: 'mock', blocks: [{ type: 'echo', text: `.  ${cmd}` }, mockBrowsePage({ editable: true })] };
+  }
+  if (/^replace\b/.test(lc)) {
+    const res = mockReplace(cmd);
+    if (res) return res;
   }
   if (/^(tab|tabulate)\b/.test(lc)) {
     const words = cmd.trim().split(/\s+/);
@@ -275,4 +318,4 @@ function mockVarDetail(name) {
   return detail;
 }
 
-export { MOCK_VARLIST, MOCK_BROWSE, MOCK_HISTORY, mockCommand, mockVarDetail };
+export { MOCK_VARLIST, MOCK_BROWSE, MOCK_HISTORY, mockCommand, mockVarDetail, mockBrowsePage };

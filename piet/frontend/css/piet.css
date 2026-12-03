@@ -748,13 +748,14 @@ td.vg-cell-editing input {
 
 /* B2 (P8-S6): Save Results — same plain text-link styling as × clear (III-6:
    no new visual language for a same-weight action), sits to its left. */
-.btn-save-results {
+.btn-save-results, .btn-fold-all {
   font-size: var(--fs-ui-sm);
   color: var(--neutral-text-muted);
   padding: 1px var(--s-xs);
   margin-right: var(--s-sm);
 }
-.btn-save-results:hover { color: var(--neutral-text); }
+.btn-save-results:hover, .btn-fold-all:hover { color: var(--neutral-text); }
+.btn-fold-all[hidden] { display: none; }
 
 #console-wrap {
   flex: 1;
@@ -765,7 +766,9 @@ td.vg-cell-editing input {
 }
 
 #console-body {
-  padding: var(--s-sm) var(--s-md);
+  /* The extra left padding is the fold gutter: a command line's ▾/▸ chevron
+     sits in it (§16 "output fold/unfold"), so no text moves when it appears. */
+  padding: var(--s-sm) var(--s-md) var(--s-sm) calc(var(--s-md) + 14px);
   min-height: 100%;
   -webkit-user-select: text;
   user-select: text;
@@ -1827,12 +1830,17 @@ mark.find-hit-current {
   font-weight: 600;
   letter-spacing: 0.04em;
   padding: 1px 6px;
-  border-radius: var(--radius-sm);
+  border-radius: 0;
   color: var(--neutral-text-muted);
   border: 1px solid var(--neutral-border);
   user-select: none;
 }
-.browser-mode.mode-edit {
+/* BROWSE ⇄ EDIT switch (a toggle button; pressed = EDIT) */
+.browser-mode:hover:not(:disabled) { border-color: var(--primary-blue); color: var(--neutral-text); }
+.browser-mode:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--focus-ring); }
+.browser-mode:disabled { cursor: default; opacity: 0.6; }
+.browser-mode.mode-edit,
+.browser-mode.mode-edit:hover {
   color: #fff;
   background: var(--graph-accent-2);
   border-color: transparent;
@@ -1971,6 +1979,271 @@ mark.find-hit-current {
   color: var(--mondrian-blue);
   border-color: var(--mondrian-blue);
 }
+
+/* ─── 14c. De Stijl light — the mockup's "proposal" look ───────────────────
+   The light look of the original De Stijl mockup, variant "proposal":
+   heavy unequal black rules, flat primary planes that carry meaning, the
+   orthogonal wordmark. One colour = one meaning, always with a non-colour
+   cue: red = error/stop (r(NNN), ✗, hollow kernel square), blue = active/
+   reference (lit tabs and caps, estimation rule, selection, Run, ready),
+   yellow = attention/running (▶, the strip itself), black/white = structure.
+   No rounded corners, no shadows, no gradients.
+   Every selector below starts with [data-mode="destijl"]:not([data-theme=
+   "dark"]), so none of it can reach Boring or Pip-Boy (De Stijl dark keeps
+   §14b/§15b exactly as they were). The two base rules first only hide the
+   light-only markup (framed mark, letterform wordmark) everywhere else. */
+.toolbar-mark .mark-framed { display: none; }
+.wordmark-svg { display: none; }
+
+[data-mode="destijl"]:not([data-theme="dark"]) {
+  /* One blue and one yellow: the plane colours of the composition become
+     the state colours too (links, focus ring, estimation rule, find match,
+     mock banner, err-stop bar all follow). */
+  --primary-blue:   var(--mondrian-blue);
+  --primary-yellow: var(--mondrian-yellow);
+  --radius-sm: 0;              /* every token-drawn corner squares off */
+  --rule-block: 6px;           /* result blocks' left rule (estimation, graph, error) */
+  --on-blue-muted: #cfe0ff;    /* secondary text on a blue plane (5.7:1 on #1850a8; white is 7.6:1) */
+}
+
+/* (a) maker's mark: the 22px framed composition */
+[data-mode="destijl"]:not([data-theme="dark"]) .toolbar-mark { width: 22px; height: 22px; outline: 0; }
+[data-mode="destijl"]:not([data-theme="dark"]) .toolbar-mark .mark-framed { display: block; }
+[data-mode="destijl"]:not([data-theme="dark"]) .toolbar-mark .mark-classic { display: none; }
+
+/* (b) wordmark: white straight-stroke letterforms on a black block */
+[data-mode="destijl"]:not([data-theme="dark"]) .toolbar-wordmark {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 8px;
+  background: var(--rule-color);
+}
+[data-mode="destijl"]:not([data-theme="dark"]) .wordmark-text { display: none; }
+[data-mode="destijl"]:not([data-theme="dark"]) .wordmark-svg { display: block; width: 37px; height: 12px; }
+
+/* (c) view tabs: black text; a lit tab is a blue plane the toolbar's full
+   height (app.js lights every visible surface's tab in split view). */
+[data-mode="destijl"]:not([data-theme="dark"]) .toolbar-views { align-self: stretch; align-items: center; }
+[data-mode="destijl"]:not([data-theme="dark"]) .view-tab {
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  padding: 0 var(--s-sm);
+  color: var(--neutral-ink);
+  border-bottom: 0;
+}
+[data-mode="destijl"]:not([data-theme="dark"]) .view-tab.active {
+  color: #fff;
+  font-weight: 600;
+  background: var(--mondrian-blue);
+}
+[data-mode="destijl"]:not([data-theme="dark"]) .view-tab.active:focus-visible { outline: 2px solid var(--rule-color); outline-offset: -2px; }
+/* Split / Stack pressed: black border + bold (supersedes §14b's blue on-pill
+   for these two — blue is for lit surfaces, not for a pressed switch). */
+[data-mode="destijl"]:not([data-theme="dark"]) #split-toggle[aria-pressed="true"],
+[data-mode="destijl"]:not([data-theme="dark"]) #layout-variant-toggle[aria-pressed="true"] {
+  color: var(--neutral-text);
+  border-color: var(--rule-color);
+}
+
+/* (d) menu links black, no blue caps; dropdowns squared, ruled, row = plane */
+[data-mode="destijl"]:not([data-theme="dark"]) .menu-dropdown > a,
+[data-mode="destijl"]:not([data-theme="dark"]) .toolbar-menu > a,
+[data-mode="destijl"]:not([data-theme="dark"]) .toolbar-about { color: var(--neutral-ink); }
+[data-mode="destijl"]:not([data-theme="dark"]) .menu-data-cap { display: none; }
+[data-mode="destijl"]:not([data-theme="dark"]) .menu-dropdown-content {
+  border: 2px solid var(--rule-color);
+  box-shadow: none;
+}
+[data-mode="destijl"]:not([data-theme="dark"]) .menu-dropdown-content a:hover,
+[data-mode="destijl"]:not([data-theme="dark"]) .menu-dropdown-content a:focus-visible {
+  color: #fff;
+  background: var(--mondrian-blue);
+  text-decoration: none;
+  outline: 0;
+}
+[data-mode="destijl"]:not([data-theme="dark"]) .menu-dropdown-sep { border-top: 2px solid var(--rule-color); }
+
+/* (e) toolbar group divider */
+[data-mode="destijl"]:not([data-theme="dark"]) .toolbar-group-divider { width: 4px; }
+
+/* (f) pane caps: no coloured squares or underlines, a 3px black rule */
+[data-mode="destijl"]:not([data-theme="dark"]) .pane-header-vars::before,
+[data-mode="destijl"]:not([data-theme="dark"]) .pane-header-history::before { display: none; }
+[data-mode="destijl"]:not([data-theme="dark"]) .pane-header-vars,
+[data-mode="destijl"]:not([data-theme="dark"]) .pane-header-history {
+  color: var(--neutral-text);
+  font-weight: 700;
+  border-bottom: var(--rule) solid var(--rule-color);
+}
+[data-mode="destijl"]:not([data-theme="dark"]) .var-grid tbody tr.var-row.selected {
+  color: #fff;
+  background: var(--mondrian-blue);
+}
+[data-mode="destijl"]:not([data-theme="dark"]) .var-grid tbody tr.var-row.selected .vg-label,
+[data-mode="destijl"]:not([data-theme="dark"]) .var-grid tbody tr.var-row.selected .var-glyph { color: var(--on-blue-muted); }
+[data-mode="destijl"]:not([data-theme="dark"]) #properties.vcard { border-top: var(--rule) solid var(--rule-color); }
+
+/* (g) Results cap: a blue plane; its buttons are drawn for the plane */
+[data-mode="destijl"]:not([data-theme="dark"]) #pane-console .pane-header {
+  color: #fff;
+  font-weight: 700;
+  background: var(--mondrian-blue);
+  border-top: 0;
+  border-bottom: 0;
+  padding-top: var(--s-xs);
+}
+[data-mode="destijl"]:not([data-theme="dark"]) #pane-console .pane-header .console-toolbar { border-bottom: 0; }
+[data-mode="destijl"]:not([data-theme="dark"]) #btn-fold-all,
+[data-mode="destijl"]:not([data-theme="dark"]) #btn-save-results {
+  color: #fff;
+  padding: 0 6px;
+  border: 1px solid var(--on-blue-muted);
+}
+[data-mode="destijl"]:not([data-theme="dark"]) #btn-fold-all:hover,
+[data-mode="destijl"]:not([data-theme="dark"]) #btn-save-results:hover {
+  color: var(--mondrian-blue);
+  background: #fff;
+  border-color: #fff;
+}
+[data-mode="destijl"]:not([data-theme="dark"]) #btn-clear { color: var(--on-blue-muted); }
+[data-mode="destijl"]:not([data-theme="dark"]) #btn-clear:hover { color: #fff; text-decoration: underline; }
+[data-mode="destijl"]:not([data-theme="dark"]) #pane-console .pane-header button:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
+/* Other surface bars (Do-file Editor, Graphics, Settings, About, request/
+   consent dialogs, Data Browser): bold title over a 3px black rule. */
+[data-mode="destijl"]:not([data-theme="dark"]) .doedit-bar,
+[data-mode="destijl"]:not([data-theme="dark"]) #browser-overlay .browser-bar { border-bottom: var(--rule) solid var(--rule-color); }
+[data-mode="destijl"]:not([data-theme="dark"]) .doedit-title { font-weight: 700; color: var(--neutral-ink); }
+[data-mode="destijl"]:not([data-theme="dark"]) .doedit-run:focus-visible { outline: 2px solid var(--rule-color); outline-offset: 1px; }
+
+/* (h) weighted, unequal frame (mockup #frame[data-variant="proposal"]):
+   outer 2px, left spine 6px, right spine 4px, horizontal rules 3px (= --rule
+   in De Stijl, unchanged), split divider 8px with a white grip. The grid gaps
+   and the split resizers ARE the rules, so the surfaces that sat inside them
+   drop their own frames (no doubled lines) and the console loses §14b's inset
+   left bar (the 6px spine replaces it). The pane resizers keep their
+   grid-track placement and 4px hit-area overhang. */
+[data-mode="destijl"]:not([data-theme="dark"]) #app {
+  grid-template-columns: var(--col-vars) 6px 1fr 4px var(--col-history);
+  background: var(--rule-color);
+  border: 2px solid var(--rule-color);
+}
+[data-mode="destijl"]:not([data-theme="dark"]) #pane-console { box-shadow: none; }
+[data-mode="destijl"]:not([data-theme="dark"]) #doedit-overlay,
+[data-mode="destijl"]:not([data-theme="dark"]) #graphics-overlay,
+[data-mode="destijl"]:not([data-theme="dark"]) #about-overlay,
+[data-mode="destijl"]:not([data-theme="dark"]) #settings-overlay,
+[data-mode="destijl"]:not([data-theme="dark"]) #browser-overlay,
+[data-mode="destijl"]:not([data-theme="dark"]) #request-overlay,
+[data-mode="destijl"]:not([data-theme="dark"]) #consent-overlay { border: 0; }
+/* The split dividers: .pane-resizer's 4px padding stays as invisible hit
+   area (background clipped to the 8px content box). */
+[data-mode="destijl"]:not([data-theme="dark"]) #pane-console.split #split-resizer,
+[data-mode="destijl"]:not([data-theme="dark"]) #pane-console.split #split-resizer-2 {
+  background: var(--rule-color);
+  background-clip: content-box;
+}
+[data-mode="destijl"]:not([data-theme="dark"]) #pane-console.split #split-resizer.dragging,
+[data-mode="destijl"]:not([data-theme="dark"]) #pane-console.split #split-resizer-2.dragging { background-color: var(--mondrian-blue); }
+[data-mode="destijl"]:not([data-theme="dark"]) #pane-console.split #split-resizer::after,
+[data-mode="destijl"]:not([data-theme="dark"]) #pane-console.split #split-resizer-2::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: calc(var(--s-xs) + 2px);
+  width: 4px;
+  height: 18px;
+  margin-top: -9px;
+  background: #fff;
+}
+[data-mode="destijl"]:not([data-theme="dark"]) #pane-console.split #split-placeholder { border-left: 0; }
+[data-mode="destijl"]:not([data-theme="dark"]) #pane-console.split-stack #docked-stack .console-overlay.docked ~ .console-overlay.docked {
+  border-top: var(--rule) solid var(--rule-color);
+}
+/* The mock-mode banner sits on the status row's top edge, now 2px higher. */
+[data-mode="destijl"]:not([data-theme="dark"]) #mock-banner { bottom: calc(var(--row-status) + 2px); }
+
+/* (i) result blocks: 6px blue rule for results, 6px red rule on the error
+   tint. The newest estimation result (.block-active) keeps a cue of its own
+   at equal weight: an 8px blue square in the fold gutter beside its first
+   line — the gutter's chevrons sit on command lines, never on a result
+   block, so the two never share a line. */
+[data-mode="destijl"]:not([data-theme="dark"]) .block-estimation,
+[data-mode="destijl"]:not([data-theme="dark"]) .block-graph,
+[data-mode="destijl"]:not([data-theme="dark"]) .block-active { border-left-width: var(--rule-block); }
+[data-mode="destijl"]:not([data-theme="dark"]) .block-error { border-left: var(--rule-block) solid var(--mondrian-red); }
+[data-mode="destijl"]:not([data-theme="dark"]) .block-active::before {
+  content: '';
+  position: absolute;
+  top: 3px;
+  left: calc(-1 * (var(--rule-block) + 12px));
+  width: 8px;
+  height: 8px;
+  background: var(--mondrian-blue);
+}
+/* A closed fold: its chevron turns solid ink (weight carries "folded");
+   an error fold keeps its red. */
+[data-mode="destijl"]:not([data-theme="dark"]) .block-fold-head.fold-closed:not(.fold-has-error)::before {
+  color: var(--neutral-ink);
+  opacity: 1;
+}
+[data-mode="destijl"]:not([data-theme="dark"]) #jump-pill { border-radius: 0; box-shadow: none; }
+
+/* (j) running strip: a yellow plane, black text, Cancel outlined in black */
+[data-mode="destijl"]:not([data-theme="dark"]) #run-progress {
+  color: var(--neutral-ink);
+  font-weight: 600;
+  background: var(--mondrian-yellow);
+  border-top: 0;
+}
+[data-mode="destijl"]:not([data-theme="dark"]) #run-progress .rp-glyph { color: var(--neutral-ink); }
+[data-mode="destijl"]:not([data-theme="dark"]) #rp-cancel {
+  color: var(--neutral-ink);
+  background: transparent;
+  border: 2px solid var(--rule-color);
+}
+[data-mode="destijl"]:not([data-theme="dark"]) #rp-cancel:hover:not(:disabled) {
+  filter: none;
+  color: var(--mondrian-yellow);
+  background: var(--rule-color);
+}
+
+/* (k) command bar: its 3px black top rule and the blue Run plane are the
+   shared De Stijl rules (§10); only Run's focus ring needs to show on blue. */
+[data-mode="destijl"]:not([data-theme="dark"]) #btn-run:focus-visible { box-shadow: inset 0 0 0 2px #fff; }
+
+/* (l) kernel status: a 9px square — filled blue = ready, hollow red =
+   unreachable (fill vs. outline is the non-colour cue, as before). */
+[data-mode="destijl"]:not([data-theme="dark"]) #kernel-dot { width: 9px; height: 9px; border-radius: 0; }
+[data-mode="destijl"]:not([data-theme="dark"]) #kernel-dot.dot-ok { background: var(--mondrian-blue); border-color: var(--mondrian-blue); }
+[data-mode="destijl"]:not([data-theme="dark"]) #kernel-dot.dot-err { background: transparent; border-color: var(--mondrian-red); }
+
+/* (m) later surfaces in the same language */
+/* Settings: selected category = blue plane; the category list is ruled off. */
+[data-mode="destijl"]:not([data-theme="dark"]) .settings-nav { border-right: var(--rule) solid var(--rule-color); }
+[data-mode="destijl"]:not([data-theme="dark"]) .settings-narrow .settings-nav {
+  border-right: 0;
+  border-bottom: var(--rule) solid var(--rule-color);
+}
+[data-mode="destijl"]:not([data-theme="dark"]) .settings-tab[aria-selected="true"] {
+  color: #fff;
+  background: var(--mondrian-blue);
+  border-left-color: var(--mondrian-blue);
+  border-bottom-color: var(--mondrian-blue);
+}
+[data-mode="destijl"]:not([data-theme="dark"]) .settings-tab[aria-selected="true"]:focus-visible { box-shadow: inset 0 0 0 2px #fff; }
+/* Find bar: ruled off like every other bar. */
+[data-mode="destijl"]:not([data-theme="dark"]) .find-bar { border-bottom: var(--rule) solid var(--rule-color); }
+/* Data Browser (own overrides; the grid's base rules are left alone): ruled
+   header, black back link, the edit badge as a yellow "attention" plane. */
+[data-mode="destijl"]:not([data-theme="dark"]) #browser-overlay .browser-header { border-bottom: var(--rule) solid var(--rule-color); }
+[data-mode="destijl"]:not([data-theme="dark"]) #browser-overlay .browser-back { color: var(--neutral-ink); }
+[data-mode="destijl"]:not([data-theme="dark"]) #browser-overlay .browser-mode.mode-edit {
+  color: var(--neutral-ink);
+  background: var(--mondrian-yellow);
+  border-color: var(--rule-color);
+}
+[data-mode="destijl"]:not([data-theme="dark"]) ::-webkit-scrollbar-thumb { border-radius: 0; }
 
 /* ─── 15. Dark mode (data-theme="dark" — orthogonal to data-mode) ──────────
    4-mode matrix (User 07-16, mockup UIUX-P8-mockup-v3-pipboy.html §1a): this
@@ -2385,14 +2658,93 @@ mark.find-hit-current {
   border: var(--rule) solid var(--rule-color);
 }
 #settings-overlay[hidden] { display: none; }
+/* Category list (vertical tabs) left, the selected category's pane right, a
+   status bar under both. settings.js adds .settings-narrow below ~640px of
+   overlay width (split view's Results column): the list becomes a row above. */
+.settings-main {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+.settings-nav {
+  flex: 0 0 140px;
+  display: flex;
+  flex-direction: column;
+  padding: var(--s-sm) 0;
+  background: var(--neutral-paper);
+  border-right: 1px solid var(--neutral-divider);
+}
+.settings-tab {
+  text-align: left;
+  font-family: var(--font-ui);
+  font-size: var(--fs-ui-sm);
+  color: var(--neutral-text-muted);
+  padding: var(--s-xs) var(--s-md);
+  background: none;
+  border: 0;
+  border-left: var(--rule) solid transparent;
+  cursor: pointer;
+}
+.settings-tab:hover { color: var(--neutral-text); }
+.settings-tab[aria-selected="true"] {
+  color: var(--neutral-text);
+  font-weight: 600;
+  background: var(--neutral-surface);
+  border-left-color: var(--rule-color);
+}
+.settings-tab:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--focus-ring); }
 .settings-body {
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
   padding: var(--s-md) var(--s-lg);
   font-family: var(--font-ui);
   font-size: var(--fs-ui);
   color: var(--neutral-text);
 }
+.settings-pane > .settings-h:first-child { margin-top: 0; }
+/* How a pane's settings take effect: one muted line under its title. */
+.settings-applies {
+  margin: 0 0 var(--s-md);
+  font-size: var(--fs-ui-sm);
+  color: var(--neutral-text-muted);
+}
+.settings-sub {
+  margin: var(--s-lg) 0 var(--s-sm);
+  font-size: var(--fs-ui-sm);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--neutral-text-muted);
+}
+.settings-h + .settings-sub { margin-top: 0; }
+.settings-foot {
+  flex-shrink: 0;
+  padding: var(--s-xs) var(--s-lg);
+  border-top: 1px solid var(--neutral-divider);
+  background: var(--neutral-paper);
+}
+.settings-narrow .settings-main { flex-direction: column; }
+.settings-narrow .settings-nav {
+  flex: 0 0 auto;
+  flex-direction: row;
+  padding: 0 var(--s-sm);
+  overflow-x: auto;
+  border-right: 0;
+  border-bottom: 1px solid var(--neutral-divider);
+}
+.settings-narrow .settings-tab {
+  padding: var(--s-xs) var(--s-sm);
+  border-left: 0;
+  border-bottom: var(--rule) solid transparent;
+}
+.settings-narrow .settings-tab[aria-selected="true"] {
+  background: none;
+  border-bottom-color: var(--rule-color);
+}
+.settings-narrow .settings-body,
+.settings-narrow .settings-foot { padding-left: var(--s-md); padding-right: var(--s-md); }
+.settings-narrow .settings-row { grid-template-columns: minmax(110px, 160px) minmax(0, 1fr); }
 .settings-sysinfo {
   font-family: var(--font-mono);
   font-size: var(--fs-mono-sm);
@@ -2406,11 +2758,6 @@ mark.find-hit-current {
   margin: var(--s-lg) 0 var(--s-sm);
   padding-bottom: 2px;
   border-bottom: var(--rule) solid var(--rule-color);
-}
-.settings-note {
-  font-weight: 400;
-  font-size: var(--fs-ui-sm);
-  color: var(--neutral-text-muted);
 }
 .settings-row {
   display: grid;
@@ -2467,7 +2814,7 @@ mark.find-hit-current {
 .settings-limit > .settings-number { flex: 0 0 104px; width: 104px; }
 .settings-number { text-align: right; font-variant-numeric: tabular-nums; }
 .settings-status {
-  margin: var(--s-lg) 0 0;
+  margin: 0;
   min-height: 1.3em;
   font-size: var(--fs-ui-sm);
   color: var(--color-success);
@@ -2603,16 +2950,39 @@ mark.find-hit-current {
 /* ─── 16. P8.1 Lane-β appendix (operator-applied at integration — Lane β owns
    no CSS file; rules delivered via its report per the 2-lane file manifest) ── */
 
-/* T3 (P8.1): output fold/unfold — pseudo-elements only, textContent stays byte-identical */
+/* T3 (P8.1): output fold/unfold — pseudo-elements only, textContent stays
+   byte-identical. A command line with output after it (:has — the next
+   sibling is a block that is not another command line) shows a chevron in
+   the console body's left gutter: ▾ open, ▸ folded. Absolutely positioned,
+   so it never pushes the text; muted at rest, stronger on hover/focus. A
+   command line with no output shows nothing and is not clickable. :where()
+   keeps that test weightless, so the folded/hover/error rules below win. */
 .block-folded { display: none; }
-.block-fold-head { cursor: pointer; }
-.block-fold-head:hover::before { content: '▾ '; color: var(--neutral-text-muted); }
-.block-fold-head.fold-closed::before { content: '▸ '; color: var(--neutral-text-muted); }
-.block-fold-head.fold-closed::after {
-  content: ' (' attr(data-fold-count) ' hidden)';
+.block-fold-head:where(:has(+ .block:not(.block-fold-head))) { cursor: pointer; }
+.block-fold-head:where(:has(+ .block:not(.block-fold-head)))::before {
+  content: '▾';
+  position: absolute;
+  left: -14px;
+  top: 0;
+  width: 12px;
+  text-align: center;
   color: var(--neutral-text-muted);
-  font-style: italic;
+  opacity: 0.55;
 }
+.block-fold-head.fold-closed::before { content: '▸'; }
+.block-fold-head:hover::before,
+.block-fold-head:focus-visible::before { opacity: 1; color: var(--neutral-text); }
+.block-fold-head:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+/* Folded: a short note of what is hidden ("⋯ 14 lines · 1 graph"), from the
+   head's data-fold-summary. A folded group holding an error says "error"
+   and turns the chevron and the note the error colour. */
+.block-fold-head.fold-closed::after {
+  content: '  ' attr(data-fold-summary);
+  white-space: pre;
+  color: var(--neutral-text-muted);
+}
+.block-fold-head.fold-has-error::before,
+.block-fold-head.fold-has-error::after { color: var(--color-error); opacity: 1; }
 
 /* A10 (P8.1): hover-revealed generalized "Copy table" bar */
 .block-copy-bar { opacity: 0; }

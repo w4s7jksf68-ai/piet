@@ -15,15 +15,26 @@ const TABLE_LIMIT_FIELDS = [
   ['set-tab-summarize-cells', 'tab_summarize_max_cells'],
 ];
 
+// Every field the Apply button saves (applySettings below), across all panes.
+const APPLY_FIELD_IDS = [
+  'set-cores', 'set-mem-budget', 'set-provenance', 'set-follow-do-folder', 'set-export-dir',
+  'set-workdir', 'set-scratch-path', 'set-extcompat', ...TABLE_LIMIT_FIELDS.map(([id]) => id),
+];
+
+// Below this width the category list is a row above the content, not a column.
+const SETTINGS_NARROW_PX = 640;
+
 export function createSettingsController({ getClient, layout, flashStatus }) {
   let _settingsCache = null;
   let _uiStatePersistTimer = null;
   let _themeFadeTimer = null;
+  // The Apply fields as last loaded or saved; null while the panel is loading.
+  let _appliedSnapshot = null;
   const { closeAllOverlays, syncViewTabs, _isOverlayOpen } = layout;
   const UI_STATE_KEYS = [
     SPLIT_KEY, RECENT_KEY, 'piet-col-vars', 'piet-col-history',
     'piet-theme', 'piet-mode', 'piet-theme-follow-system', 'piet-font-size',
-    'piet-paste-autorun', 'piet-auto-summarize', 'piet-editor-gutter',
+    'piet-paste-autorun', 'piet-auto-summarize', 'piet-editor-gutter', 'piet-settings-cat',
   ];
 
   async function hydrateUiState() {
@@ -121,20 +132,73 @@ export function createSettingsController({ getClient, layout, flashStatus }) {
     closeAllOverlays('settings-overlay');
     ov.classList.add('open');
     syncViewTabs();   // Settings is not a view tab (like About) — no tab lights up.
+    selectSettingsCategory(localStorage.getItem('piet-settings-cat'));
     await populateSettings();
-    document.getElementById('set-scratch-path')?.focus();
+    document.querySelector('#settings-overlay [role="tab"][aria-selected="true"]')?.focus();
   }
 
   function closeSettings() {
     const ov = document.getElementById('settings-overlay');
+    // closeAllOverlays() calls this for every overlay sweep, open or not —
+    // only a real close of an open panel can leave changes behind. No dialog
+    // (this app has none): one status-bar line says they were not saved.
+    if (ov && ov.classList.contains('open') && hasUnappliedSettings()) {
+      flashStatus('Settings closed without Apply — your changes were not saved', 4000);
+    }
+    _appliedSnapshot = null;
     if (ov) ov.classList.remove('open');
     document.getElementById('cmd-input')?.focus();
     syncViewTabs();
   }
 
+  /** Show one category's pane (the others stay in the DOM, hidden) and
+   *  remember it. An unknown or missing name falls back to the first tab. */
+  function selectSettingsCategory(cat, focusTab = false) {
+    const tabs = Array.from(document.querySelectorAll('#settings-overlay [role="tab"]'));
+    if (!tabs.length) return;
+    const tab = tabs.find(t => t.dataset.cat === cat) || tabs[0];
+    for (const t of tabs) {
+      const on = t === tab;
+      t.setAttribute('aria-selected', String(on));
+      t.tabIndex = on ? 0 : -1;
+      const pane = document.getElementById(t.getAttribute('aria-controls'));
+      if (pane) pane.hidden = !on;
+    }
+    if (localStorage.getItem('piet-settings-cat') !== tab.dataset.cat) {
+      localStorage.setItem('piet-settings-cat', tab.dataset.cat);
+      markUiStateDirty();
+    }
+    if (focusTab) tab.focus();
+  }
+
+  function _applyFieldSnapshot() {
+    return JSON.stringify(APPLY_FIELD_IDS.map((id) => {
+      const el = document.getElementById(id);
+      if (!el) return null;
+      return el.type === 'checkbox' ? el.checked : el.value;
+    }));
+  }
+
+  /** True when an Apply field differs from what was loaded or last saved. */
+  function hasUnappliedSettings() {
+    return _appliedSnapshot !== null && _applyFieldSnapshot() !== _appliedSnapshot;
+  }
+
+  // Apply is a plain button until there is something to apply.
+  function syncApplyButton() {
+    const btn = document.getElementById('settings-apply');
+    if (!btn) return;
+    const dirty = hasUnappliedSettings();
+    btn.classList.toggle('doedit-run', dirty);
+    btn.textContent = dirty ? 'Apply •' : 'Apply';
+    if (dirty) btn.title = 'Save the changes in Engine, Paths and Features';
+    else btn.removeAttribute('title');
+  }
+
   async function populateSettings() {
     const status = document.getElementById('settings-status');
     if (status) status.textContent = '';
+    _appliedSnapshot = null;
     let s = null;
     try { s = await getClient().getSettings(); } catch { s = null; }
     _settingsCache = s;   // N1: keep composeDefaultPath() current with whatever's actually persisted
@@ -232,6 +296,10 @@ export function createSettingsController({ getClient, layout, flashStatus }) {
     if (as) as.checked = localStorage.getItem('piet-auto-summarize') === '1';
     const fst = document.getElementById('set-follow-system-theme');
     if (fst) fst.checked = localStorage.getItem('piet-theme-follow-system') === '1';
+    syncThemeButtons();   // Style / Theme rows
+
+    _appliedSnapshot = _applyFieldSnapshot();
+    syncApplyButton();
   }
 
   async function applySettings() {
@@ -265,16 +333,20 @@ export function createSettingsController({ getClient, layout, flashStatus }) {
       if (unreadable || !/^[0-9]+$/.test(text) || !(Number(text) >= 1 && Number(text) <= max)) {
         if (status) status.textContent = '⚠ Not saved. Table size limits: type a whole number from 1 to '
           + `${max.toLocaleString('en-US')}, or leave the box empty for Stata's limit.`;
+        selectSettingsCategory('features');   // the box may be in a hidden pane
         box.focus();
         return;
       }
       partial[key] = Number(text);
     }
+    const sentSnapshot = _applyFieldSnapshot();
     try {
       await getClient().setSettings(partial);
       // N1: keep the save-time cache current so a save right after Apply (no
       // reopen of Settings in between) sees the new export folder immediately.
       _settingsCache = { ..._settingsCache, ...partial };
+      _appliedSnapshot = sentSnapshot;
+      syncApplyButton();
       if (status) status.textContent = 'Saved. Compute cores and table size limits apply to the next '
         + 'command; scratch directory & working directory apply on restart.';
     } catch (err) {
@@ -331,6 +403,7 @@ export function createSettingsController({ getClient, layout, flashStatus }) {
     const el = document.getElementById('set-follow-system-theme');
     if (el) el.checked = on;
     if (on) applySystemTheme();
+    else syncThemeButtons();   // re-enables the Settings Theme row
   }
 
   function beginThemeFade() {
@@ -381,6 +454,15 @@ export function createSettingsController({ getClient, layout, flashStatus }) {
     if (modeBtn) modeBtn.textContent = destijl ? 'go boring' : 'add style?';
     const themeBtn = document.getElementById('theme-toggle');
     if (themeBtn) themeBtn.textContent = destijl ? (dark ? 'Pip Boy' : 'De Stijl') : (dark ? 'Dark' : 'Light');
+    // Settings > Display mirrors the same two states. While Follow system
+    // appearance is on, Theme shows the current value but is not a choice.
+    const styleSel = document.getElementById('set-style');
+    if (styleSel) styleSel.value = destijl ? 'destijl' : 'boring';
+    const themeSel = document.getElementById('set-theme');
+    if (themeSel) {
+      themeSel.value = dark ? 'dark' : 'light';
+      themeSel.disabled = localStorage.getItem('piet-theme-follow-system') === '1';
+    }
   }
 
   function cachedSettings() { return _settingsCache; }
@@ -461,6 +543,45 @@ export function createSettingsController({ getClient, layout, flashStatus }) {
     // idiom (see setFollowSystemTheme()'s doc comment above).
     const followSystemToggle = document.getElementById('set-follow-system-theme');
     if (followSystemToggle) followSystemToggle.addEventListener('change', () => setFollowSystemTheme(followSystemToggle.checked));
+    // Style / Theme: the toolbar buttons' own toggles, so both stay in step.
+    const styleSel = document.getElementById('set-style');
+    if (styleSel) styleSel.addEventListener('change', () => {
+      if (styleSel.value !== (document.documentElement.dataset.mode === 'destijl' ? 'destijl' : 'boring')) toggleMode();
+    });
+    const themeSel = document.getElementById('set-theme');
+    if (themeSel) themeSel.addEventListener('change', () => {
+      if (themeSel.value !== (document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light')) toggleTheme();
+    });
+
+    const ov = document.getElementById('settings-overlay');
+    if (!ov) return;
+    // Category tabs: click, or ↑/↓ (←/→ when they form a row) to move.
+    const tablist = ov.querySelector('[role="tablist"]');
+    if (tablist) {
+      tablist.addEventListener('click', e => {
+        const tab = e.target.closest('[role="tab"]');
+        if (tab) selectSettingsCategory(tab.dataset.cat, true);
+      });
+      tablist.addEventListener('keydown', e => {
+        const step = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[e.key];
+        if (!step) return;
+        const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+        const cur = tabs.findIndex(t => t.getAttribute('aria-selected') === 'true');
+        e.preventDefault();
+        selectSettingsCategory(tabs[(cur + step + tabs.length) % tabs.length].dataset.cat, true);
+      });
+    }
+    // Any edit may change whether there is something to Apply.
+    ov.addEventListener('input', syncApplyButton);
+    ov.addEventListener('change', syncApplyButton);
+    // Narrow (e.g. the Results column of split view): categories become a row.
+    if (typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(() => {
+        const narrow = ov.clientWidth > 0 && ov.clientWidth < SETTINGS_NARROW_PX;
+        ov.classList.toggle('settings-narrow', narrow);
+        tablist?.setAttribute('aria-orientation', narrow ? 'horizontal' : 'vertical');
+      }).observe(ov);
+    }
   }
 
   function bindPersistenceObservation() {
@@ -477,5 +598,5 @@ export function createSettingsController({ getClient, layout, flashStatus }) {
     }
   }
 
-  return { hydrateUiState, markUiStateDirty, _flushUiState, maybeShowConsent, acceptConsent, openSettings, closeSettings, populateSettings, applySettings, composeDefaultPath, applyFontSize, setPasteAutorun, setAutoSummarize, applySystemTheme, setFollowSystemTheme, beginThemeFade, toggleMode, toggleTheme, syncThemeButtons, cachedSettings, invalidateSettingsCache, bindAppearance, bindPastePreference, bindControls, bindPersistenceObservation };
+  return { hydrateUiState, markUiStateDirty, _flushUiState, maybeShowConsent, acceptConsent, openSettings, closeSettings, selectSettingsCategory, hasUnappliedSettings, populateSettings, applySettings, composeDefaultPath, applyFontSize, setPasteAutorun, setAutoSummarize, applySystemTheme, setFollowSystemTheme, beginThemeFade, toggleMode, toggleTheme, syncThemeButtons, cachedSettings, invalidateSettingsCache, bindAppearance, bindPastePreference, bindControls, bindPersistenceObservation };
 }

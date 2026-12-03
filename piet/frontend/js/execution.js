@@ -142,26 +142,7 @@ export function createExecutionController({ getClient, getGrid, editor, layout, 
         if (blocks.some(b => b.type === 'graph')) refreshGraphicsIfOpen();
       }
 
-      // Update varlist + dims if mutation changed it
-      if (result.varlist_after) {
-        state.varlist = result.varlist_after;
-        state.nCols   = result.varlist_after.length;
-        updateVariables(result.varlist_after);
-        const mutBlock = blocks.find(b => b.type === 'data_mutation');
-        if (mutBlock?.n_rows_after != null) state.nRows = mutBlock.n_rows_after;
-        // U1: keep the tracked file honest for console-typed loads too (use/
-        // sysuse) — File▾ Open already knows its own filepath (onOpenFile(),
-        // below); this is the console/do-file leg, which doesn't, so it reads
-        // the CONTRACT-B filepath the "open" mutation now carries. A mutation
-        // that empties the varlist (clear, drop _all, ...) means data is gone.
-        if (result.varlist_after.length === 0) state.currentFile = null;
-        else if (mutBlock?.action === 'open' && mutBlock.filepath) state.currentFile = mutBlock.filepath;
-        if (mutBlock?.action === 'open') {
-          scheduleAutoSummarize();   // B14(b)
-          if (mutBlock.filepath) trackRecentFile(mutBlock.filepath, 'data');   // B3: console `use`/`sysuse`
-        }
-        updateStatus();
-      }
+      syncCommandMutation(result, blocks);
 
       // History
       const success = !blocks.some(b => b.type === 'error');
@@ -182,9 +163,7 @@ export function createExecutionController({ getClient, getGrid, editor, layout, 
         clearGraphGallery();
         refreshGraphicsIfOpen();
       }
-      pushHistory(cmd, success);
-      resetHistoryIndex();
-      appendHistory(cmd, success);
+      recordHistory(cmd, success);
 
     } catch (err) {
       appendBlock({ type: 'error', code: 'engine_error', message: String(err.message ?? err) });
@@ -195,6 +174,61 @@ export function createExecutionController({ getClient, getGrid, editor, layout, 
       if (isDoRun) stopProgressPolling();
       setBusy(false);
       document.getElementById('cmd-input')?.focus();
+    }
+  }
+
+  // Update varlist + dims if a command's mutation changed them.
+  function syncCommandMutation(result, blocks) {
+    if (!result.varlist_after) return;
+    state.varlist = result.varlist_after;
+    state.nCols   = result.varlist_after.length;
+    updateVariables(result.varlist_after);
+    const mutBlock = blocks.find(b => b.type === 'data_mutation');
+    if (mutBlock?.n_rows_after != null) state.nRows = mutBlock.n_rows_after;
+    // U1: keep the tracked file honest for console-typed loads too (use/
+    // sysuse) — File▾ Open already knows its own filepath (onOpenFile(),
+    // below); this is the console/do-file leg, which doesn't, so it reads
+    // the CONTRACT-B filepath the "open" mutation now carries. A mutation
+    // that empties the varlist (clear, drop _all, ...) means data is gone.
+    if (result.varlist_after.length === 0) state.currentFile = null;
+    else if (mutBlock?.action === 'open' && mutBlock.filepath) state.currentFile = mutBlock.filepath;
+    if (mutBlock?.action === 'open') {
+      scheduleAutoSummarize();   // B14(b)
+      if (mutBlock.filepath) trackRecentFile(mutBlock.filepath, 'data');   // B3: console `use`/`sysuse`
+    }
+    updateStatus();
+  }
+
+  function recordHistory(cmd, success) {
+    pushHistory(cmd, success);
+    resetHistoryIndex();
+    appendHistory(cmd, success);
+  }
+
+  // A Data Editor cell edit arrives as one `replace <var> = <value> in <obs>`
+  // command and runs exactly like a typed one — echo and result in Results,
+  // a History entry, the variables pane and status refreshed — so the session
+  // stays reproducible. Returns {ok} or {ok:false, message} for the grid,
+  // which reverts the cell and shows the message. Leaves focus to the grid.
+  async function runGridEdit(cmd) {
+    if (state.busy) return { ok: false, message: 'another command is still running' };
+    setBusy(true);
+    try {
+      const result = await getClient().command(cmd);
+      const blocks = result.blocks ?? [];
+      appendBlocks(withMutationSummaries(blocks));
+      syncCommandMutation(result, blocks);
+      const err = blocks.find(b => b.type === 'error');
+      recordHistory(cmd, !err);
+      return err ? { ok: false, message: err.message || err.code || 'error' } : { ok: true };
+    } catch (err) {
+      const message = String(err.message ?? err);
+      appendBlock({ type: 'error', code: 'engine_error', message });
+      recordHistory(cmd, false);
+      checkKernel();   // A1-03: refresh the kernel-dot after a surfaced engine_error
+      return { ok: false, message };
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -644,5 +678,5 @@ export function createExecutionController({ getClient, getGrid, editor, layout, 
     });
   }
 
-  return { checkKernel, parseSaveTarget, runCommand, scheduleAutoSummarize, runAutoSummarize, openRecentFile, onOpenFile, noteWorkingDirectory, onRunDo, routeDroppedFile, onOpenDoFile, runDoSourceCore, _tailBlocksToRender, applyDoResult, refreshVarlistAuthoritative, updateStatus, setBusy, runPastedBlock, isBusy, getVariables, applyViewMutation, seedMockDataset, bindFileControls, bindVariableEditing };
+  return { checkKernel, parseSaveTarget, runCommand, runGridEdit, scheduleAutoSummarize, runAutoSummarize, openRecentFile, onOpenFile, noteWorkingDirectory, onRunDo, routeDroppedFile, onOpenDoFile, runDoSourceCore, _tailBlocksToRender, applyDoResult, refreshVarlistAuthoritative, updateStatus, setBusy, runPastedBlock, isBusy, getVariables, applyViewMutation, seedMockDataset, bindFileControls, bindVariableEditing };
 }

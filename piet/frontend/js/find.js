@@ -20,7 +20,9 @@
 // check isFindOpen()/closeFind() BEFORE its own overlay-close sweep (see
 // app.js's "Global keyboard shortcuts" block and its Escape handler).
 
-const MAX_HITS = 2000;   // P7-style guard: never wrap/scan unbounded matches in a runaway log
+import { unfoldContaining } from './console.js';
+
+const MAX_HITS = 2000;  // P7-style guard: never wrap/scan unbounded matches in a runaway log
 const DEBOUNCE_MS = 120;
 
 let _mode = null;        // 'results' | 'doedit' | null (closed)
@@ -284,6 +286,7 @@ function _applyResultsCurrent() {
   if (_current >= 0) {
     const cur = _matches[_current];
     cur.classList.add('find-hit-current');
+    unfoldContaining(cur);   // a match inside a folded command group would be invisible
     cur.scrollIntoView?.({ block: 'center' });
   }
 }

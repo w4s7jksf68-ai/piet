@@ -227,6 +227,7 @@ void testAerW2OptVocabTwoWay();
 void testB4W3bEstimatesAndDataVerbs();
 void testW1bVceAbbrev();
 void testAerB4AbbrevFloor();
+void testEditOpensEditableBrowse();
 void testAerB4Ivreg2Inference();
 void testControlFlowOutOfContext();
 #endif

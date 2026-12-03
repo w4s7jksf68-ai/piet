@@ -65,13 +65,27 @@ export function endDisplayLine() { _openDisplayEl = null; }
 // T3 (P8.1): output fold/unfold ("안2-lite"). An `echo` block (the
 // `. <command>` line) is a fold head; its group is every flat sibling that
 // follows it up to (not including) the next fold head — computed
-// POSITIONALLY at click-time by _toggleFold() below, not stored on the
+// POSITIONALLY at fold-time by _setFold() below, not stored on the
 // blocks (see the deviation note at its call site in appendBlock). Zero DOM
 // structure change either way (constraint (a)): every block stays a flat
 // sibling of #console-body, so the P7 cap eviction, Save Results' direct-
 // children walk, and the elision marker all keep working unmodified. Blocks
 // appended before the FIRST echo of a session (e.g. a boot-time note) have
 // no fold head to their left and are simply never foldable.
+//
+// Bookkeeping lives in JS properties on the head element (never attributes),
+// so a block's outerHTML stays what it was at append time:
+//   head._foldHasOutput — set when the first block lands after it (a head with
+//                         no output folds nothing; the CSS chevron uses :has()
+//                         for the same test);
+//   head._foldStats     — while closed, what the fold hides (summary text).
+// _lastHeadEl is the head new blocks join (a do-file still streaming into a
+// group the user has closed joins the fold). The two counters drive the
+// Results header's Fold all / Unfold all button without rescanning the log.
+let _lastHeadEl = null;
+let _foldableCount = 0;   // heads with output
+let _closedCount = 0;     // of those, folded
+let _foldAllBtn = null;   // #btn-fold-all, if the page has one
 
 function updateElisionMarker() {
   if (!_elisionEl) {
@@ -92,6 +106,7 @@ function enforceConsoleCap() {
   while (_liveBlocks.length > 0 &&
          (_liveBlocks.length > blockCount || _liveBytes > byteBudget)) {
     const oldest = _liveBlocks.shift();
+    _forgetFoldHead(oldest.el);
     oldest.el.remove();
     _liveBytes -= oldest.bytes;
     trimmed++;
@@ -99,7 +114,25 @@ function enforceConsoleCap() {
   if (trimmed > 0) {
     _elidedCount += trimmed;
     updateElisionMarker();
+    _syncFoldAllButton();
   }
+}
+
+// A head about to be evicted by the cap: its hidden followers survive it, so
+// show them again (nothing would be left to reopen them), and drop it from the
+// fold counters.
+function _forgetFoldHead(el) {
+  if (el === _lastHeadEl) _lastHeadEl = null;
+  if (!el._foldHasOutput) return;
+  if (el.classList.contains('fold-closed')) {
+    for (let node = el.nextElementSibling;
+         node && !node.classList.contains('block-fold-head');
+         node = node.nextElementSibling) {
+      node.classList.remove('block-folded');
+    }
+    _closedCount--;
+  }
+  _foldableCount--;
 }
 
 export function initConsole(consoleEl, emptyEl, jumpPill, memoryBudgetMb) {
@@ -108,6 +141,14 @@ export function initConsole(consoleEl, emptyEl, jumpPill, memoryBudgetMb) {
   _emptyEl = emptyEl;
   _jumpPill = jumpPill;
   if (memoryBudgetMb != null) setMemoryBudgetMb(memoryBudgetMb);
+  _lastHeadEl = null;
+  _foldableCount = 0;
+  _closedCount = 0;
+  _foldAllBtn = document.getElementById('btn-fold-all');
+  // The same function object each time, so a second initConsole() on the same
+  // page does not add a second listener.
+  if (_foldAllBtn) _foldAllBtn.addEventListener('click', _onFoldAllClick);
+  _syncFoldAllButton();
 
   _wrapEl.addEventListener('scroll', () => {
     const atBottom =
@@ -156,6 +197,8 @@ export function appendBlock(block) {
     const live = _liveBlocks.find(b => b.el === _openDisplayEl);
     const bytes = estimateBlockBytes(block);
     if (live) { live.bytes += bytes; _liveBytes += bytes; }
+    // Folded with its group: the closed head's line count follows the text.
+    if (_openDisplayEl.classList.contains('block-folded') && _lastHeadEl) _summarizeFold(_lastHeadEl);
     if (!block.continue) _openDisplayEl = null;
     enforceConsoleCap();
     if (!_userScrolledUp) _wrapEl.scrollTop = _wrapEl.scrollHeight;
@@ -228,11 +271,29 @@ export function appendBlock(block) {
     el.setAttribute('aria-expanded', 'true');
     el.addEventListener('click', () => _toggleFold(el));
     el.addEventListener('keydown', (e) => {
+      if (!el._foldHasOutput) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         _toggleFold(el);
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;   // ⌥←/→ is app-navigation's
+        e.preventDefault();
+        _setFold(el, e.key === 'ArrowLeft');
       }
     });
+  } else if (_lastHeadEl && _lastHeadEl.isConnected) {
+    // Output joining the newest command's group. The first block makes the
+    // head foldable; into a group the user has already closed (a do-file
+    // still streaming) it arrives folded and the summary counts it.
+    if (!_lastHeadEl._foldHasOutput) {
+      _lastHeadEl._foldHasOutput = true;
+      _foldableCount++;
+    }
+    if (_lastHeadEl.classList.contains('fold-closed')) {
+      el.classList.add('block-folded');
+      _addFoldStats(_lastHeadEl._foldStats, el);
+      _renderFoldSummary(_lastHeadEl);
+    }
   }
 
   // A10 (P8.1): generalize esttab's "Copy table" affordance (:1447-1464
@@ -248,6 +309,7 @@ export function appendBlock(block) {
 
   _bodyEl.appendChild(el);
   if (block.type === 'display' && block.continue) _openDisplayEl = el;   // BUG-1473
+  if (block.type === 'echo') _lastHeadEl = el;
 
   // C4 (P8-S9): live-coding anchor — hand .block-active to this block if
   // it's an estimation result (the mockup's demoed case: `regress` sits
@@ -267,42 +329,129 @@ export function appendBlock(block) {
   _liveBlocks.push({ el, bytes });
   _liveBytes += bytes;
   enforceConsoleCap();
+  _syncFoldAllButton();
 
   if (!_userScrolledUp) {
     _wrapEl.scrollTop = _wrapEl.scrollHeight;
   }
 }
 
-// T3 (P8.1): fold/unfold a group in place — click/Enter/Space on an echo
-// (fold head) toggles every flat sibling FOLLOWING it, up to (not
-// including) the next .block-fold-head, between visible and
-// `.block-folded` (display:none, CSS-APPEND). Positional, not a stored-id
-// lookup — see the deviation note where this head's class is assigned in
-// appendBlock. The head itself never hides — it flips `.fold-closed`
-// (chevron pseudo-element swap) and carries `data-fold-count` (the closed-
-// count pseudo-element) instead.
+// T3 (P8.1): click/Enter/Space on an echo (fold head) toggles its group.
 // Guard: an in-progress text selection means this click was a copy-drag
 // over the echo text (e.g. ⌘C-by-drag of the command line), not a fold
 // request — bail without touching anything.
 function _toggleFold(headEl) {
   if (window.getSelection().toString() !== '') return;
+  _setFold(headEl, !headEl.classList.contains('fold-closed'));
+}
 
-  const closing = !headEl.classList.contains('fold-closed');
-  let hiddenCount = 0;
+/** Fold (closed=true) or unfold one command group: every flat sibling
+ *  FOLLOWING the head, up to (not including) the next .block-fold-head,
+ *  gets or loses `.block-folded` (display:none). Positional, not a stored-id
+ *  lookup — see the deviation note where the head's class is assigned in
+ *  appendBlock. The head itself never hides: it flips `.fold-closed` and,
+ *  while closed, carries `data-fold-summary` (what is hidden, drawn by a
+ *  pseudo-element so the head's textContent never changes). A head with no
+ *  output folds nothing. */
+export function setFold(headEl, closed) {
+  if (!headEl || !headEl._foldHasOutput) return;
+  _setFold(headEl, closed);
+}
+
+function _setFold(headEl, closed) {
+  if (!headEl._foldHasOutput || headEl.classList.contains('fold-closed') === closed) return;
+  const stats = { lines: 0, graphs: 0, error: false, blocks: 0 };
   for (let node = headEl.nextElementSibling;
        node && !node.classList.contains('block-fold-head');
        node = node.nextElementSibling) {
-    node.classList.toggle('block-folded', closing);
-    if (closing) hiddenCount++;
+    node.classList.toggle('block-folded', closed);
+    if (closed) _addFoldStats(stats, node);
   }
-
-  headEl.classList.toggle('fold-closed', closing);
-  headEl.setAttribute('aria-expanded', String(!closing));
-  if (closing) {
-    headEl.dataset.foldCount = String(hiddenCount);
+  headEl.classList.toggle('fold-closed', closed);
+  headEl.setAttribute('aria-expanded', String(!closed));
+  if (closed) {
+    headEl._foldStats = stats;
+    _renderFoldSummary(headEl);
+    _closedCount++;
   } else {
-    delete headEl.dataset.foldCount;
+    headEl._foldStats = null;
+    delete headEl.dataset.foldSummary;
+    headEl.classList.remove('fold-has-error');
+    _closedCount--;
   }
+  _syncFoldAllButton();
+}
+
+// Text lines and graphs one hidden block holds. Blocks drawn as <pre> count
+// the <pre> lines (not a copy bar's button text, not a graph's tick labels).
+function _addFoldStats(stats, el) {
+  stats.blocks++;
+  if (el.classList.contains('block-error')) stats.error = true;
+  if (el.classList.contains('block-graph')) { stats.graphs++; return; }
+  stats.graphs += el.querySelectorAll('.block-graph').length;
+  const pres = el.querySelectorAll('pre');
+  const texts = pres.length ? Array.from(pres, (p) => p.textContent) : [el.textContent];
+  for (const t of texts) {
+    const body = t.replace(/\n+$/, '');
+    if (body) stats.lines += body.split('\n').length;
+  }
+}
+
+// Recount a closed group from the DOM (a `_continue` line grew in place).
+function _summarizeFold(headEl) {
+  if (!headEl.classList.contains('fold-closed')) return;
+  const stats = { lines: 0, graphs: 0, error: false, blocks: 0 };
+  for (let node = headEl.nextElementSibling;
+       node && !node.classList.contains('block-fold-head');
+       node = node.nextElementSibling) {
+    _addFoldStats(stats, node);
+  }
+  headEl._foldStats = stats;
+  _renderFoldSummary(headEl);
+}
+
+// "⋯ 14 lines · 1 graph", with "· error" when the fold hides a failure, so a
+// folded error is never silent (the head also turns the error colour).
+function _renderFoldSummary(headEl) {
+  const { lines, graphs, error, blocks } = headEl._foldStats;
+  const parts = [];
+  if (lines)  parts.push(`${lines} line${lines === 1 ? '' : 's'}`);
+  if (graphs) parts.push(`${graphs} graph${graphs === 1 ? '' : 's'}`);
+  if (!parts.length) parts.push(`${blocks} block${blocks === 1 ? '' : 's'}`);
+  if (error)  parts.push('error');
+  headEl.dataset.foldSummary = `⋯ ${parts.join(' · ')}`;
+  headEl.classList.toggle('fold-has-error', error);
+}
+
+/** Fold (closed=true) or unfold every command group that has output. */
+export function setAllFolds(closed) {
+  if (!_bodyEl) return;
+  for (const head of _bodyEl.querySelectorAll('.block-fold-head')) _setFold(head, closed);
+}
+
+/** Unfold the group that hides `node` (a find match inside a folded block). */
+export function unfoldContaining(node) {
+  if (!_bodyEl) return;
+  let block = node && node.nodeType === 1 ? node : node?.parentElement;
+  while (block && block.parentElement !== _bodyEl) block = block.parentElement;
+  if (!block || !block.classList.contains('block-folded')) return;
+  let head = block.previousElementSibling;
+  while (head && !head.classList.contains('block-fold-head')) head = head.previousElementSibling;
+  if (head) _setFold(head, false);
+}
+
+function _onFoldAllClick() {
+  setAllFolds(_closedCount < _foldableCount);
+}
+
+// Fold all while anything is open, Unfold all once everything is folded,
+// hidden when no command has output to fold.
+function _syncFoldAllButton() {
+  if (!_foldAllBtn) return;
+  _foldAllBtn.hidden = _foldableCount === 0;
+  const allClosed = _foldableCount > 0 && _closedCount === _foldableCount;
+  _foldAllBtn.textContent = allClosed ? 'Unfold all' : 'Fold all';
+  _foldAllBtn.title = allClosed ? 'Show the output of every command' : 'Hide the output of every command, keeping the command lines';
 }
 
 // A10 (P8.1): shared "Copy table" action bar — same clipboard idiom as the
@@ -370,9 +519,12 @@ export function clearConsole() {
   // to strip .block-active from until the next estimation block arrives.
   _activeBlockEl = null;
   _openDisplayEl = null;   // BUG-1473: its line went with the blocks
-  // T3: no group-counter state to reset — fold membership is computed
-  // positionally at click-time (_toggleFold), and every block it could
-  // touch was just removed above.
+  // T3: fold membership is positional, and every block it could touch was
+  // just removed above — only the head tracker and the counters reset.
+  _lastHeadEl = null;
+  _foldableCount = 0;
+  _closedCount = 0;
+  _syncFoldAllButton();
   showEmpty();
 }
 
