@@ -233,6 +233,9 @@ and 4 crashes, besides a handful of performance and tooling entries. Examples th
   `zipfile`, `zipsave`) replace a read-only existing file where Stata refuses with r(608).
 - `ivprobit` and `ivtobit` two-step forms refuse a regressor collinear with another (r(1)).
 - After `ppmlhdfe` drops an absorbed category with no positive outcome, `e(sample)` is refused.
+- `compress` with no data in memory answers r(3) "no dataset in use". The bundled
+  `pangram_tour.do` runs it that way near its top, so that demo script shows one error block; the
+  three `fatalities_tour` scripts run clean. This has been so since A.1.0.
 
 Stata's own example datasets (`sysuse auto` and others) are not bundled; PIET's own `fatalities` is.
 Some Stata commands and options remain unsupported, and the policy lists its own follow-ups.

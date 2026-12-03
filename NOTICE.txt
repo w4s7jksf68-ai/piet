@@ -47,6 +47,7 @@ The names, and the authors who introduced them, are:
   gcollapse, gegen, gisid       Mauricio Caceres Bravo
   gduplicates, glevelsof        Mauricio Caceres Bravo
   greshape, gquantiles, gstats  Mauricio Caceres Bravo
+  fasterxtile                   Mauricio Caceres Bravo
   fcollapse, fmerge             Sergio Correia
   esttab, eststo                Ben Jann
   coefplot                      Ben Jann
@@ -63,6 +64,7 @@ The names, and the authors who introduced them, are:
   distinct, missings, labmask   Nicholas J. Cox
   tolower                       Nicholas J. Cox
   strdist                       Michael D Barker, Felix Pöge
+  ustrdist                      Michael D Barker, Felix Pöge
   oaxaca                        Ben Jann
   parallel                      George G. Vega Yon, Brian Quistorff
   renvars                       Nicholas J. Cox, Jeroen Weesie
