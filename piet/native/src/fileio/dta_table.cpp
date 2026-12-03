@@ -58,7 +58,11 @@ std::string nowStamp() {
                                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
   const std::time_t now = std::time(nullptr);
   std::tm tmv{};
+#if defined(_WIN32)
+  localtime_s(&tmv, &now);
+#else
   localtime_r(&now, &tmv);
+#endif
   char buf[32];
   std::snprintf(buf, sizeof buf, "%2d %s %04d %02d:%02d", tmv.tm_mday, kMon[tmv.tm_mon],
                 tmv.tm_year + 1900, tmv.tm_hour, tmv.tm_min);

@@ -191,7 +191,11 @@ std::string sasStamp() {
                                "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
   const std::time_t now = std::time(nullptr);
   std::tm t{};
+#if defined(_WIN32)
+  localtime_s(&t, &now);
+#else
   localtime_r(&now, &t);
+#endif
   char buf[32];
   std::snprintf(buf, sizeof buf, "%02d%s%02d:%02d:%02d:%02d", t.tm_mday, kMon[t.tm_mon],
                 t.tm_year % 100, t.tm_hour, t.tm_min, t.tm_sec);
