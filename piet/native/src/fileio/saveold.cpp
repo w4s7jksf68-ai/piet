@@ -52,7 +52,7 @@ namespace {
 // orphans are `save`'s alone: saveold refuses them as unknown (bank
 // 98001ce25427fdef `option emptyok not allowed`).
 const piet::eval::OptVocab& kVocabSaveold = piet::eval::registerOptVocab(
-    {"saveold"}, {{"replace", "version", "nolabel"}, {"all"}});
+    {"saveold"}, {{"replace", "version", "nolabel", "all"}, {}});
 
 }  // namespace
 
@@ -75,6 +75,15 @@ ojson runSaveold(const eval::ParsedCommand& parsed, SessionState& session) {
                                             kVocabSaveold.unimplemented)) {
     return ojson(*err);
   }
+
+  // `all` adds e(sample) to the file: with no estimation sample it changes
+  // nothing (bank 1a240b6133e9855c, `saveold a.dta, all replace` on auto rc 0);
+  // writing a live one is not built and is refused by name.
+  if (hasFlag(parsed.opts, "all") &&
+      session.esampleReading().kind != SessionState::EsampleReading::Kind::kZero)
+    return ojson(eval::unsupportedOption(
+        "all", "`saveold, all` with an estimation sample in memory (e(sample) written into "
+               "the file) is not implemented; without one, `all` changes nothing."));
 
   const std::vector<std::string> words = quoteAwareWords(preCommaArgs(parsed.raw));
   if (words.empty()) {

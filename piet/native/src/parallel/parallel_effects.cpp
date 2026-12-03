@@ -243,6 +243,7 @@ const std::map<std::string, Effects>& table() {
       {"greshape", mk(0, 0, 0, 1, 1, 0, 0, 0)},    // = reshape
       {"fmerge", mk(0, 0, 0, 1, 1, 0, 0, 0)},      // = merge
       {"gquantiles", mk(0, 1, 0, 1, 1, 0, 0, 0)},  // xtile form writes, _pctile form sets r()
+      {"fasterxtile", mk(0, 1, 0, 1, 1, 0, 0, 0)},  // = gquantiles' xtile form
       {"gstats", mk(0, 1, 0, 1, 1, 0, 0, 0)},
 
       // ---- AER-SCOPE1 bundle B (RESULTS, 2026-09-03) ----------------------
@@ -415,7 +416,10 @@ const std::map<std::string, Effects>& table() {
       {"zipuse", mk(0, 0, 0, 0, 1, 0, 0, 0)},
       {"zipsave", mk(0, 0, 0, 1, 0, 0, 0, 1)},
       {"odbc", mk(0, 0, 0, 0, 0, 0, 0, 1)},
-      {"spshape2dta", mk(0, 0, 0, 0, 0, 0, 0, 1)},
+      {"spshape2dta", mk(0, 1, 0, 0, 0, 0, 0, 1)},  // two .dta files, spset's r() macros
+      {"spset", mk(0, 1, 0, 1, 1, 0, 0, 0)},        // reads the sp chars; `, clear` drops _ID _CX _CY
+      {"xmlsave", mk(0, 0, 0, 1, 0, 0, 0, 1)},      // writes the data as an XML dta document
+      {"xmluse", mk(0, 0, 0, 0, 1, 0, 0, 0)},       // loads one
       // vs-stata bank (2026-11-11): numlist publishes r() from its argument
       // alone; tsunab writes a local like fvunab; fvexpand and misstable publish
       // r() off the data like `ds`/`mdesc`; dtaversion reads a file header and
@@ -480,6 +484,17 @@ const std::map<std::string, Effects>& table() {
       // the two-literal form) publishes r(d)/r(strdist). Same shape as the
       // column writers above plus the results bit.
       {"strdist", mk(0, 1, 0, 1, 1, 0, 0, 0)},
+      // m15 S12e: strdist's character-wise twin; range writes a variable (and
+      // may set the observations); st reads the stset state; ca / sw / stepwise
+      // replay (r(301) without results; sw posts r(isSSD)); join refuses after
+      // reading its options.
+      {"ustrdist", mk(0, 1, 0, 1, 1, 0, 0, 0)},
+      {"range", mk(0, 0, 0, 1, 1, 0, 0, 0)},
+      {"st", mk(0, 0, 0, 1, 0, 0, 0, 0)},
+      {"ca", mk(0, 0, 1, 0, 0, 0, 0, 0)},
+      {"sw", mk(0, 1, 1, 0, 0, 0, 0, 0)},
+      {"stepwise", mk(0, 1, 1, 0, 0, 0, 0, 0)},
+      {"join", mk(0, 0, 0, 1, 0, 0, 0, 0)},
       // `parallel do` re-enters the do-file executor, so it can do ANYTHING a
       // do-file can. `control` is the honest classification -- it makes the
       // auto-parallel region refuse rather than reason about a body it cannot
@@ -490,15 +505,18 @@ const std::map<std::string, Effects>& table() {
       // cdfplot reads the frame and emits a plot.
       {"cdfplot", mk(0, 0, 0, 1, 0, 0, 0, 1)},
       // The geo verbs create a column from coordinates. geonear READS a using
-      // file but writes none, so writesFiles stays 0.
+      // file but writes none, so writesFiles stays 0; it leaves r() holding its
+      // last internal summary and its run timer, so writesResults is 1.
       {"geodist", mk(0, 0, 0, 1, 1, 0, 0, 0)},
-      {"geonear", mk(0, 0, 0, 1, 1, 0, 0, 0)},
+      {"geonear", mk(0, 1, 0, 1, 1, 0, 0, 0)},
       // ---- AER-SCOPE1 bundle H (ESTIM, 2026-09-05) ------------------------
       // E1 aliases inherit their target's shape exactly: areg is regress
       // (:90), the two ivreg2 spellings are ivregress (:98).
       {"areg", mk(0, 1, 0, 1, 0, 0, 0, 0)},
       {"ivreg2", mk(0, 1, 0, 1, 0, 0, 0, 0)},
       {"xtivreg2", mk(0, 1, 0, 1, 0, 0, 0, 0)},
+      // xtivreg (official): reads e(cmd) for its replay rule and writes s()
+      {"xtivreg", mk(0, 1, 1, 1, 0, 0, 0, 0)},
       // sureg = reg3 ..., sure (sureg): reads the frame, posts e()
       // and a LastModel, writes no column and no file -- the estimation shape.
       {"sureg", mk(0, 1, 0, 1, 0, 0, 0, 0)},

@@ -33,8 +33,10 @@ jobs:
           mkdir _site
           cd demos/fatalities
           cp PIET_GUIDE_EN.html PIET_GUIDE_KO.html PIET_LAB_EN.html PIET_LAB_KO.html \
+             PIET_FIRST_LAUNCH_EN.html PIET_FIRST_LAUNCH_KO.html \
              fatalities_tour_en.do fatalities_tour_ko.do \
              fatalities_labeled_en.dta fatalities_labeled_ko.dta ../../_site/
+          cp -R first_launch ../../_site/first_launch
           cp PIET_GUIDE_EN.html ../../_site/index.html
           touch ../../_site/.nojekyll
       - uses: actions/configure-pages@v5

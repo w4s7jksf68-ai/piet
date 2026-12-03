@@ -473,23 +473,29 @@ std::optional<ojson> collect(const SessionState& session, const std::string& wor
 // complevel(): `numlist integer >=0 <10 max=1 min=1`, with numlist's codes and zipfile's
 // "complevel() invalid -- " prefix (review st_zf cl05/cl50 rc 0, cl15 126, clx 121, cl12 123;
 // zp2 zf_badcl 125).
-std::optional<ojson> checkComplevel(const std::string& spec) {
+// (frames save declares the same option: zipio::complevelSpecError below.)
+std::optional<zipio::SpecError> complevelProblem(const std::string& spec) {
   std::string flat = spec;
   for (char& c : flat)
     if (c == ',') c = ' ';
   const std::vector<std::string> toks = words(flat);
   const std::string pre = "complevel() invalid -- ";
-  if (toks.empty()) return zipError(pre + "too few numbers", 122);
+  if (toks.empty()) return zipio::SpecError{pre + "too few numbers", 122};
   std::vector<double> v;
   for (const std::string& t : toks) {
     double d = 0.0;
-    if (!strictNumber(t, &d)) return zipError(pre + "invalid number", 121);
+    if (!strictNumber(t, &d)) return zipio::SpecError{pre + "invalid number", 121};
     v.push_back(d);
   }
-  if (v.size() > 1) return zipError(pre + "single number required", 123);
-  if (v[0] != std::floor(v[0])) return zipError(pre + "invalid number, noninteger value", 126);
+  if (v.size() > 1) return zipio::SpecError{pre + "single number required", 123};
+  if (v[0] != std::floor(v[0])) return zipio::SpecError{pre + "invalid number, noninteger value", 126};
   if (v[0] < 0.0 || v[0] >= 10.0)
-    return zipError(pre + "invalid number, outside of allowed range", 125);
+    return zipio::SpecError{pre + "invalid number, outside of allowed range", 125};
+  return std::nullopt;
+}
+
+std::optional<ojson> checkComplevel(const std::string& spec) {
+  if (auto e = complevelProblem(spec)) return zipError(e->message, e->rc);
   return std::nullopt;
 }
 
@@ -778,14 +784,21 @@ nlohmann::ordered_json runZipsave(const eval::ParsedCommand& parsed, SessionStat
   const bool replace = hasOpt(parsed, "replace");
   const std::string target = resolveUserPath(session, file);
   if (exists(target) && !replace) return zipError("file " + file + " already exists", 602);
-  // Stata's own `save` of an empty dataset (review st_zu zs_nodata: r(111), no file).
-  if (!session.hasData()) return zipError("no variables defined", 111);
+  // Stata's own `save` of an empty dataset (review st_zu zs_nodata: r(111), no file);
+  // with emptyok it writes the empty file (bank bd7a49328339f972).
+  bool emptyOk = false;
+  for (const auto& kv : parsed.opts)
+    if (kv.first.size() >= 5 && std::string("emptyok").compare(0, kv.first.size(), kv.first) == 0)
+      emptyOk = true;
+  if (!session.hasData() && !emptyOk) return zipError("no variables defined", 111);
 
   const std::string scratch = mintDtaScratch(session, "zipsave");
   removeQuietly(scratch);
-  ojson saved = dispatch("quietly save \"" + scratch + "\", replace" +
-                             passThroughOptions(parsed, {"replace"}),
-                         session);
+  ojson saved = !session.hasData()
+                    ? runSaveEmptyData(scratch, true, session)
+                    : dispatch("quietly save \"" + scratch + "\", replace" +
+                                   passThroughOptions(parsed, {"replace"}),
+                               session);
   if (const ojson* e = firstError(saved)) {
     removeQuietly(scratch);
     return *e;
@@ -957,3 +970,9 @@ nlohmann::ordered_json runZipuse(const eval::ParsedCommand& parsed, SessionState
 }
 
 }  // namespace piet::handlers
+
+namespace piet::zipio {
+std::optional<SpecError> complevelSpecError(const std::string& spec) {
+  return handlers::complevelProblem(spec);
+}
+}  // namespace piet::zipio

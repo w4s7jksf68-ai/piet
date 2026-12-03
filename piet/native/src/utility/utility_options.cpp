@@ -21,11 +21,13 @@ const piet::eval::OptVocab& kVocabDistinct = piet::eval::registerOptVocab(
 // `force` IS read: it is missings' own safety catch (see runMissings), not a
 // no-op. `generate()` names the column `missings tag` creates.
 // missings.ado's own options, and list's (report / breakdown / list pass `*` to
-// list): vs-stata stage 4 serves them all; `table` is still refused by name.
+// list): vs-stata stage 4 serves them all. `missings table` hands `*` to
+// tabulate instead: its one-way options are here too (m15 S12e).
 const piet::eval::OptVocab& kVocabMissings = piet::eval::registerOptVocab(
     {"missings"},
     {{"generate", "force", "minimum", "observations", "percent", "sort", "numeric", "string",
-      "sysmiss", "noheader", "format", "show", "identify",
+      "sysmiss", "noheader", "format", "show", "identify", "missing", "nofreq", "plot",
+      "matcell", "matrow",
       "noobs", "clean", "separator", "abbreviate", "nolabel", "mean", "sum", "sepby", "divider",
       "table", "display", "nocompress", "compress", "fast", "header", "notrim", "nodotz",
       "absolute", "subvarname", "linesize", "labvar", "constant", "n", "relative", "ds",

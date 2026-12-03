@@ -15,12 +15,12 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -81,16 +81,16 @@ void runDoInBackground(piet::Shell* shell, AppState* app, const std::string& seq
     // concurrent read) and postEvent()s it every 100ms until a stop flag
     // (set by this outer thread right before returning) tells it to stop
     // and push one FINAL snapshot.
-    std::atomic<bool> runDone{false};
+    std::promise<void> runDone;
     // The snapshot carries the running statement's text, which can hold a
     // byte that is not UTF-8; a strict dump would throw on this bare thread
     // and std::terminate the app, so it goes out as U+FFFD (BUG-1131).
-    std::thread ticker([shell, app, &runDone]() {
-      while (!runDone.load()) {
+    std::thread ticker([shell, app, finished = runDone.get_future()]() {
+      if (finished.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) return;
+      do {
         shell->postEvent(app->session.progressSnapshot().dump(
             -1, ' ', false, nlohmann::ordered_json::error_handler_t::replace));
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      }
+      } while (finished.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout);
     });
 
     // N6 (P8.1-W2, contract_B 2.4.0): live block streaming. This sink is
@@ -168,7 +168,7 @@ void runDoInBackground(piet::Shell* shell, AppState* app, const std::string& seq
       out["blocks"].push_back(errBlock);
     }
 
-    runDone.store(true);
+    runDone.set_value();
     ticker.join();
     // Final snapshot push AFTER progressFinish() has landed (executeDo*
     // calls progressFinish() internally before returning), so the last

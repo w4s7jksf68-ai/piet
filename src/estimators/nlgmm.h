@@ -16,6 +16,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,11 @@ namespace cecon {
 //   gmm  e_i(b) = the user's expression, written as a residual
 using NlResidFn = std::function<double(const std::vector<double>& b, int64_t i)>;
 
+// The residual with its EXACT derivative (nl's polish, NlFitOptions::resid_grad):
+// returns r_i(b) and writes d r_i / d b_j to grad[0 .. k) and to *mag the size of
+// the terms r_i is the difference of (|y_i| + |f_i| for r = y - f), unweighted.
+using NlResidGradFn = std::function<double(const std::vector<double>& b, int64_t i, double* grad, double* mag)>;
+
 // One line of the iteration log. `backed_up` reproduces Stata's "(backed up)"
 // annotation: the full Gauss-Newton step did not improve the objective and the
 // step had to be shortened. The iteration COUNT is deliberately not a parity
@@ -33,6 +39,7 @@ using NlResidFn = std::function<double(const std::vector<double>& b, int64_t i)>
 struct NlIter {
     double obj = 0;         // nl: residual SS.  gmm: the GMM criterion Q(b).
     bool backed_up = false;
+    bool not_concave = false;  // nl_fit_stata: the normal matrix dropped a column
 };
 
 // ---------------------------------------------------------------------------
@@ -83,7 +90,120 @@ struct NlResult {
     std::vector<NlIter> iters;
     bool converged = false, ok = false;
     std::string err;
+
+    // nl_fit_stata only (zero / empty from nl_fit's legacy path):
+    int ic = 0;                // iterations as Stata's convergence rule counts them
+    int rank = 0;              // rank of (J'WJ) at the optimum
+    double nobs = 0;           // the N of the degrees of freedom (sum of fw/iw weights)
+    int64_t n_clust = 0;       // vce(cluster): the number of clusters
+    std::vector<double> vcov_mb;  // (J'W0J)^-1 under robust/cluster/hc: Stata's e(V_modelbased)
+    std::vector<double> jac;   // d e_i / d b_j at the optimum, col-major n*k, unweighted
+    std::vector<double> resid; // e_i at the optimum, unweighted
+    int err_rc = 0;            // with err: Stata's return code for it (0: none)
+    // Stage 2 (polish; NaN when it did not run): the distance estimate est it is
+    // judged on (nlgmm.cpp nl_polish), the scaled Gauss-Newton step s left
+    // at the answer and the path's contraction ratio rho; and whether it was
+    // left unresolved (NlFitOptions::kPolishResolved).
+    double polish_size = std::numeric_limits<double>::quiet_NaN();
+    double polish_s = std::numeric_limits<double>::quiet_NaN();
+    double polish_rho = std::numeric_limits<double>::quiet_NaN();
+    int polish_steps = 0, polish_path_steps = 0;  // steps accepted: in the run, on the path to the answer
+    // The Hessian certificate and Newton phase (nlgmm.cpp nl_newton; every
+    // exact-derivative fit that is not perfect): whether it ran, the Newton steps
+    // accepted (0: certified, or not, at the Gauss-Newton answer), the answer's
+    // scaled Newton step (infinite when no point had a positive definite Hessian;
+    // NaN when it did not run), and whether that Hessian was positive definite
+    // undamped. It then decides resolution.
+    bool newton_ran = false;
+    int newton_steps = 0;
+    double newton_s = std::numeric_limits<double>::quiet_NaN();
+    bool newton_pd = false;
+    bool polish_unresolved = false;
 };
+
+// Stata's `nl` (nl.ado + its Gauss-Newton in moptimize), as nl_fit_stata runs it.
+//
+//   Criterion: the optimizer maximizes V(b) = -sum w_i r_i(b)^2, r the residual
+//     (under lnlsq(k) gm (ln(y - k) - ln(f - k))); its gradient is taken as
+//     g = -J'W r and its curvature as A = J'W J (Gauss-Newton).
+//   Derivatives: central differences with the step
+//       h_j = (|b_j| + c) c, rounded to single precision, divided by 2 h_j,
+//     c = epsilon() (default kStataEpsilon; Stata posts it as e(epsilon)).
+//   Stage 1, Stata's iteration: the directions A^- g in the general optimizer's
+//     step shell (logit.h ml_newton_path, step_forward and stata_invsym): an
+//     improving step is run on by 1/8, 1/4, ... of itself while V rises; a
+//     losing one is halved up to 60 times, else not taken; a point whose inverse
+//     drops a column that A itself does not have as zero takes the loaded-
+//     diagonal step. Stop: (mreldif(b, b_prev) <= tolerance or reldif(V, V_prev)
+//     <= ltolerance) and the point usable and g A^- g' < nrtolerance (unless
+//     ignore_nrtol). e(ic) counts its iterations; not met within maxiter:
+//     converged = false at the last iterate.
+//   Stage 2, only when `polish` and stage 1 converged (user ruling R2,
+//     2026-11-25: e(ic) and e(converged) are Stata's, the estimate the converged
+//     one): damped Gauss-Newton on the exact derivative to the least-squares
+//     minimum, judged by the scaled Gauss-Newton step s extrapolated with the
+//     path's contraction ratio rho, s/(1 - rho), or by a residual SS within its
+//     evaluation noise (nlgmm.cpp nl_polish). A minimum it cannot resolve to
+//     kPolishResolved leaves
+//     e(converged) / e(ic) as Stata's and posts the polish's best point, or
+//     Stata's stopping point if that has the smaller residual SS
+//     (polish_unresolved; the caller notes it). The covariance is built
+//     on Stata's step at the estimate either way.
+//   Constant term (nl.ado): noconstant -> none; hasconstant(j) -> j; a linear
+//     form's _cons; otherwise the parameter whose derivative column has the
+//     smallest sd among those with sd < tolerance (|mean| + 1e-3).
+struct NlFitOptions {
+    // Mata's epsilon(1)^(1/3) (exp(ln(2^-52) / 3), one bit off cbrt(2^-52)):
+    // Stata's derivative constant, e(epsilon) of every bank cell.
+    static constexpr double kStataEpsilon = 0x1.965fea53d6e47p-18;
+    double epsilon = kStataEpsilon;   // epsilon() / delta()
+    double tolerance = 1e-6;          // tolerance() / eps()
+    double ltolerance = 1e-7;         // ltolerance()
+    double nrtolerance = 1e-5;        // nrtolerance()
+    bool ignore_nrtol = false;        // nonrtolerance
+    bool polish = true;               // stage 2 (callers pass it explicitly)
+    // The residual's exact derivative for stage 2; empty: a finite difference
+    // (a model whose expression has none here: float() of a parameter).
+    NlResidGradFn resid_grad;
+    // Stage 2 resolves the minimum when the scaled Newton step at a positive
+    // definite Hessian (exact derivative: nlgmm.cpp nl_newton) or the distance
+    // estimate est (finite-difference fallback: nl_polish) is at most this share
+    // of each parameter; else polish_unresolved (unless the SS is within its
+    // evaluation noise).
+    static constexpr double kPolishResolved = 1e-7;
+    // Objective weights per row: aweight/pweight normalized to mean 1, fweight /
+    // iweight as given. `w0` weights the ANOVA sums as nl.ado's summarize does:
+    // the raw aweight, the normalized pweight, the fweight / iweight.
+    const double* w = nullptr;
+    const double* w0 = nullptr;
+    enum class WType { None, Aweight, Pweight, Fweight, Iweight } wtype = WType::None;
+    int maxiter = 300;
+    // gnr | robust | cluster | hc2 | hc3
+    std::string vce = "gnr";
+    const int64_t* cluster = nullptr;  // dense codes 0..G-1, when vce == cluster
+    int noconstant = 0;                // 1: noconstant
+    int hasconstant = -1;              // hasconstant(): the parameter's index
+    int lf_cons = -1;                  // a linear form's _cons, by index
+    double tss_scale = 1.0;            // lnlsq(): the TSS of ln(y-k) times gm^2
+    // e(V_modelbased) = (J'WJ)^-1 times this: the mean raw weight's reciprocal
+    // under aweight / pweight (the normalization undone), else 1.
+    double mb_scale = 1.0;
+};
+
+// `y` is the dependent variable as the criterion sees it (ln(y-k) under lnlsq),
+// for the total sum of squares; resid(b, i) the unweighted residual, which the
+// fit weights by sqrt(w).
+// The point nl_fit_stata posts when its polish could not resolve the minimum:
+// true -- the polish's best -- unless its residual SS is above that of Stata's
+// stopping point by more than the larger of the two points' evaluation noise N
+// (an SS difference inside the noise decides nothing; the polish's point then has
+// the smaller step); false -- Stata's stopping point -- also for any NaN
+// (coordinator rulings 2026-11-27 and 2026-12-01, round 5).
+bool nl_post_polished(double ssPolished, double noisePolished, double ssStata, double noiseStata);
+
+NlResult nl_fit_stata(const NlResidFn& resid, const double* y, int64_t n,
+                      const std::vector<double>& b0, const std::vector<std::string>& names,
+                      const NlFitOptions& opt);
 
 // `y` is the dependent variable on the estimation sample (length n) — needed
 // only for the total sum of squares, since the residual callback already

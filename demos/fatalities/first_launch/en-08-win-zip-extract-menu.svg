@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" viewBox="0 0 560 262" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, 'Helvetica Neue', Arial, sans-serif" role="img" aria-label="Drawing of the Windows right-click menu. On the left is the PIET portable zip file. The menu on the right has Open, Extract All, Open with, Copy and Properties. The Extract All item has an orange frame and a Click mark.">
+<defs><filter id="sh8" x="-15%" y="-15%" width="130%" height="135%"><feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#000" flood-opacity="0.22"/></filter></defs>
+<rect width="560" height="262" fill="#fff"/>
+<rect x="44" y="52" width="90" height="76" rx="10" fill="#f6c445" stroke="#d9a521" stroke-width="1.5"/>
+<line x1="89" y1="52" x2="89" y2="108" stroke="#8a6d0b" stroke-width="2.5" stroke-dasharray="5 4"/>
+<rect x="82" y="102" width="14" height="12" rx="2" fill="#8a6d0b"/>
+<text font-size="11" text-anchor="middle" fill="#182e43"><tspan x="89" y="152">PIET-&lt;version&gt;-</tspan><tspan x="89" y="166">windows-x64-</tspan><tspan x="89" y="180">portable.zip</tspan></text>
+<rect x="190" y="30" width="250" height="188" rx="8" fill="#fff" stroke="#d0d0d0" stroke-width="1" filter="url(#sh8)"/>
+<rect x="196" y="74" width="238" height="32" rx="5" fill="#cce4f7"/>
+<text x="212" y="61" font-size="14" fill="#1b1b1b">Open</text>
+<text x="212" y="95" font-size="14" fill="#1b1b1b">Extract All…</text>
+<text x="212" y="129" font-size="14" fill="#1b1b1b">Open with</text>
+<text x="420" y="129" font-size="14" text-anchor="middle" fill="#555">›</text>
+<text x="212" y="163" font-size="14" fill="#1b1b1b">Copy</text>
+<text x="212" y="197" font-size="14" fill="#1b1b1b">Properties</text>
+<rect x="194" y="72" width="242" height="36" rx="6" fill="none" stroke="#d9480f" stroke-width="2.5"/>
+<circle cx="484" cy="90" r="15" fill="#d9480f"/>
+<text x="484" y="93.5" font-size="10" font-weight="bold" text-anchor="middle" fill="#fff">Click</text>
+<path d="M469 90H447" stroke="#d9480f" stroke-width="2.5"/>
+<polygon points="438,90 448,84.5 448,95.5" fill="#d9480f"/>
+</svg>

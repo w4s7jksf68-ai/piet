@@ -94,6 +94,11 @@ nlohmann::ordered_json runPostclose(const std::string& handle, SessionState& ses
 nlohmann::ordered_json runSaveData(const std::string& filepath, bool replace,
                                     SessionState& session, int dtaRelease = 0,
                                     bool noLabel = false, bool orphans = false);
+// `save FILE, emptyok` with no dataset at all: a format-118 file with no
+// variables and no observations; `orphans` writes every defined value label
+// into it (no variable carries one, so without it none is written).
+nlohmann::ordered_json runSaveEmptyData(const std::string& filepath, bool replace,
+                                         SessionState& session, bool orphans = false);
 
 // `export delimited [varlist] using FILE [, replace delimiter(D) nolabel]` and
 // `import delimited [using] FILE [, clear delimiter(D)]` — P1 wave.
@@ -199,6 +204,32 @@ nlohmann::ordered_json runZipfile(const eval::ParsedCommand& parsed, SessionStat
 nlohmann::ordered_json runZipuse(const eval::ParsedCommand& parsed, SessionState& session);
 // `zipsave file [, replace]` (zipsave package) -- writes <file>.dta.zip.
 nlohmann::ordered_json runZipsave(const eval::ParsedCommand& parsed, SessionState& session);
+
+// `export sasxport5|sasxport8`, `import sasxport5|sasxport8` (version 5 or 8),
+// `import dbase`, `export dbase` (its checks; the writer is refused by name).
+nlohmann::ordered_json runExportSasxport(
+    int version, const std::vector<std::string>& varlist, const std::string& pathArg,
+    const std::vector<std::pair<std::string, eval::OptValue>>& opts,
+    const std::optional<std::string>& ifExpr, const std::optional<std::string>& inRange,
+    SessionState& session);
+nlohmann::ordered_json runImportSasxport(
+    int version, const std::string& pathArg,
+    const std::vector<std::pair<std::string, eval::OptValue>>& opts, SessionState& session);
+nlohmann::ordered_json runImportDbase(
+    const std::string& pathArg, const std::vector<std::pair<std::string, eval::OptValue>>& opts,
+    SessionState& session);
+nlohmann::ordered_json runExportDbase(
+    const std::vector<std::string>& varlist, const std::string& pathArg,
+    const std::vector<std::pair<std::string, eval::OptValue>>& opts,
+    const std::optional<std::string>& ifExpr, const std::optional<std::string>& inRange,
+    SessionState& session);
+// `spshape2dta name [, saving(name) replace]` -- shapefile to NAME_shp.dta + NAME.dta.
+nlohmann::ordered_json runSpshape2dta(const eval::ParsedCommand& parsed, SessionState& session);
+// `spset` (query) and `spset, clear`.
+nlohmann::ordered_json runSpset(const eval::ParsedCommand& parsed, SessionState& session);
+// `xmlsave filename [, doctype(dta) replace]`, `xmluse filename [, doctype(dta) clear]`.
+nlohmann::ordered_json runXmlsave(const eval::ParsedCommand& parsed, SessionState& session);
+nlohmann::ordered_json runXmluse(const eval::ParsedCommand& parsed, SessionState& session);
 
 // `postutil clear | dir`.
 nlohmann::ordered_json runPostutil(const eval::ParsedCommand& parsed, SessionState& session);

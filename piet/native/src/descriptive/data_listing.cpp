@@ -603,9 +603,20 @@ ojson runCount(const std::optional<std::string>& ifExpr, SessionState& session,
 // list (browse.py's run_browse in read-only list mode — dispatcher.py's
 // `handler == "browse"` branch; `editable` is always false for `list`)
 
+// The rows the Data Browser draws for `browse ... if / in`. The page route reads
+// the working frame and cannot apply a selection, so the selection travels whole
+// in the command's block; this bounds the block (cells = rows x columns).
+constexpr int64_t kBrowseSelectionCellCap = 2000000;
+
+InRangeFilterResult applyIfAndInFilterKeepingIndex(SessionState& session,
+                                                   const std::string& basePath,
+                                                   const std::optional<std::string>& ifExpr,
+                                                   const std::optional<std::string>& inRange,
+                                                   std::string* indexVar);
+
 ojson runList(const std::optional<std::vector<std::string>>& varlist,
               const std::optional<std::string>& ifExpr, const std::optional<std::string>& inRange,
-              SessionState& session, bool noLabel) {
+              SessionState& session, bool noLabel, bool wholeSelection) {
   Datastore* ds = session.datastore();
   if (ds == nullptr) return eval::noDataLoaded();
 
@@ -642,6 +653,14 @@ ojson runList(const std::optional<std::vector<std::string>>& varlist,
   // (%10.0g for a double, %12.0g for a long, %#s for a str#).
   auto fmtMap = session.displayFormatMap(ds->formatCard(varlist));
 
+  // The Data Browser shows every selected row. An `if` selection used to carry
+  // the 50-row preview of an unqualified browse, so `browse x if x > 100` over
+  // 750 rows showed 50 and the grid had no way to ask for the other 600.
+  const int64_t nColumns =
+      static_cast<int64_t>(varlist.has_value() ? varlist->size() : ds->names().size());
+  const int64_t selectionRowCap = kBrowseSelectionCellCap / std::max<int64_t>(1, nColumns);
+  int64_t matched = -1;  // rows in the selection, when the browser asked for all of them
+
   ojson block;
   if (haveIfExpr) {
     // BUG-674: `if` and `in` compose as Stata's AND over the ORIGINAL row
@@ -651,23 +670,49 @@ ojson runList(const std::optional<std::vector<std::string>>& varlist,
     // the same single --keepif this used to issue (BUG-369's ts injection
     // included).
     InRangeFilterResult fr;
+    std::string indexVar;
     const std::string basePath = ds->path();  // a copy: the chain may touch the head
     try {
-      fr = applyIfAndInFilter(session, basePath, ifExpr, inRange);
+      fr = wholeSelection
+               ? applyIfAndInFilterKeepingIndex(session, basePath, ifExpr, inRange, &indexVar)
+               : applyIfAndInFilter(session, basePath, ifExpr, inRange);
     } catch (const CobraError& ce) {
       return engineErrorBlock(cobraErrorStr(ce), ce.code);
     }
     if (!fr.ok) return inRangeRejectError(fr, *inRange, "list");
     Datastore tmpDs(fr.dataPath);
-    block = tmpDs.browse(browseOffset, browseLimit, varlist, vlMap, fmtMap);
+    if (wholeSelection) {
+      matched = tmpDs.nRows();
+      browseOffset = 0;
+      browseLimit = std::min(matched, selectionRowCap);
+      // The copy also holds each row's position in the working frame: it is the
+      // observation number the grid shows, not a column of the selection.
+      const std::vector<std::string> shownColumns = varlist.has_value() ? *varlist : ds->names();
+      block = tmpDs.browse(browseOffset, browseLimit, shownColumns, vlMap, fmtMap);
+      if (!indexVar.empty()) {
+        const double* position = tmpDs.col(indexVar).f64();
+        ojson obs = ojson::array();
+        for (int64_t r = 0; r < browseLimit; ++r) obs.push_back(static_cast<int64_t>(position[r]));
+        block["obs"] = std::move(obs);
+      }
+    } else {
+      block = tmpDs.browse(browseOffset, browseLimit, varlist, vlMap, fmtMap);
+    }
     cecon::native_unlink(fr.dataPath);
   } else {
+    if (wholeSelection && haveInRange) {
+      matched = browseLimit;
+      browseLimit = std::min(browseLimit, selectionRowCap);
+    }
     block = ds->browse(browseOffset, browseLimit, varlist, vlMap, fmtMap);
   }
   block["editable"] = false;
   if (haveInRange || haveIfExpr) {
     block["windowed"] = true;
-    block["n_rows_total"] = static_cast<int64_t>(block.value("rows", ojson::array()).size());
+    const int64_t carried = static_cast<int64_t>(block.value("rows", ojson::array()).size());
+    block["n_rows_total"] = carried;
+    // Present only when the block stops short of the selection.
+    if (matched > carried) block["n_rows_matched"] = matched;
   }
   return block;
 }

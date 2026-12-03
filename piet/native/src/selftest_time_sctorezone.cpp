@@ -344,13 +344,13 @@ void testQualifiersAndSetType(const std::string& workdir) {
   w2check(q.rc == "0" && q.text == head + "dstart\n- 6 observations shifted forwards by 1 hour.\n",
           "T7/sctorezone: an `if` qualifier is accepted and ignored, as the ado ignores it. Got " + q.rc +
               " `" + q.text + "`");
-  // `in` is refused by the tokenizer's in-range allow-list (registry allowInRange=false):
-  // a loud refusal, never a silent partial shift.
+  // `in` likewise: accepted and ignored, every row moves (vs-stata bank
+  // d88cc550e5891152 `sctorezone +2 in 1/10, force`: "74 observations shifted").
   fixture(session);
   const std::string pre6 = hexAt(session, "dstart", 6);
   const Out in = run(session, "sctorezone +1 in 1/2, force only(dstart)");
-  w2check(in.rc != "0" && hexAt(session, "dstart", 6) == pre6,
-          "T7/sctorezone: an `in` qualifier is refused loudly and nothing moves (known divergence). Got " + in.rc);
+  w2check(in.rc == "0" && hexAt(session, "dstart", 6) != pre6,
+          "T7/sctorezone: an `in` qualifier is accepted and ignored: row 6 moves too. Got " + in.rc);
 
   // `gen shifttime = real(...)` follows `set type`: under double the tempvar holds
   // 0.1 exactly, its text (.1) parses back, and the count is _N (StataBE:

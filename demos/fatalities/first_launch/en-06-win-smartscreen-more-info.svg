@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="620" viewBox="0 0 620 430" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, 'Helvetica Neue', Arial, sans-serif" role="img" aria-label="Drawing of the first Windows warning window. A blue window with the title Windows protected your PC and a message. The underlined More info link below the message has an orange frame and a Click mark. At the bottom right is a Don’t run button.">
+<defs><filter id="sh6" x="-10%" y="-10%" width="120%" height="125%"><feDropShadow dx="0" dy="5" stdDeviation="7" flood-color="#000" flood-opacity="0.25"/></filter></defs>
+<rect width="620" height="430" fill="#fff"/>
+<rect x="10" y="10" width="600" height="400" fill="#0078d4" stroke="#5aa9e6" stroke-width="1" filter="url(#sh6)"/>
+<rect x="572" y="18" width="30" height="26" fill="#fff"/>
+<text x="587" y="37" font-size="13" text-anchor="middle" fill="#333">✕</text>
+<text x="40" y="96" font-size="26" fill="#fff">Windows protected your PC</text>
+<text font-size="14" fill="#fff"><tspan x="40" y="134">Microsoft Defender SmartScreen prevented an unrecognized app</tspan><tspan x="40" y="158">from starting. Running this app might put your PC at risk.</tspan></text>
+<text x="48" y="197" font-size="14" fill="#fff" text-decoration="underline">More info</text>
+<rect x="40" y="177" width="82" height="28" rx="4" fill="none" stroke="#d9480f" stroke-width="2.5"/>
+<circle cx="166" cy="191" r="15" fill="#d9480f" stroke="#fff" stroke-width="1.5"/>
+<text x="166" y="194.5" font-size="10" font-weight="bold" text-anchor="middle" fill="#fff">Click</text>
+<path d="M150 191H136" stroke="#fff" stroke-width="2.5"/>
+<polygon points="126,191 136,185.5 136,196.5" fill="#fff"/>
+<rect x="482" y="358" width="116" height="36" fill="#fff"/>
+<text x="540" y="381" font-size="14" font-weight="bold" text-anchor="middle" fill="#111">Don’t run</text>
+</svg>

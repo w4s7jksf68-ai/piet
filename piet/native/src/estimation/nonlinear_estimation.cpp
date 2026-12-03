@@ -19,6 +19,9 @@
 #include "piet/cobra_session.h"
 #include "piet/eval/errors.h"
 #include "piet/eval/exprfns.h"  // kStataMissingSentinel
+#include "piet/dispatcher.h"           // dispatch: gmm's vce(bootstrap) full-sample fit
+#include "piet/handlers/resampling.h"  // runResample: gmm's vce(bootstrap)
+#include "piet/handlers/results.h"     // postRTableFromBlock: its bootstrap table
 #include "piet/inrange_filter.h"
 #include "piet/display_hardening.h"  // resolveVarName
 #include "piet/settings.h"
@@ -174,6 +177,23 @@ std::optional<ojson> gmmCanon(const std::string& body, SessionState& session, Gm
   return std::nullopt;
 }
 
+// `word` is `full` cut to at least `minLen` characters, in Stata's option case
+// (lower case as the option is declared; an upper-case spelling is another word).
+bool gmmOptionWord(const std::string& word, const std::string& full, size_t minLen) {
+  return word.size() >= minLen && word.size() <= full.size() && full.compare(0, word.size(), word) == 0;
+}
+
+// The vce() type words Stata's estimation commands hand to a resampling prefix:
+// bootstrap is spelled `boot`...`bootstrap` or `bs`...`bstrap`; jackknife
+// `jack`...`jackknife`, `jackn`...`jacknife` or `jk`...`jknife`.
+bool gmmBootstrapWord(const std::string& w) {
+  return gmmOptionWord(w, "bootstrap", 4) || gmmOptionWord(w, "bstrap", 2);
+}
+bool gmmJackknifeWord(const std::string& w) {
+  return gmmOptionWord(w, "jackknife", 4) || gmmOptionWord(w, "jacknife", 5) ||
+         gmmOptionWord(w, "jknife", 2);
+}
+
 // vce()/wmatrix() type: robust | unadjusted | cluster VAR, with an optional
 // `, independent` suboption (at least "indep"); any other suboption is r(198).
 std::optional<ojson> gmmVceType(const std::string& raw, const char* what, std::string& type,
@@ -205,7 +225,8 @@ std::optional<ojson> gmmVceType(const std::string& raw, const char* what, std::s
     return std::nullopt;
   }
   const std::string lw = lowerM4(w[0]);
-  if (gmmAbbrev(w[0], "bootstrap", 4) || gmmAbbrev(w[0], "jackknife", 4) || lw == "hac")
+  if (gmmAbbrev(w[0], "bootstrap", 4) || gmmAbbrev(w[0], "jackknife", 4) || lw == "hac" ||
+      (std::string(what) == "vce" && gmmJackknifeWord(w[0])))
     return engineErrorBlockM4(std::string("Option `") + what + "(" + raw +
                                   ")` is a valid Stata option that this version of PIET does not "
                                   "implement for `gmm`.",
@@ -213,10 +234,220 @@ std::optional<ojson> gmmVceType(const std::string& raw, const char* what, std::s
   return gmmRc(bad, 198);
 }
 
+// vce(bootstrap[, bootstrap options]): the type word stands alone before the
+// comma; `bsOpts` gets what follows it.
+bool gmmVceIsBootstrap(const std::string& raw, std::string& bsOpts) {
+  const size_t comma = raw.find(',');
+  const std::vector<std::string> w = gmmWords(raw.substr(0, comma));
+  if (w.size() != 1 || !gmmBootstrapWord(w[0])) return false;
+  bsOpts = comma == std::string::npos ? std::string() : gmmTrim(raw.substr(comma + 1));
+  return true;
+}
+
+// A bootstrap option list's options as (lower-cased name, argument or nullopt).
+std::vector<std::pair<std::string, std::optional<std::string>>> gmmPrefixOptions(const std::string& opts) {
+  std::vector<std::pair<std::string, std::optional<std::string>>> out;
+  size_t i = 0;
+  while (i < opts.size()) {
+    while (i < opts.size() && (std::isspace(static_cast<unsigned char>(opts[i])) || opts[i] == ',')) ++i;
+    const size_t ns = i;
+    while (i < opts.size() && (std::isalnum(static_cast<unsigned char>(opts[i])) || opts[i] == '_')) ++i;
+    if (i == ns) {
+      if (i < opts.size()) ++i;
+      continue;
+    }
+    std::string key = lowerM4(opts.substr(ns, i - ns));
+    std::optional<std::string> val;
+    if (i < opts.size() && opts[i] == '(') {
+      int depth = 1;
+      const size_t vs = ++i;
+      while (i < opts.size() && depth > 0) {
+        if (opts[i] == '(') ++depth;
+        else if (opts[i] == ')') --depth;
+        if (depth > 0) ++i;
+      }
+      val = gmmTrim(opts.substr(vs, i - vs));
+      if (i < opts.size()) ++i;
+    }
+    out.emplace_back(std::move(key), std::move(val));
+  }
+  return out;
+}
+
+// The command line with its option `name` taken out (`name(...)` when `withArgs`,
+// the bare word otherwise), everything else (spacing included) as typed.
+std::string gmmDropOption(const std::string& line, const std::string& name, bool withArgs) {
+  int depth = 0;
+  size_t i = 0;
+  bool inOpts = false;
+  while (i < line.size()) {
+    const char c = line[i];
+    if (c == '"') {
+      const size_t q = line.find('"', i + 1);
+      i = q == std::string::npos ? line.size() : q + 1;
+      continue;
+    }
+    if (c == '(' || c == '{' || c == '[') ++depth;
+    else if ((c == ')' || c == '}' || c == ']') && depth > 0) --depth;
+    else if (c == ',' && depth == 0) inOpts = true;
+    else if (inOpts && depth == 0 && std::isalpha(static_cast<unsigned char>(c)) &&
+             (i == 0 || !std::isalnum(static_cast<unsigned char>(line[i - 1])))) {
+      size_t e = i;
+      while (e < line.size() && (std::isalnum(static_cast<unsigned char>(line[e])) || line[e] == '_')) ++e;
+      size_t p = e;
+      while (p < line.size() && std::isspace(static_cast<unsigned char>(line[p]))) ++p;
+      const bool named = lowerM4(line.substr(i, e - i)) == name;
+      if (named && !withArgs && (p >= line.size() || line[p] != '(')) {
+        // the word and one blank beside it (the one after it, else the one
+        // before), so the line reads as if the option had not been typed
+        if (e < line.size() && std::isspace(static_cast<unsigned char>(line[e]))) ++e;
+        else if (i > 0 && std::isspace(static_cast<unsigned char>(line[i - 1]))) --i;
+        return line.substr(0, i) + line.substr(e);
+      }
+      if (named && withArgs && p < line.size() && line[p] == '(') {
+        int d = 0;
+        size_t r = p;
+        for (; r < line.size(); ++r) {
+          if (line[r] == '(') ++d;
+          else if (line[r] == ')' && --d == 0) break;
+        }
+        return line.substr(0, i) + (r < line.size() ? line.substr(r + 1) : std::string());
+      }
+      i = e;
+      continue;
+    }
+    ++i;
+  }
+  return line;
+}
+
 }  // namespace
 
 static ojson runGmmM4(const std::string& rawLine, const eval::ParsedCommand& parsed,
                       SessionState& session) {
+  // ---- vce(bootstrap) --------------------------------------------------------
+  // Stata's gmm hands vce(bootstrap) to the bootstrap prefix before any check of
+  // its own: `bootstrap _b, <suboptions>: gmm <the line without vce()>`, run under
+  // gmm's own `version 14` statement, so the copied e(version) is 14 and
+  // e(scorevers) "version 14:"; e(cmdline) is the line as typed. Bootstrap puts
+  // the full-sample fit's e() back under its own: gmm's matrices e(W), e(W0),
+  // e(W_criterion), e(S), e(G), e(init) stay, e(V_modelbased) is the fit's e(V),
+  // e(seed) (hidden) repeats e(rngstate), and r(table) is the bootstrap table
+  // (bank e773dd58: `vce(bootstrap, reps(20))` under `set seed 20261110`).
+  // Before anything runs, as Stata's vce parser and the bootstrap prefix do:
+  // gmm's own `nodots` goes to the prefix; gmm's own level() becomes the
+  // prefix's confidence level, and a level() suboption that is not the session
+  // level and differs from it is r(198); weights are r(101) unless the prefix is
+  // given `force` (which this build's prefix refuses by name).
+  for (const auto& [k, v] : parsed.opts) {
+    std::string bsOpts;
+    if (k != "vce" || v.isBool || !gmmVceIsBootstrap(v.strValue, bsOpts)) continue;
+    bool nodots = false;
+    std::optional<std::string> cmdLevel;
+    for (const auto& [k2, v2] : parsed.opts) {
+      if (k2 == "nodots" && v2.isBool) nodots = true;
+      if (k2 == "level" && !v2.isBool) cmdLevel = gmmTrim(v2.strValue);
+    }
+    bool force = false;
+    std::optional<std::string> subLevel;
+    for (const auto& [ok, ov] : gmmPrefixOptions(bsOpts)) {
+      if (ok == "force" && !ov.has_value()) force = true;
+      if (gmmOptionWord(ok, "level", 1) && ov.has_value()) subLevel = *ov;
+    }
+    auto levelValue = [&session](const std::optional<std::string>& t) -> std::optional<double> {
+      if (!t.has_value()) return std::nullopt;
+      char* end = nullptr;
+      const double x = std::strtod(t->c_str(), &end);
+      if (end == t->c_str() || *end != '\0') return std::nullopt;
+      if (x == static_cast<double>(session.level)) return std::nullopt;  // the session level: as not given
+      return x;
+    };
+    const std::optional<double> cmdL = levelValue(cmdLevel), subL = levelValue(subLevel);
+    if (cmdL.has_value() && subL.has_value() && *cmdL != *subL)
+      return gmmRc("option level() of bootstrap conflicts with option level() of gmm", 198);
+    if (cmdLevel.has_value() && (cmdL.has_value() || !subLevel.has_value()))
+      bsOpts += (bsOpts.empty() ? "" : " ") + std::string("level(") + *cmdLevel + ")";
+    if (nodots) bsOpts += (bsOpts.empty() ? "" : " ") + std::string("nodots");
+    if (parsed.weightVar.has_value() && !parsed.weightVar->empty() && !force)
+      return gmmRc("weights not allowed with bootstrap estimation", 101);
+    const std::string leaf = session.leafCmdExpanded;
+    std::string rest = trimM4(rawLine);
+    {
+      // the leaf's own line after its command word (as e(cmdline) is posted)
+      size_t a = leaf.find_first_not_of(" \t");
+      a = a == std::string::npos ? a : leaf.find_first_of(" \t,", a);
+      a = a == std::string::npos ? a : leaf.find_first_not_of(" \t", a);
+      if (a != std::string::npos) rest = leaf.substr(a);
+    }
+    auto errorOf = [](const ojson& r) -> const ojson* {
+      if (r.is_object()) return r.value("type", std::string()) == "error" ? &r : nullptr;
+      if (r.is_array())
+        for (const auto& b : r)
+          if (b.is_object() && b.value("type", std::string()) == "error") return &b;
+      return nullptr;
+    };
+    std::string inner = gmmDropOption(rest, "vce", true);
+    if (nodots) inner = gmmDropOption(inner, "nodots", false);
+    inner = "gmm " + inner;
+    // The full-sample fit once more on its own, for the matrices bootstrap keeps
+    // (gmm draws no random numbers, so the replicate draws are unchanged).
+    std::vector<std::pair<std::string, eval::EvalMatrix>> kept;
+    std::optional<LastModel> fullFit;
+    {
+      const ojson full = dispatch(inner, session);
+      if (const ojson* err = errorOf(full)) return *err;
+      for (const auto& kv : session.eval.eMatrices)
+        if (kv.first != "b" && kv.first != "V" && kv.first != "V_modelbased") kept.push_back(kv);
+      fullFit = session.lastModel();
+    }
+    ojson out = handlers::runResample("bootstrap", "", "_b", bsOpts, inner, session);
+    if (const ojson* err = errorOf(out)) return *err;
+    // The model record is gmm's full-sample fit (Stata's e(cmd) gmm, which its
+    // predict and estat read), with bootstrap's e(V), table and e(sample): the
+    // live record is re-installed as the same fit under gmm's command, every e()
+    // value bootstrap posted kept as it stands.
+    if (fullFit.has_value() && session.lastModel().has_value()) {
+      LastModel updated = *session.lastModel();
+      updated.cobraCmd = fullFit->cobraCmd;
+      updated.stataCmd = fullFit->stataCmd;
+      updated.y = fullFit->y;
+      updated.x = fullFit->x;
+      auto strings = session.eval.eStrings;
+      auto scalars = session.eval.eScalars;
+      auto matrices = session.eval.eMatrices;
+      auto onFit = session.eOnFitNames;
+      session.setLastModel(std::move(updated));
+      session.eval.eStrings = std::move(strings);
+      session.eval.eScalars = std::move(scalars);
+      session.eval.eMatrices = std::move(matrices);
+      session.eOnFitNames = std::move(onFit);
+    }
+    for (auto& [nm, mtx] : kept) {
+      session.noteEOnFit(nm);
+      bool done = false;
+      for (auto& kv : session.eval.eMatrices)
+        if (kv.first == nm) {
+          kv.second = mtx;
+          done = true;
+        }
+      if (!done) session.eval.eMatrices.emplace_back(nm, mtx);
+    }
+    e3::setEStringOnFit(session, "cmdline", "gmm " + rest);
+    e3::setEScalarOnFit(session, "version", 14);
+    e3::setEStringOnFit(session, "scorevers", "version 14:");
+    e3::setEStringOnFit(session, "seed", session.eval.eStrings.get("rngstate", std::string()));
+    session.eval.markEHidden("seed", session.eval.eStrings.generationOf("seed"));
+    if (session.lastEstBlock.has_value() && session.lastEstBlock->is_object()) {
+      // the copied fit block still carries gmm's own (robust) table columns
+      session.lastEstBlock->erase("rtable_cols");
+      double level = static_cast<double>(session.level);
+      if (out.is_array())
+        for (const auto& b : out)
+          if (b.is_object() && b.value("type", std::string()) == "resample") level = b.value("level", level);
+      (void)postRTableFromBlock(session, *session.lastEstBlock, level);
+    }
+    return out;
+  }
   // ---- equations -----------------------------------------------------------
   std::string s = trimM4(rawLine);
   size_t pos = s.find('(');
@@ -329,6 +560,15 @@ static ojson runGmmM4(const std::string& rawLine, const eval::ParsedCommand& par
     else if (wt == "fw" || wt == "fweight") { wtypeEng = "fw"; wtypeMacro = "fweight"; }
     else if (wt == "iw" || wt == "iweight") { wtypeEng = "iw"; wtypeMacro = "iweight"; }
     else return gmmRc("weight type not allowed", 101);
+  }
+  // `nodots` belongs to a resampling prefix, which takes it from gmm's options
+  // only under vce(bootstrap) (above) or vce(jackknife) (refused below); gmm's
+  // own option list has no such option.
+  for (const auto& [k, v] : parsed.opts) {
+    if (k != "nodots") continue;
+    const std::vector<std::string> vw = gmmWords(vceRaw.substr(0, vceRaw.find(',')));
+    if (!(vceGiven && vw.size() == 1 && gmmJackknifeWord(vw[0])))
+      return gmmRc("option nodots not allowed", 198);
   }
   // Stata's checks, in its order: one estimator (r(184)); no wmatrix() with the
   // one-step estimator (r(198)); the vce()/wmatrix() specifications; `independent`
@@ -597,103 +837,27 @@ static ojson runGmmM4(const std::string& rawLine, const eval::ParsedCommand& par
   return block;
 }
 
+// Stata's vce parser refuses a by prefix together with a resampling vce() type
+// (bootstrap or jackknife, in any of their spellings) before any group runs.
+std::optional<ojson> gmmByVceRefusal(const eval::ParsedCommand& parsed) {
+  for (const auto& [k, v] : parsed.opts) {
+    if (k != "vce" || v.isBool) continue;
+    const std::vector<std::string> w = gmmWords(v.strValue.substr(0, v.strValue.find(',')));
+    if (!w.empty() && (gmmBootstrapWord(w[0]) || gmmJackknifeWord(w[0])))
+      return gmmRc("prefix by may not be combined with option vce(" + w[0] + ")", 190);
+  }
+  return std::nullopt;
+}
+
+// nl: estimation/nl_estimation.cpp
+ojson runNlM4(const std::string& rawLine, const eval::ParsedCommand& parsed, SessionState& session);
+
 ojson runNlGmm(const std::string& cobraCmd, const std::string& rawLine,
                const eval::ParsedCommand& parsed, SessionState& session) {
   if (!session.currentHbin().has_value()) return eval::noDataLoaded();
   if (cobraCmd == "gmm") return runGmmM4(rawLine, parsed, session);
-  // Take the expression straight off the raw line: the tokenizer splits on
-  // whitespace, so rejoining varlist tokens would silently normalise the
-  // spacing inside the user's own formula.
-  std::string s = trimM4(rawLine);
-  size_t lp = s.find('(');
-  if (lp == std::string::npos)
-    return engineErrorBlockM4("syntax_error: " + cobraCmd + " requires a parenthesised expression",
-                              "syntax_error");
-  int depth = 0;
-  size_t rp = std::string::npos;
-  for (size_t i = lp; i < s.size(); ++i) {
-    if (s[i] == '(') ++depth;
-    else if (s[i] == ')' && --depth == 0) { rp = i; break; }
-  }
-  if (rp == std::string::npos)
-    return engineErrorBlockM4("syntax_error: " + cobraCmd + " expression has no closing ')'",
-                              "syntax_error");
-  std::vector<std::string> argv = {cobraCmd, "--expr", s.substr(lp, rp - lp + 1)};
-  if (parsed.ifExpr.has_value()) {
-    argv.push_back("--keepif");
-    argv.push_back(*parsed.ifExpr);
-  }
-  if (cobraCmd == "gmm") {
-    std::string instruments;
-    bool onestep = false;
-    for (const auto& [k, v] : parsed.opts) {
-      if (k == "instruments" && !v.isBool) {
-        std::istringstream iss(v.strValue);
-        std::vector<std::string> toks;
-        std::string t;
-        while (iss >> t) toks.push_back(t);
-        instruments = joinCommaM4(toks);
-      }
-      else if (k == "onestep" && v.isBool && v.boolValue) onestep = true;
-      else if (k == "twostep" && v.isBool && v.boolValue)
-        return engineErrorBlockM4(
-            "Option `twostep` is a valid Stata option that this version of PIET does not implement "
-            "for `gmm` (only the one-step estimator is available).",
-            "unsupported_option");
-    }
-    if (instruments.empty())
-      return engineErrorBlockM4("syntax_error: gmm requires instruments()", "syntax_error");
-    argv.push_back("--instruments");
-    argv.push_back(instruments);
-    if (!onestep)
-      return engineErrorBlockM4(
-          "`gmm` without `onestep` (two-step GMM) is a valid Stata command that this version of "
-          "PIET does not implement.",
-          "unsupported_command");
-    argv.push_back("--onestep");
-  }
-  for (const auto& [k, v] : parsed.opts) {
-    if ((k == "vce" || k == "robust") && cobraCmd == "nl")
-      return engineErrorBlockM4(
-          "Option `vce()` is a valid Stata option that this version of PIET does not implement for "
-          "`nl` (the small-sample factor is not fixed by any oracle available here).",
-          "unsupported_option");
-  }
-  // [aw=]/[pw=] (BUG-1283): the engine's weighted NLS -- aweights normalized to N
-  // with the model-based VCE, pweights the robust sandwich (StataBE 19.5 _se[/b1]
-  // .067819537723433465 / .071775268345285762). Stata notes the weight sum first.
-  const bool weighted = cobraCmd == "nl" && parsed.weightVar.has_value() &&
-                        !parsed.weightVar->empty();
-  if (weighted) {
-    const std::string wt = lowerM4(parsed.weightType.value_or("aw"));
-    argv.push_back("--weight");
-    argv.push_back(*parsed.weightVar);
-    const bool pw = wt == "pw" || wt == "pweight";
-    argv.push_back("--wtype");
-    argv.push_back(pw ? "pw" : "aw");
-    if (pw) {  // e(vce) robust, e(vcetype) Robust, as Stata posts under a pweight
-      argv.push_back("--vce");
-      argv.push_back("robust");
-    }
-  }
-  pushLevelIfGivenM4(parsed, argv);
-  ojson raw;
-  ojson block = runP7Mle(cobraCmd, argv, session, &raw);
-  // A model with no {parameters} fails inside nl's Gauss-Newton (Mata) with
-  // r(3301) "subscript invalid" (vs-stata bank 3c5fc5ed `nl (mpg = 40*exp(-0.0003*weight))`).
-  if (block.value("type", std::string()) == "error" &&
-      block.value("message", std::string()).find("has no {parameters}") != std::string::npos)
-    return gmmRc("subscript invalid", 3301, "engine_error");
-  if (!weighted || block.value("type", std::string()) == "error" || !raw.contains("weight") ||
-      !raw["weight"].is_object() || !raw["weight"].contains("sum_w") ||
-      !raw["weight"]["sum_w"].is_number())
-    return block;
-  char buf[64];
-  std::snprintf(buf, sizeof buf, "(sum of wgt is %.16g)", raw["weight"]["sum_w"].get<double>());
-  ojson note;
-  note["type"] = "display";
-  note["text"] = buf;
-  return ojson::array({note, block});
+  if (cobraCmd == "nl") return runNlM4(rawLine, parsed, session);
+  return engineErrorBlockM4("syntax_error: unknown nonlinear estimator " + cobraCmd, "syntax_error");
 }
 
 // ===========================================================================

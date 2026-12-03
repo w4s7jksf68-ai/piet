@@ -19,16 +19,29 @@ commands (option parsing, `vce()`/cluster handling, reply conversion).
 | `poisson`, `ppmlhdfe`, `nbreg`, `xtpoisson`, `xtlogit, fe` | `count_estimation.cpp` |
 | `tobit` | `censored_estimation.cpp` |
 | `heckman` | `selection_estimation.cpp` |
+| `ivreghdfe` `residuals()` / `residuals2`: the absorbed fit's residuals saved as a variable | `ivreghdfe_residuals.cpp` (interface `ivreghdfe_residuals.h`) |
+| `ivreghdfe` on ivreg2's fit computed in PIET: reghdfe's absorbed bookkeeping and ivreghdfe's labels | `ivreghdfe_native.cpp` (interface `ivreghdfe_native.h`) |
+| `ivreghdfe` `absorb()` terms (`i.a`, `a#b`, `name=a`), the reghdfe options it hands on, `dofadjustments()` / `groupvar()` bookkeeping | `ivreghdfe_absorb.cpp` (interface `ivreghdfe_absorb.h`) |
 | `qreg` engine path | `quantile_estimation.cpp` |
 | `qreg` native path, `qreg2`, `qreg2` margins | `qreg2_estimation.cpp` |
 | `ivregress`, `ivreghdfe`, first-stage tables, `ivreg2` `ffirst`/`savefirst`, `xtivreg2`, `ivprobit`, `ivtobit` | `instrumental_variables.cpp` |
+| `ivprobit` / `ivtobit` stored results beyond `e(b)`/`e(V)` (ml settings, `e(Sigma)`, diparms, variable lists, `r(table)`) | `ivml_results.cpp` (`ivml_results.h`) |
 | Parsing the `(endog = instruments)` block and `at()` numlists | `iv_specification.cpp` |
+| `ivreg2` / `xtivreg2` estimators, variances, statistics and e() computed in PIET | `ivreg2_native.cpp` (interface `ivreg2_native.h`) |
+| `ivreg2` footer's Stock-Yogo (2005) weak-identification critical values (data tables) | `ivreg2_stock_yogo.cpp` |
+| `xtivreg` (official): fe / be / re (G2SLS, EC2SLS) / fd panel 2SLS, their e() and first stages; replay rule, vce-prefix s() | `xtivreg_official.cpp` |
+| `ivregress ..., vce(bootstrap)` and `vce(jackknife)` handed to the bootstrap / jackknife prefix | `ivregress_resampling.cpp` |
 | `reg3`, `sureg` | `system_estimation.cpp` |
 | `glm` (family/link grammar, design matrix, IRLS log) and `margins` after it | `estimation_glm.cpp` |
 | `nl`, `gmm` | `nonlinear_estimation.cpp` |
+| `nl` forms, options and e() | `nl_estimation.cpp` |
 | `ml model lf` evaluator (compiled stored programs, Newton steps, `technique()`) | `ml_estimation.cpp` |
 | `mixed` | `mixed_estimation.cpp` |
-| `mi` | `multiple_imputation.cpp` |
+| `mi` (router, `mi impute`) | `multiple_imputation.cpp` |
+| `mi` data model: styles, `set`/`register`/`describe`/`query`/`convert`/`extract`/`misstable`/`xeq`/`passive`/... | `mi_styles.cpp` (`mi_internal.h`) |
+| `mi estimate`, `mi test` (Rubin's rules) | `mi_estimate.cpp` |
+| `mi impute pmm`/`logit`/`ologit`/`chained`/`mvn`: parsing, sample, writing, r(), output blocks | `mi_impute_commands.cpp` |
+| `mi impute` numerical core: OLS / logit / ordered-logit fits and posterior draws, pmm matching, EM and data augmentation | `mi_impute_methods.cpp` (`mi_impute_internal.h`) |
 | `stset`, `stcox`, `streg` | `survival_estimation.cpp` |
 | `svyset`, `svy:` prefix | `survey_commands.cpp` |
 | `newey`, `prais`, `dfuller`, `pperron`, `wntestq` | `time_series_estimation.cpp` |
@@ -50,6 +63,7 @@ commands (option parsing, `vce()`/cluster handling, reply conversion).
 | `ritest` | `ritest_inference.cpp` |
 | `bootstrap:` prefix | `bootstrap_prefix.cpp` |
 | `jackknife:`, `permute:` prefixes; the design note for the whole prefix family | `jackknife_permute_prefix.cpp` |
+| `jackknife:` replicate loop, default `_b`, cluster(), mse, e() posting (routed from `jackknife_permute_prefix.cpp`) | `jackknife_prefix.cpp` |
 | `rolling:`, `statsby:` prefixes | `rolling_prefix.cpp`, `statsby_prefix.cpp` |
 | Exp-list parsing, scratch paths, cell formatting and `e()` matrix post shared by the prefixes | `resampling_prefix_support.cpp`, `resampling_prefix_internal.h` |
 | Bootstrap row draws on the session's random stream | `bsample_draws.h` |
@@ -100,9 +114,9 @@ as the reason. In this directory the flag is set for `estimation_support.cpp`,
 `estimation_results.cpp`, `estimation_options.cpp`, `panel_estimation.cpp`,
 `likelihood_support.cpp`, `categorical_estimation.cpp`, `vector_time_series.cpp`,
 `multiple_imputation.cpp`, `dynamic_panel_estimation.cpp`, `nonlinear_estimation.cpp`,
-`mixed_estimation.cpp`, `survey_commands.cpp`, `survival_estimation.cpp`,
+`nl_estimation.cpp`, `mixed_estimation.cpp`, `survey_commands.cpp`, `survival_estimation.cpp`,
 `binary_estimation.cpp`, `did_estimation.cpp`, `iv_specification.cpp`,
-`instrumental_variables.cpp`, `system_estimation.cpp`, `censored_estimation.cpp`,
+`instrumental_variables.cpp`, `ivml_results.cpp`, `ivreg2_native.cpp`, `system_estimation.cpp`, `censored_estimation.cpp`,
 `selection_estimation.cpp`, `quantile_estimation.cpp`, `mediation_estimation.cpp`,
 `inference_statistics.cpp`, `count_estimation.cpp`, `did_two_period.cpp`,
 `time_series_estimation.cpp` and `ml_estimation.cpp` (its own comment: gradient, Hessian and

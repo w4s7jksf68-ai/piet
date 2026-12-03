@@ -16,6 +16,7 @@
 // estimator family for ols/iv/feols/fepois/liml/wildboot/reg3.
 #include "estimators/feols.h"
 #include "estimators/iv2sls.h"
+#include "estimators/iv_absorb.h"
 #include "estimators/fepois.h"
 
 namespace cecon {
@@ -61,7 +62,11 @@ int cmd_ols(const std::vector<std::string>& a) {
 int cmd_iv(const std::vector<std::string>& a) {
     std::string data = opt(a, "--data"), y = opt(a, "--y");
     std::string endog = opt(a, "--endog"), z = opt(a, "--instruments", opt(a, "--z"));
-    if (data_missing(data) || y.empty() || endog.empty() || z.empty()) {
+    // --exog-only: Stata `ivregress 2sls y x1 x2` with no (endog = instruments) block,
+    // which fits the regressors as their own instruments (2SLS reduces to OLS with
+    // ivregress's large-sample statistics).
+    const bool exog_only = has(a, "--exog-only") && endog.empty() && z.empty();
+    if (data_missing(data) || y.empty() || ((endog.empty() || z.empty()) && !exog_only)) {
         std::fprintf(stderr,
             "usage: cobra iv --data f.hbin --y Y[,Y2,...] --endog D --instruments Z1,Z2\n"
             "                [--x EXOG] [--fe F1,F2] [--vcov iid|hc1|cluster|twoway] [--cluster C]\n"
@@ -83,6 +88,11 @@ int cmd_iv(const std::vector<std::string>& a) {
             "  --x          exogenous controls; supports i(col)/i.col factor expansion and the Stata\n"
             "               factor operators ib#. / ibn. / i(numlist). / o. (e.g. --x \"ib2.tb,rh\").\n"
             "  --fe         high-dimensional fixed effects to absorb (FWL within transform).\n"
+            "  --fe-meanshift  with --fe: Stata `ivregress 2sls ..., absorb()`: each variable's\n"
+            "               mean is added back after the projection and the fit keeps _cons;\n"
+            "               small-sample dof N - K - sum(levels-1). 2SLS only; weights weight\n"
+            "               the projection. --fe-dfabsorb: the second of two absorbed\n"
+            "               variables takes levels - (connected components) dof.\n"
             "  --vcov       iid (default) | hc1 | cluster (needs --cluster) | twoway.\n"
             "  --savefirst  emit each endogenous regressor's FIRST-STAGE OLS (ivreg2 `savefirst`),\n"
             "               so a consumer can register it as a stored estimate: JSON key `first_stage`\n"
@@ -129,7 +139,8 @@ int cmd_iv(const std::vector<std::string>& a) {
     const bool gmm_efficient_vce = has(a, "--gmm-efficient-vce");
     // --inst-collin-check: ivregress's check of the excluded instruments against
     // [endog exog constant] (no absorbed effects, single outcome).
-    const bool inst_collin_check = has(a, "--inst-collin-check");
+    // --inst-collin-perfect: ivregress `perfect`, the check against [exog constant] only.
+    const bool inst_collin_check = has(a, "--inst-collin-check") || has(a, "--inst-collin-perfect");
     if (gmm_efficient_vce && (!gmm || ys.size() > 1))
         throw EngineError("bad_input",
                           "iv: --gmm-efficient-vce requires --gmm and a single outcome --y");
@@ -195,10 +206,14 @@ int cmd_iv(const std::vector<std::string>& a) {
         if (weight_var.empty()) throw EngineError("bad_input", "iv: --wtype requires --weight");
         if (wtype.empty() || wtype == "aw" || wtype == "aweight") wkind = cecon::WeightKind::Analytic;
         else if (wtype == "pw" || wtype == "pweight") wkind = cecon::WeightKind::Probability;
+        // fw / iw: weights in the fit with e(N) = int(sum(w) + .5) (iv2sls.cpp
+        // iv_weight_scale), single outcome only.
+        else if ((wtype == "fw" || wtype == "fweight") && ys.size() == 1) wkind = cecon::WeightKind::Frequency;
+        else if ((wtype == "iw" || wtype == "iweight") && ys.size() == 1) wkind = cecon::WeightKind::Importance;
         else
             throw EngineError("bad_input",
-                "iv: --wtype must be aw or pw (got '" + wtype + "'); fweight and iweight are not "
-                "implemented for iv");
+                "iv: --wtype must be aw, pw, fw or iw (got '" + wtype + "'); fw and iw take a "
+                "single outcome");
         if (wkind == cecon::WeightKind::Probability && vcov != "hc1" && vcov != "HC1" &&
             vcov != "cluster" && vcov != "twoway" && vcov != "multiway")
             throw EngineError("bad_input",
@@ -210,6 +225,61 @@ int cmd_iv(const std::vector<std::string>& a) {
         throw EngineError("bad_input",
             "iv: --dofminus-fe requires --fe and --vcov iid, hc1 or cluster, without --gmm or a "
             "multi-outcome --y");
+    // --fe-meanshift: Stata ivregress's absorb() (estimators/iv_absorb.h) — the
+    // absorbed effects are projected out with each variable's mean added back, and the
+    // fit keeps its intercept; the small-sample dof subtract sum(levels - 1).
+    // Weights weight the projection (iv_absorb_meanshift); --fe-dfabsorb nets the levels
+    // two absorbed variables share out of the absorbed dof.
+    const bool fe_meanshift = has(a, "--fe-meanshift");
+    if (fe_meanshift && (split_csv(opt(a, "--fe")).empty() || ys.size() > 1 || gmm ||
+                         dofminus_fe || no_intercept))
+        throw EngineError("bad_input",
+            "iv: --fe-meanshift requires --fe and a single outcome, without --gmm, "
+            "--dofminus-fe or --no-intercept");
+    if (has(a, "--fe-dfabsorb") && !fe_meanshift)
+        throw EngineError("bad_input", "iv: --fe-dfabsorb requires --fe-meanshift");
+    // A slope (`c.x` part) --fe entry is ivregress absorb()'s alone: it needs the
+    // mean-shift projection, which keeps every row. An interaction of grouping variables
+    // (`a#b`) is one absorbed grouping on either path (ivreghdfe's absorb(a#b) too).
+    for (const auto& f : split_csv(opt(a, "--fe")))
+        if ((f.rfind("c.", 0) == 0 || f.find("#c.") != std::string::npos) &&
+            (!fe_meanshift || drop_singleton))
+            throw EngineError("bad_input",
+                "iv: a c. --fe entry requires --fe-meanshift and --keep-singletons");
+    IvAbsorbMeanshiftScope meanshift_scope(fe_meanshift);
+    // ivregress gmm: --gmm-iterate N (igmm: at most N further steps, stopping when the
+    // coefficients and the weight matrix change less than --gmm-eps / --gmm-weps,
+    // Stata's mreldif; defaults 1e-6) and --gmm-ivregress-homo (wmatrix(unadjusted):
+    // the weight matrix on the demeaned residuals' variance; needs
+    // --gmm-efficient-vce with --vcov iid).
+    IvGmmSettings gmm_set;
+    if (has(a, "--gmm-iterate")) gmm_set.iterate = std::stoi(opt(a, "--gmm-iterate"));
+    if (has(a, "--gmm-eps")) gmm_set.eps = std::stod(opt(a, "--gmm-eps"));
+    if (has(a, "--gmm-weps")) gmm_set.weps = std::stod(opt(a, "--gmm-weps"));
+    gmm_set.ivregress_homo = has(a, "--gmm-ivregress-homo");
+    gmm_set.inst_collin_perfect = has(a, "--inst-collin-perfect");
+    gmm_set.absorb_dfabsorb = has(a, "--fe-dfabsorb");
+    // --gmm-cluster-count: ivregress gmm's check that a cluster weight matrix has at
+    // least as many clusters as [exog constant instruments] ("gmm_too_few_clusters").
+    gmm_set.gmm_cluster_count = has(a, "--gmm-cluster-count");
+    // --gmm-cluster-base K: K base levels of factor terms join that count.
+    if (has(a, "--gmm-cluster-base")) gmm_set.gmm_cluster_base = std::stoi(opt(a, "--gmm-cluster-base"));
+    // --hac-lag L --hac-time T [--hac-delta D]: ivregress 2sls vce(hac bartlett L)
+    if (has(a, "--hac-lag")) {
+        gmm_set.hac_lag = std::stoi(opt(a, "--hac-lag"));
+        gmm_set.hac_time = opt(a, "--hac-time");
+        gmm_set.hac_delta = std::stod(opt(a, "--hac-delta", "1"));
+        if (gmm_set.hac_lag < 0 || gmm_set.hac_time.empty() || !(gmm_set.hac_delta > 0) ||
+            ys.size() > 1)
+            throw EngineError("bad_input",
+                              "iv: --hac-lag needs a lag >= 0, --hac-time and a single outcome");
+    }
+    if ((gmm_set.iterate != 0 || gmm_set.ivregress_homo) && (!gmm || ys.size() > 1))
+        throw EngineError("bad_input",
+                          "iv: --gmm-iterate / --gmm-ivregress-homo require --gmm and a single outcome");
+    if (gmm_set.iterate < 0 || !(gmm_set.eps > 0) || !(gmm_set.weps > 0))
+        throw EngineError("bad_input", "iv: --gmm-iterate must be >= 0 and the tolerances > 0");
+    IvGmmScope gmm_scope(gmm_set);
     json out;
     if (ys.size() > 1)
         out = run_iv_multi(kp.data, ys, xs, endogs, insts, split_csv(opt(a, "--fe")), vcov,
@@ -856,7 +926,8 @@ int cmd_liml(const std::vector<std::string>& a) {
     std::string inst = opt(a, "--instruments"), xcsv = opt(a, "--x");
     if (data_missing(data) || y.empty() || endog.empty() || inst.empty()) {
         std::fprintf(stderr, "usage: cobra liml --data f.hbin --y Y --endog D1[,D2] --instruments Z1,Z2 "
-                             "[--x EXOG] [--fuller A] [--small] [--keepif EXPR] [--out f.json]\n");
+                             "[--x EXOG] [--fuller A] [--small] [--weight W --wtype aw|pw|fw|iw] "
+                             "[--keepif EXPR] [--out f.json]\n");
         return 2;
     }
     // e(sample) (ivregress liml): the listwise sample over the --data rows, as `iv` writes it.
@@ -886,7 +957,33 @@ int cmd_liml(const std::vector<std::string>& a) {
         throw EngineError("unsupported", "liml: --vcov cluster takes exactly one --cluster variable");
     const double* clraw = vce == 2 ? require_num(ds, "liml", clname) : nullptr;
     if (clraw) all.push_back(clraw);
+    // --weight W --wtype aw|pw|fw|iw (ivregress liml): a missing or zero weight leaves the
+    // row out (marksample); over the whole column a non-integer fweight is r(401), then a
+    // negative weight r(402) (iweights may be negative; that fit is not implemented).
+    const std::string wvar = opt(a, "--weight"), wtype = opt(a, "--wtype");
+    const double* wraw = nullptr;
+    if (!wvar.empty()) {
+        if (wtype != "aw" && wtype != "pw" && wtype != "fw" && wtype != "iw")
+            throw EngineError("bad_input", "liml: --weight requires --wtype aw|pw|fw|iw");
+        wraw = require_num(ds, "liml", wvar);
+        all.push_back(wraw);
+        bool nonint = false, neg = false;
+        for (int64_t i = 0; i < n_raw; ++i) {
+            const double w = wraw[i];
+            if (std::isnan(w) || w == 0.0) continue;
+            nonint = nonint || (wtype == "fw" && w != std::floor(w));
+            neg = neg || w < 0;
+        }
+        if (nonint) throw EngineError("noninteger_fweight", "may not use noninteger frequency weights");
+        if (neg && wtype != "iw") throw EngineError("bad_input", "negative weights encountered", "r(402)");
+    }
     auto keep = listwise_keep(all, n_raw);
+    if (wraw) {
+        std::vector<int64_t> nz;
+        for (int64_t i : keep)
+            if (wraw[i] != 0.0) nz.push_back(i);
+        keep = std::move(nz);
+    }
     int64_t n = static_cast<int64_t>(keep.size());
     require_sample(n);  // BUG-1269: r(2000) "no observations" / r(2001) for one row
     auto gv = [&](const double* p2) { return gather_rows(p2, keep); };
@@ -896,6 +993,109 @@ int cmd_liml(const std::vector<std::string>& a) {
     for (int c = 0; c + 1 < kx1; ++c) { auto col = gv(Xr[c]); std::copy(col.begin(), col.end(), X1.data() + static_cast<int64_t>(c) * n); }
     for (int64_t i = 0; i < n; ++i) X1[static_cast<int64_t>(kx1 - 1) * n + i] = 1.0;
     for (int c = 0; c < m; ++c) { auto col = gv(Zr[c]); std::copy(col.begin(), col.end(), Z2.data() + static_cast<int64_t>(c) * n); }
+
+    // --inst-collin-check (ivregress liml): the instrument check `iv` runs for 2sls and
+    // gmm (ivregress_checkcollin) -- an excluded instrument collinear with [endog
+    // constant exog] or with an earlier instrument is dropped and reported in
+    // "omitted" ("omitted_among_inst" when collinear among the instruments alone);
+    // fewer instruments left than instrumented variables is "iv_not_identified".
+    // Checked on the columns centred (the constant's span is unchanged), as `iv` does.
+    // First (ivregress_checkcollin's _rmdcoll on depvar, endog, exog, as `iv` does for
+    // 2sls): an exogenous regressor collinear with the instrumented ones, the constant
+    // or an earlier exogenous one is omitted -- an omitted row (b 0, se 0) at its place
+    // and listed in "omitted" -- when the instrumented ones are of full rank. Checked on
+    // the centred columns, the instrumented ones first.
+    const std::vector<std::string> exogs_full = exogs;
+    std::vector<std::string> exog_omitted;
+    if (has(a, "--inst-collin-check") && kx1 > 1) {
+        const int kb = p + kx1 - 1;
+        std::vector<double> B(static_cast<size_t>(n) * static_cast<size_t>(kb));
+        for (int c = 0; c < p; ++c)
+            std::copy(Y.data() + static_cast<int64_t>(c) * n, Y.data() + static_cast<int64_t>(c + 1) * n,
+                      B.data() + static_cast<int64_t>(c) * n);
+        for (int c = 0; c + 1 < kx1; ++c)
+            std::copy(X1.data() + static_cast<int64_t>(c) * n, X1.data() + static_cast<int64_t>(c + 1) * n,
+                      B.data() + static_cast<int64_t>(p + c) * n);
+        for (int j = 0; j < kb; ++j) {
+            double* col = B.data() + static_cast<int64_t>(j) * n;
+            for (int pass = 0; pass < 2; ++pass) {
+                double s = 0;
+                for (int64_t i = 0; i < n; ++i) s += col[i];
+                s /= static_cast<double>(n);
+                for (int64_t i = 0; i < n; ++i) col[i] -= s;
+            }
+        }
+        const std::vector<char> keepB = collinear_keep_mask(B.data(), n, kb);
+        bool endogFull = true;
+        for (int c = 0; c < p; ++c) endogFull = endogFull && keepB[static_cast<size_t>(c)];
+        bool any = false;
+        for (int c = 0; c + 1 < kx1; ++c) any = any || !keepB[static_cast<size_t>(p + c)];
+        if (endogFull && any) {
+            std::vector<double> Xk;
+            std::vector<std::string> ek;
+            for (int c = 0; c + 1 < kx1; ++c) {
+                if (keepB[static_cast<size_t>(p + c)]) {
+                    Xk.insert(Xk.end(), X1.data() + static_cast<int64_t>(c) * n, X1.data() + static_cast<int64_t>(c + 1) * n);
+                    ek.push_back(exogs[static_cast<size_t>(c)]);
+                } else {
+                    exog_omitted.push_back(exogs[static_cast<size_t>(c)]);
+                }
+            }
+            Xk.insert(Xk.end(), static_cast<size_t>(n), 1.0);  // the constant, last
+            X1 = std::move(Xk);
+            exogs = std::move(ek);
+            kx1 = static_cast<int>(exogs.size()) + 1;
+        }
+    }
+    std::vector<std::string> inst_omitted, inst_omitted_among;
+    if (has(a, "--inst-collin-check") && m > 0) {
+        const int ka = p + kx1;  // endog, constant, exog
+        std::vector<double> A(static_cast<size_t>(n) * static_cast<size_t>(ka + m));
+        auto colA = [&](int j) { return A.data() + static_cast<int64_t>(j) * n; };
+        for (int c = 0; c < p; ++c) std::copy(Y.data() + static_cast<int64_t>(c) * n, Y.data() + static_cast<int64_t>(c + 1) * n, colA(c));
+        std::fill(colA(p), colA(p) + n, 1.0);
+        for (int c = 0; c + 1 < kx1; ++c)
+            std::copy(X1.data() + static_cast<int64_t>(c) * n, X1.data() + static_cast<int64_t>(c + 1) * n, colA(p + 1 + c));
+        for (int c = 0; c < m; ++c)
+            std::copy(Z2.data() + static_cast<int64_t>(c) * n, Z2.data() + static_cast<int64_t>(c + 1) * n, colA(ka + c));
+        for (int j = 0; j < ka + m; ++j) {
+            if (j == p) continue;  // the constant itself
+            double* col = colA(j);
+            for (int pass = 0; pass < 2; ++pass) {
+                double s = 0;
+                for (int64_t i = 0; i < n; ++i) s += col[i];
+                s /= static_cast<double>(n);
+                for (int64_t i = 0; i < n; ++i) col[i] -= s;
+            }
+        }
+        const std::vector<char> keepA = collinear_keep_mask(A.data(), n, ka + m);
+        bool aFull = true;
+        for (int j = 0; j < ka; ++j) aFull = aFull && keepA[static_cast<size_t>(j)];
+        int kept = 0;
+        for (int j = 0; j < m; ++j) kept += keepA[static_cast<size_t>(ka + j)] ? 1 : 0;
+        if (aFull && kept < m) {
+            if (kept < p)
+                throw EngineError("iv_not_identified",
+                    "equation not identified; must have at least as many instruments not in the "
+                    "regression as there are instrumented variables");
+            const std::vector<char> keepI = collinear_keep_mask(colA(ka), n, m);
+            std::vector<double> Zk;
+            std::vector<std::string> ik;
+            Zk.reserve(static_cast<size_t>(n) * static_cast<size_t>(kept));
+            for (int j = 0; j < m; ++j) {
+                if (keepA[static_cast<size_t>(ka + j)]) {
+                    Zk.insert(Zk.end(), Z2.data() + static_cast<int64_t>(j) * n, Z2.data() + static_cast<int64_t>(j + 1) * n);
+                    ik.push_back(insts[static_cast<size_t>(j)]);
+                } else {
+                    inst_omitted.push_back(insts[static_cast<size_t>(j)]);
+                    if (!keepI[static_cast<size_t>(j)]) inst_omitted_among.push_back(insts[static_cast<size_t>(j)]);
+                }
+            }
+            Z2 = std::move(Zk);
+            insts = std::move(ik);
+            m = kept;
+        }
+    }
 
     std::vector<int32_t> clcodes;
     int n_clusters = 0;
@@ -909,15 +1109,43 @@ int cmd_liml(const std::vector<std::string>& a) {
         n_clusters = static_cast<int>(u.size());
         if (n_clusters < 2) throw EngineError("unsupported", "liml: --vcov cluster needs at least 2 clusters");
     }
+    // The weights as ivregress uses them: aweights and pweights rescaled to sum to the
+    // row count, frequency and importance weights raw; e(N) the row count, or
+    // int(sum(w) + .5) for fw/iw (ivregress_weights).
+    std::vector<double> wv;
+    double capn = static_cast<double>(n);
+    if (wraw) {
+        wv = gv(wraw);
+        double s = 0;
+        for (double w : wv) s += w;
+        for (double w : wv)
+            if (w < 0)
+                throw EngineError("unsupported", "liml: negative [iweight=] values are not implemented");
+        if (wtype == "aw" || wtype == "pw") {
+            for (double& w : wv) w *= static_cast<double>(n) / s;
+        } else {
+            capn = std::floor(s + 0.5);
+        }
+    }
     LimlResult r = liml_fit(yv, n, Y, p, X1, kx1, Z2, m, small, fuller, -1.0, vce,
-                            clraw ? &clcodes : nullptr, n_clusters);
+                            clraw ? &clcodes : nullptr, n_clusters, wraw ? &wv : nullptr, capn,
+                            wtype == "fw");
     if (!r.ok) { std::fprintf(stderr, "liml: estimation failed (underidentified / singular?).\n"); return 1; }
     std::vector<std::string> names = endogs;
     for (auto& s : exogs) names.push_back(s);
     names.push_back("(intercept)");
     double dof = r.dof_r, tc = (small && dof > 0) ? t_critical(0.05, dof) : 1.959963984540054;
     json coefs = json::array();
+    size_t ex = 0;  // the next exogenous regressor of exogs_full
     for (size_t j = 0; j < names.size(); ++j) {
+        // an omitted exogenous regressor's row comes at its place among the exogenous ones
+        while (j >= static_cast<size_t>(p) && ex < exogs_full.size() &&
+               std::find(exog_omitted.begin(), exog_omitted.end(), exogs_full[ex]) != exog_omitted.end()) {
+            coefs.push_back({{"name", exogs_full[ex]}, {"b", 0.0}, {"se", 0.0}, {"t", 0.0}, {"p", 1.0},
+                             {"ci_lo", 0.0}, {"ci_hi", 0.0}});
+            ++ex;
+        }
+        if (j >= static_cast<size_t>(p) && ex < exogs_full.size() && names[j] == exogs_full[ex]) ++ex;
         double se = r.se[j], t = (se > 0) ? r.beta[j] / se : 0.0;
         double pval = small ? ((se > 0 && dof > 0) ? t_twosided_pvalue(t, dof) : 1.0)
                             : z_twosided_pvalue(t);
@@ -925,8 +1153,11 @@ int cmd_liml(const std::vector<std::string>& a) {
                          {"ci_lo", r.beta[j] - tc * se}, {"ci_hi", r.beta[j] + tc * se}});
     }
     json out = {{"estimator", fuller > 0 ? "fuller" : "liml"}, {"kappa", r.kappa},
-                {"fuller_alpha", fuller}, {"n_obs", r.n}, {"df_r", dof}, {"sigma2", r.sigma2},
+                {"fuller_alpha", fuller}, {"n_obs", wraw ? json(capn) : json(r.n)}, {"df_r", dof},
+                {"sigma2", r.sigma2},
                 {"small", small}, {"coefs", coefs}};
+    // fw/iw: e(N) is the weight sum; the rows kept (e(sample)) ride as n_rows, as `iv`'s.
+    if (wraw && (wtype == "fw" || wtype == "iw")) out["n_rows"] = n;
     if (vce == 1) out["vcov_type"] = "hc1";
     if (vce == 2) {
         out["vcov_type"] = "cluster(" + clname + ")";
@@ -934,27 +1165,40 @@ int cmd_liml(const std::vector<std::string>& a) {
     }
     // --emit-v (BUG-1196): the fit's full covariance, in the coefficients' order.
     if (has(a, "--emit-v")) add_e_v(out, names, r.vcov);
+    // ivregress liml's e(V_modelbased) after vce(robust) / vce(cluster): the unscaled
+    // k-class bread, in e_V's shape (bank 9b0d511c, ed138da9).
+    if (has(a, "--emit-v") && vce != 0 && r.bread.size() == r.vcov.size()) {
+        json tmp;
+        add_e_v(tmp, names, r.bread);
+        out["e_Vmb"] = std::move(tmp["e_V"]);
+    }
     // ivregress liml's e(rmse) = sqrt(RSS/N) (the asymptotic scale, as `iv` sends it),
     // the depvar's centred TSS, e(rank) and the Wald chi2 of the slopes on the fit's V
     // (every coefficient but the constant; `iv`'s keys, so PIET posts them alike).
     // New keys only: the existing ones are unchanged.
     {
+        // (weighted: the weights as the fit used them, rss and tss summed with them)
         const int K = static_cast<int>(names.size());
-        double rss = 0, sum = 0;
+        double rss = 0, sum = 0, sumw = 0;
         for (int64_t i = 0; i < n; ++i) {
             double fit = 0;
             for (int c = 0; c < p; ++c) fit += r.beta[static_cast<size_t>(c)] * Y[static_cast<int64_t>(c) * n + i];
             for (int c = 0; c < kx1; ++c) fit += r.beta[static_cast<size_t>(p + c)] * X1[static_cast<int64_t>(c) * n + i];
             const double e = yv[static_cast<size_t>(i)] - fit;
-            rss += e * e;
-            sum += yv[static_cast<size_t>(i)];
+            const double w = wraw ? wv[static_cast<size_t>(i)] : 1.0;
+            rss += wraw ? w * e * e : e * e;
+            sum += wraw ? w * yv[static_cast<size_t>(i)] : yv[static_cast<size_t>(i)];
+            sumw += w;
         }
-        const double ybar = sum / static_cast<double>(n);
+        const double ybar = wraw ? sum / sumw : sum / static_cast<double>(n);
         double tss = 0;
-        for (int64_t i = 0; i < n; ++i) tss += (yv[static_cast<size_t>(i)] - ybar) * (yv[static_cast<size_t>(i)] - ybar);
+        for (int64_t i = 0; i < n; ++i) {
+            const double d = yv[static_cast<size_t>(i)] - ybar;
+            tss += wraw ? wv[static_cast<size_t>(i)] * d * d : d * d;
+        }
         out["depvar"] = y;
         out["k_vars"] = K;
-        out["rmse"] = std::sqrt(rss / static_cast<double>(n));
+        out["rmse"] = std::sqrt(rss / capn);
         out["tss_centred"] = tss;
         // Wald chi2 = b_s' V_s^-1 b_s over the K-1 slopes (Gauss-Jordan on V_s).
         const int q = K - 1;
@@ -995,6 +1239,12 @@ int cmd_liml(const std::vector<std::string>& a) {
         rows.loaded = &ds;
         emit_esample(esreq, "liml", src_data, keepif, false, rows, out);
     }
+    if (!inst_omitted.empty() || !exog_omitted.empty()) {
+        std::vector<std::string> om = exog_omitted;
+        om.insert(om.end(), inst_omitted.begin(), inst_omitted.end());
+        out["omitted"] = om;
+    }
+    if (!inst_omitted_among.empty()) out["omitted_among_inst"] = inst_omitted_among;
     emit(out, opt(a, "--out"));
     return 0;
 }

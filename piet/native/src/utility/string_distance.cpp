@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/scratch_columns.h"  // strdist's if/in sample mask
 #include "piet/datastore.h"
 #include "piet/eval/errors.h"
 #include "piet/eval/tokenizer.h"
@@ -70,8 +71,29 @@ using namespace utility_detail;
 // gen() creates a variable called `strdist` -- measured (`ds` afterwards reports
 // `a b strdist`), not assumed. The two-literal form is the exception: with no
 // gen() it DISPLAYS the number and returns r(d), creating nothing.
-long long levenshteinBytes(const std::string& a, const std::string& b, long long maxdist,
-                           bool* exceeded) {
+//
+// ustrdist (the same package's Stata 14+ command) runs the identical algorithm
+// over CHARACTERS: each UTF-8 character is one unit (its bytes mapped to one
+// number, so two characters are equal exactly when their bytes are).
+std::vector<std::string> strdistUnits(const std::string& s, bool unicode) {
+  std::vector<std::string> out;
+  for (size_t i = 0; i < s.size();) {
+    size_t len = 1;
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (unicode) {
+      if (c >= 0xF0) len = 4;
+      else if (c >= 0xE0) len = 3;
+      else if (c >= 0xC0) len = 2;
+      if (i + len > s.size()) len = s.size() - i;
+    }
+    out.push_back(s.substr(i, len));
+    i += len;
+  }
+  return out;
+}
+
+long long levenshteinUnits(const std::vector<std::string>& a, const std::vector<std::string>& b,
+                           long long maxdist, bool* exceeded) {
   *exceeded = false;
   if (a == b) return 0;
   const long long la = static_cast<long long>(a.size());
@@ -112,6 +134,11 @@ long long levenshteinBytes(const std::string& a, const std::string& b, long long
     return 0;
   }
   return d;
+}
+
+long long levenshteinBytes(const std::string& a, const std::string& b, long long maxdist,
+                           bool* exceeded, bool unicode = false) {
+  return levenshteinUnits(strdistUnits(a, unicode), strdistUnits(b, unicode), maxdist, exceeded);
 }
 
 // A strdist argument is a LITERAL when the user quoted it, and a variable name
@@ -155,7 +182,38 @@ ojson runStrdist(const eval::ParsedCommand& parsed, SessionState& session) {
   if (parsed.varlist.empty())
     return utilSyntax("strdist: syntax is `strdist {var|\"literal\"} [{var|\"literal\"}] "
                       "[, generate(name) maxdist(#)]'");
-  if (parsed.varlist.size() > 2) return utilErrorRc("too many variables specified", 103);
+  const bool unicode = strutil::lower(parsed.cmd) == "ustrdist";
+  // The ado reads its two arguments with gettoken's quote rule: a quoted
+  // literal is ONE argument however many blanks it holds (vs-stata bank
+  // 8b88d5726b7a7d93 `strdist make "AMC Pacer"`). The tokenizer split it at the
+  // blank; the pieces are joined again from the line as typed.
+  std::vector<std::string> args;
+  {
+    size_t cursor = 0;
+    const std::string& raw = parsed.raw;
+    for (size_t k = 0; k < parsed.varlist.size(); ++k) {
+      const std::string& t = parsed.varlist[k];
+      if (t.size() >= 1 && t.front() == '"' && (t.size() == 1 || t.back() != '"')) {
+        const size_t open = raw.find('"', cursor);
+        const size_t close = open == std::string::npos ? std::string::npos : raw.find('"', open + 1);
+        if (open != std::string::npos && close != std::string::npos) {
+          args.push_back(raw.substr(open, close - open + 1));
+          cursor = close + 1;
+          // skip the remaining pieces of this literal
+          while (k + 1 < parsed.varlist.size() &&
+                 !(parsed.varlist[k].size() > 1 && parsed.varlist[k].back() == '"'))
+            ++k;
+          continue;
+        }
+      }
+      if (t.size() >= 2 && t.front() == '"' && t.back() == '"') {
+        const size_t open = raw.find(t, cursor);
+        if (open != std::string::npos) cursor = open + t.size();
+      }
+      args.push_back(t);
+    }
+  }
+  if (args.size() > 2) return utilErrorRc("too many variables specified", 103);
 
   long long maxdist = -1;
   if (auto mv = optStr(parsed.opts, "maxdist")) {
@@ -173,18 +231,18 @@ ojson runStrdist(const eval::ParsedCommand& parsed, SessionState& session) {
   if (maxdist < 1) maxdist = 0;  // 0 and -1 both mean "no limit" downstream
 
   std::string lit1, lit2;
-  const bool isLit1 = isQuotedLiteral(parsed.varlist[0], &lit1);
+  const bool isLit1 = isQuotedLiteral(args[0], &lit1);
   // A single argument behaves as `<arg> ""`: the ado leaves `second` empty and
   // the match string defaults to "".
-  const bool oneArg = parsed.varlist.size() == 1;
-  const bool isLit2 = !oneArg && isQuotedLiteral(parsed.varlist[1], &lit2);
+  const bool oneArg = args.size() == 1;
+  const bool isLit2 = !oneArg && isQuotedLiteral(args[1], &lit2);
   if (oneArg) lit2.clear();
   const std::string genName = optStr(parsed.opts, "generate").value_or(std::string());
 
   // ---- both literals: one number, displayed, r(d). --------------------
   if (isLit1 && (isLit2 || oneArg)) {
     bool exceeded = false;
-    const long long d = levenshteinBytes(lit1, lit2, maxdist, &exceeded);
+    const long long d = levenshteinBytes(lit1, lit2, maxdist, &exceeded, unicode);
     if (genName.empty()) {
       blocks.push_back(displayBlock(exceeded ? std::string(".") : std::to_string(d)));
       session.eval.rValues.set("d", exceeded ? std::numeric_limits<double>::quiet_NaN()
@@ -223,25 +281,25 @@ ojson runStrdist(const eval::ParsedCommand& parsed, SessionState& session) {
   };
   std::vector<std::string> left, right;
   if (oneArg) {
-    auto col = columnOf(parsed.varlist[0]);
-    if (!col) return utilErrorRc("variable " + parsed.varlist[0] + " not found", 111);
+    auto col = columnOf(args[0]);
+    if (!col) return utilErrorRc("variable " + args[0] + " not found", 111);
     left = *col;
     right.assign(left.size(), std::string());
   } else if (isLit1) {
-    auto col = columnOf(parsed.varlist[1]);
-    if (!col) return utilErrorRc("variable " + parsed.varlist[1] + " not found", 111);
+    auto col = columnOf(args[1]);
+    if (!col) return utilErrorRc("variable " + args[1] + " not found", 111);
     right = *col;
     left.assign(right.size(), lit1);
   } else if (isLit2) {
-    auto col = columnOf(parsed.varlist[0]);
-    if (!col) return utilErrorRc("variable " + parsed.varlist[0] + " not found", 111);
+    auto col = columnOf(args[0]);
+    if (!col) return utilErrorRc("variable " + args[0] + " not found", 111);
     left = *col;
     right.assign(left.size(), lit2);
   } else {
-    auto c1 = columnOf(parsed.varlist[0]);
-    if (!c1) return utilErrorRc("variable " + parsed.varlist[0] + " not found", 111);
-    auto c2 = columnOf(parsed.varlist[1]);
-    if (!c2) return utilErrorRc("variable " + parsed.varlist[1] + " not found", 111);
+    auto c1 = columnOf(args[0]);
+    if (!c1) return utilErrorRc("variable " + args[0] + " not found", 111);
+    auto c2 = columnOf(args[1]);
+    if (!c2) return utilErrorRc("variable " + args[1] + " not found", 111);
     left = *c1;
     right = *c2;
   }
@@ -250,21 +308,34 @@ ojson runStrdist(const eval::ParsedCommand& parsed, SessionState& session) {
     return utilErrorRc("numeric variables not allowed in varlist;\n" + *numericVar +
                            " is a numeric variable",
                        109);
-  // `if`/`in` are NOT accepted, and the registry row says so rather than this
-  // handler silently ignoring them. The package marks rows out with a `touse`
-  // and writes only into it, so an excluded row keeps a missing -- a real
-  // behaviour that needs a real mask, and `applyIfAndInFilter` hands back a
-  // FILTERED FRAME rather than a mask, which would drop the excluded rows
-  // instead of blanking them. Accepting the qualifier and answering the wrong
-  // shape is worse than refusing it; the twelve-paper corpus uses neither.
+  // [if] [in]: the package marks rows out with a `touse` and writes only into
+  // it, so an excluded row keeps a missing (vs-stata bank 90f3b618ba259561
+  // `strdist make make2 in 1/10`). The mask is a scratch column the qualifier
+  // evaluator fills, one value per row.
+  std::vector<double> inSample;
+  if ((parsed.ifExpr.has_value() && !parsed.ifExpr->empty()) ||
+      (parsed.inRange.has_value() && !parsed.inRange->empty())) {
+    std::string qualifier;
+    if (parsed.ifExpr.has_value() && !parsed.ifExpr->empty()) qualifier += " if " + *parsed.ifExpr;
+    if (parsed.inRange.has_value() && !parsed.inRange->empty()) qualifier += " in " + *parsed.inRange;
+    ScratchColumns scratch(session);
+    std::string col;
+    if (auto failed = scratch.add("1", qualifier, &col)) return *failed;
+    inSample = scratch.values(col);
+    ds = session.datastore();
+    if (ds == nullptr) return ojson(eval::noDataLoaded());
+  }
   std::vector<std::string> cells(left.size());
   for (size_t i = 0; i < left.size(); ++i) {
+    if (!inSample.empty() && std::isnan(inSample[i])) continue;
     bool exceeded = false;
-    const long long d = levenshteinBytes(left[i], right[i], maxdist, &exceeded);
+    const long long d = levenshteinBytes(left[i], right[i], maxdist, &exceeded, unicode);
     if (!exceeded) cells[i] = std::to_string(d);
   }
   std::string outPath;
-  if (auto err = writeColumn(session, ds->path(), target, cells, "f64", true, &outPath))
+  // (the head as it now is: the qualifier's scratch column has come and gone)
+  const std::string basePath = inSample.empty() ? ds->path() : session.datastore()->path();
+  if (auto err = writeColumn(session, basePath, target, cells, "f64", true, &outPath))
     return *err;
   session.load(outPath);
   // The ado ends `return scalar d = r(d)` on every path; the variable path's

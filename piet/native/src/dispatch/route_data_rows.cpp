@@ -10,6 +10,7 @@
 #include "piet/handlers/data_values.h"
 #include "piet/handlers/gtools_aliases.h"
 #include "piet/handlers/observations.h"
+#include "piet/inrange_filter.h"  // parseInRangeBounds: `sort ... in a/b`
 #include "piet/handlers/session_commands.h"
 #include "piet/handlers/time_panel.h"
 #include "piet/handlers/variables.h"
@@ -292,12 +293,6 @@ bool route_data_rows(std::string& cmd,
                                               std::nullopt, std::nullopt, "r(101)")));
       return true;
     }
-    if (parsed.inRange.has_value()) {
-      blocks.push_back(ojson(eval::unsupportedOption(
-          "in " + *parsed.inRange,
-          "`sort` does not support the `in` row-range qualifier in this engine.")));
-      return true;
-    }
     if (auto err = eval::rejectUnknownOptions(parsed.opts, kVocabSort.known, kVocabSort.unimplemented)) {
       blocks.push_back(ojson(*err));
       return true;
@@ -307,6 +302,50 @@ bool route_data_rows(std::string& cmd,
       std::vector<std::string> sortKeys = parsed.varlist;
       if (auto err = handlers::resolveByKeyNames(session, sortKeys)) {
         blocks.push_back(*err);
+        return true;
+      }
+      // `sort keys in a/b` orders observations a..b among themselves and leaves
+      // the others where they are; the data are then sorted by nothing (vs-stata
+      // bank c492bd60087cd3c0 `sort price in 1/20`, checked row by row against
+      // Stata's saved data). Done as a sort on (block, keys) with a scratch
+      // block number: a for the range, the row number elsewhere.
+      if (parsed.inRange.has_value() && !parsed.inRange->empty()) {
+        Datastore* sds = session.hasData() ? session.datastore() : nullptr;
+        if (sds == nullptr) {
+          blocks.push_back(ojson(eval::noDataLoaded()));
+          return true;
+        }
+        const handlers::InRangeBounds bnd = handlers::parseInRangeBounds(*parsed.inRange, sds->nRows());
+        if (!bnd.ok) {
+          blocks.push_back(ojson(eval::errorBlock(
+              "syntax_error", bnd.refusal.empty() ? "invalid in range" : bnd.refusal, std::nullopt,
+              std::nullopt, std::nullopt, "r(198)")));
+          return true;
+        }
+        const std::string blockVar = "__piet_sort_in_block";
+        ojson made = dispatch("quietly generate double " + blockVar + " = cond(inrange(_n," +
+                                  std::to_string(bnd.a) + "," + std::to_string(bnd.b) + ")," +
+                                  std::to_string(bnd.a) + ",_n)",
+                              session);
+        for (const auto& b : made)
+          if (b.is_object() && b.value("type", std::string()) == "error") {
+            blocks.push_back(b);
+            return true;
+          }
+        std::vector<std::string> keys = {blockVar};
+        keys.insert(keys.end(), sortKeys.begin(), sortKeys.end());
+        ojson sorted = ojson(handlers::runSort(keys, session));
+        SessionState::TempDropScope quietDrop(session);
+        ojson dropped = ojson(handlers::runDrop({blockVar}, session));
+        if (sorted.is_object() && sorted.value("type", std::string()) == "error") {
+          blocks.push_back(sorted);
+          return true;
+        }
+        if (dropped.is_object() && dropped.value("type", std::string()) == "error") {
+          blocks.push_back(dropped);
+          return true;
+        }
+        blocks.push_back(dropped);
         return true;
       }
       blocks.push_back(ojson(handlers::runSort(sortKeys, session)));
@@ -455,6 +494,18 @@ bool route_data_rows(std::string& cmd,
   }
 
 
+  if (cmd == "glevelsof") {
+    // Only a glevelsof line with gen(), unsorted or matasave keeps its name this far.
+    ojson r = handlers::runGlevelsofExtras(parsed, session);
+    if (r.is_array()) {
+      for (auto& b : r) blocks.push_back(std::move(b));
+    } else {
+      blocks.push_back(std::move(r));
+    }
+    return true;
+  }
+
+
   if (cmd == "collapse") {
     const int64_t collapseNBefore = rowsBeforeForRN(session);
     // Step-1 D3: `parsed.weightVar` only survives the tokenizer's guard
@@ -476,8 +527,19 @@ bool route_data_rows(std::string& cmd,
     static const std::unordered_set<std::string> kFcollapseArmOpts = {
         "by", "cw", "fast", "nocompress", "compress", "append", "smart", "verbose"};
     // gcollapse's labelformat() labels the results (runCollapse reads it).
-    static const std::unordered_set<std::string> kGcollapseArmOpts = {"by", "cw", "fast",
-                                                                      "verbose", "labelformat"};
+    // `double` stores the results as double (runCollapse; gtools_collapse.cpp serves the rest).
+    static const std::unordered_set<std::string> kGcollapseArmOpts = {
+        "by", "cw", "fast", "verbose", "labelformat", "double"};
+    if ((collapseFlavor == "gcollapse" || collapseFlavor == "fcollapse") &&
+        handlers::gtoolsCollapseNeedsExtras(parsed, collapseFlavor)) {
+      ojson r = handlers::runGtoolsCollapse(parsed, session, collapseFlavor);
+      if (r.is_array()) {
+        for (auto& b : r) blocks.push_back(std::move(b));
+      } else {
+        blocks.push_back(std::move(r));
+      }
+      return true;
+    }
     const std::unordered_set<std::string>& collapseArmOpts =
         collapseFlavor == "fcollapse"   ? kFcollapseArmOpts
         : collapseFlavor == "gcollapse" ? kGcollapseArmOpts
@@ -577,6 +639,15 @@ bool route_data_rows(std::string& cmd,
                                               std::nullopt, std::nullopt, std::string("r(2000)"))));
       return true;
     }
+    // fcollapse's append recasts a result variable that exists with another type, and recast
+    // leaves r(N), the values it changed: 0 (vs-stata bank 7a67f6a02f0348e8).
+    std::map<std::string, std::string> typesBeforeAppend;
+    bool fcollapseAppend = false;
+    for (const auto& kv : parsed.opts) fcollapseAppend = fcollapseAppend || kv.first == "append";
+    fcollapseAppend = fcollapseAppend && cmdTyped == "fcollapse";
+    if (fcollapseAppend && session.datastore() != nullptr)
+      for (const auto& n : session.datastore()->names())
+        typesBeforeAppend[n] = storage::resolveReplaceType(session, n);
     ojson collapseBlk = ojson(handlers::runCollapse(parsed.raw, parsed.ifExpr, session,
                                                     parsed.opts, parsed.weightVar,
                                                     parsed.inRange, collapseFlavor,
@@ -591,6 +662,14 @@ bool route_data_rows(std::string& cmd,
         session.eval.rValues.set("minJ", collapseBlk.value("gtools_minJ", 0.0));
         session.eval.rValues.set("maxJ", collapseBlk.value("gtools_maxJ", 0.0));
       }
+    }
+    if (fcollapseAppend && collapseBlk.value("type", std::string()) != "error") {
+      bool recast = false;
+      for (const auto& [n, t] : typesBeforeAppend)
+        if (session.datastore() != nullptr && session.datastore()->has(n) &&
+            storage::resolveReplaceType(session, n) != t)
+          recast = true;
+      if (recast) session.eval.rValues.set("N", 0.0);
     }
     // fcollapse.ado builds a helper variable when the run is restricted (if, in, a weight, cw)
     // and drops it at the end: r(k_drop) is 1 then (vs-stata bank).
@@ -1350,6 +1429,24 @@ bool route_data_rows(std::string& cmd,
     std::string raw = joinVarlist(parsed.varlist);
     size_t eqPos = raw.find('=');
     if (eqPos == std::string::npos) {
+      // With no `=` mkspline.ado reads the line as its `newvar # newvar # ...`
+      // form and confirms each # as a number first: a word there is r(7) "'w'
+      // found where number expected" (vs-stata bank 8a3d5657177f4a9e `mkspline ,
+      // zzabbrprobe`).
+      {
+        std::istringstream words(parsed.raw);
+        std::string w, first, second;
+        words >> w;  // the command word
+        words >> first >> second;
+        double num = 0;
+        if (!second.empty() &&
+            !handlers::dataset_shape_detail::parseStrictDouble(second, &num)) {
+          blocks.push_back(ojson(eval::errorBlock("syntax_error",
+                                                  "'" + second + "' found where number expected",
+                                                  std::nullopt, std::nullopt, std::nullopt, "r(7)")));
+          return true;
+        }
+      }
       blocks.push_back(ojson(eval::engineError(
           "syntax_error: `mkspline` requires `stub = varname`", "syntax_error")));
       return true;
@@ -1358,6 +1455,13 @@ bool route_data_rows(std::string& cmd,
     std::string srcVar = trimWs(raw.substr(eqPos + 1));
     if (stub.find_first_of(" \t") != std::string::npos) {
       // the linear forms: the if/in sample is read here, the spline built by the handler
+      if (parsed.weightType.has_value()) {
+        blocks.push_back(ojson(eval::unsupportedOption(
+            "[" + *parsed.weightType + "=" + parsed.weightVar.value_or("") + "]",
+            "a frequency weight on mkspline's linear forms is not implemented in this version of "
+            "PIET (the cubic form takes it).")));
+        return true;
+      }
       std::vector<char> inSample;
       if (auto err = handlers::dataset_shape_detail::ifInMask(session, parsed, &inSample)) {
         blocks.push_back(*err);
@@ -1366,16 +1470,11 @@ bool route_data_rows(std::string& cmd,
       pushEnvResult(blocks, handlers::runMksplineSegments(session, stub, srcVar, parsed.opts, inSample));
       return true;
     }
-    // The cubic form computes over every observation (see runMkspline), so an `in` range
-    // is refused by name rather than read and dropped, as its `if` is.
-    if (parsed.inRange.has_value() && !parsed.inRange->empty()) {
-      blocks.push_back(ojson(eval::unsupportedOption(
-          "in " + *parsed.inRange,
-          "`mkspline, cubic` computes over every observation. Restrict first (`preserve` + "
-          "`keep in ...`), then run mkspline.")));
-      return true;
-    }
-    pushEnvResult(blocks, handlers::runMkspline(stub, srcVar, parsed.opts, parsed.ifExpr, session));
+    // The cubic form reads its [if] [in] [fweight=] sample itself (runMkspline).
+    std::optional<std::string> fwVar;
+    if (parsed.weightType.has_value() && parsed.weightVar.has_value()) fwVar = parsed.weightVar;
+    pushEnvResult(blocks, handlers::runMkspline(stub, srcVar, parsed.opts, parsed.ifExpr, session,
+                                                parsed.inRange, fwVar));
     return true;
   }
 
@@ -1439,8 +1538,22 @@ bool route_data_rows(std::string& cmd,
                                                    parsed.opts, parsed.ifExpr, parsed.inRange,
                                                    xtWeight, session, parsed.weightType,
                                                    lower(cmdTyped) == "xtile")));
-    if (lower(cmdTyped) == "gquantiles" && blocks.back().is_object()) {
+    // fasterxtile is gtools' wrapper of the same gquantiles line (vs-stata bank 9b4d222a778b7318).
+    if ((lower(cmdTyped) == "gquantiles" || lower(cmdTyped) == "fasterxtile") &&
+        blocks.back().is_object()) {
       if (blocks.back().value("type", std::string()) != "error") {
+        // gquantiles labels no result (xtile's "# quantiles of exp" is xtile's own;
+        // vs-stata bank 33106818a37a88dc, 9b4d222a778b7318 after-datasets).
+        {
+          std::istringstream nw(trimWs(raw.substr(0, eqPos)));
+          std::string w, last;
+          while (nw >> w) last = w;
+          if (!last.empty() && session.datastore() != nullptr && session.datastore()->has(last)) {
+            const eval::OrderedFloatDict rKeep = session.eval.rValues;
+            (void)dispatch("quietly label variable " + last + " \"\"", session);
+            session.eval.rValues = rKeep;
+          }
+        }
         handlers::gquantilesPublishXtile(parsed, session, trimWs(expText));
       } else {
         // gquantiles reads `newvar = exp` itself: an expression it cannot evaluate (a name

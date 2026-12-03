@@ -142,8 +142,17 @@ static double wald_slopes(const IvmlResult& r, const std::vector<double>& V, int
     return w;
 }
 
+static void separated_outcome_block();
+
 int test_ivml_main() {
     std::printf("test_ivml:\n");
+    // Inline data: runs whether or not the fixture below is present, and a failure here
+    // is reported before a missing fixture's SKIP (exit 77) could hide it.
+    separated_outcome_block();
+    if (fail) {
+        std::printf("test_ivml: FAIL\n");
+        return fail;
+    }
     const std::string path = wave_fixture();
     DtaResult dr;
     try {
@@ -337,4 +346,52 @@ int test_ivml_main() {
 
     std::printf("test_ivml: %s\n", fail ? "FAIL" : "OK");
     return fail;
+}
+
+// ---- A separated outcome: the likelihood has no maximum ----------------
+// auto.dta, rep78 == 5 (vs-stata bank 2eb95e73, its last group): `ivprobit foreign
+// mpg (weight = length displacement)`. foreign is separated by (mpg, weight), the
+// log likelihood climbs to the reduced form's maximum from below, and -H turns
+// numerically singular. Stata calls all 301 iterates non-concave and ends at its
+// iteration limit (e(converged) 0, e(ic) 300, e(ll) -63.31335816561885, e(rank) 5:
+// the probit block and athrho dropped). Without the rank certificate on the stop
+// rule, a Cholesky test passing on rounding noise ends this fit "converged" at
+// iteration 14 -- this block goes RED then. Its data are inline, so it runs first,
+// whether or not wave_fixture.dta is present.
+static void separated_outcome_block() {
+    {
+        const double foreign[] = {0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        const double mpg[] = {30, 34, 17, 35, 25, 35, 18, 31, 18, 41, 17};
+        const double weight[] = {2120, 1800, 2830, 2020, 2240, 2050, 2410, 2200, 2670, 2040, 3170};
+        const double length[] = {163, 157, 189, 165, 172, 164, 174, 165, 175, 155, 193};
+        const double displ[] = {98, 86, 131, 85, 107, 97, 134, 97, 134, 90, 163};
+        const int64_t n = 11;
+        std::vector<double> Xs, Xw;
+        Xs.insert(Xs.end(), weight, weight + n);
+        Xs.insert(Xs.end(), mpg, mpg + n);
+        Xs.insert(Xs.end(), static_cast<size_t>(n), 1.0);
+        Xw.insert(Xw.end(), mpg, mpg + n);
+        Xw.insert(Xw.end(), length, length + n);
+        Xw.insert(Xw.end(), displ, displ + n);
+        Xw.insert(Xw.end(), static_cast<size_t>(n), 1.0);
+        const IvmlResult r = ivprobit_fit(Xs.data(), Xw.data(), n, 3, 4, foreign, weight, 300);
+        std::printf("  separated rep78==5: ok=%d converged=%d concave=%d iters=%d ll=%.17g\n", r.ok, r.converged,
+                    r.concave, r.iters, r.ll);
+        if (!r.ok || r.converged || r.concave || r.iters != 300) {
+            std::printf("    <<FAIL separated rep78==5: want ok, not converged, not concave, 300 iterations\n");
+            fail = 1;
+        }
+        chk_abs("separated e(ll)", r.ll, -63.31335816561885, 1e-12);
+        if (r.ok) {
+            int dropped = 0;
+            for (int p = 0; p < r.np; ++p) dropped += r.vcov[static_cast<size_t>(p) * r.np + p] == 0.0;
+            const bool probit_block_dropped = r.vcov[0] == 0.0 && r.se[1] == 0.0 && r.se[2] == 0.0 &&
+                                              r.se_athrho == 0.0;
+            std::printf("  separated rep78==5: %d of %d parameters dropped\n", dropped, r.np);
+            if (dropped != 4 || !probit_block_dropped) {
+                std::printf("    <<FAIL separated rep78==5: want delta and athrho dropped (e(rank) 5 of 9)\n");
+                fail = 1;
+            }
+        }
+    }
 }

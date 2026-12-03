@@ -535,6 +535,7 @@ ojson runXtreg(const eval::ParsedCommand& parsed, SessionState& session) {
                                 "unsupported_option");
     }
     ojson block = cobraToEstimationM4(raw, "xtreg", &session);
+    if (built.level != 95.0) block["level"] = built.level;
     aliasPanelR2M4(raw);
     // e(N_g), e(Tbar) (the mean panel size), e(Tcon), e(rank) (cached reply only).
     if (raw.is_object()) {
@@ -717,6 +718,7 @@ ojson runXtreg(const eval::ParsedCommand& parsed, SessionState& session) {
       if (raw["dof_resid"].get<double>() == dofWithin) raw["sigma_e"] = raw["rmse"];
     }
     ojson block = cobraToEstimationM4(raw, "feols", &session);
+    if (built.level != 95.0) block["level"] = built.level;
     // The fixed-effects table has no likelihood row. Keep these in e() for
     // postestimation, as Stata does.
     block.erase("ll");

@@ -526,7 +526,9 @@ void testFuzzCampaignBugfixes() {
 
     // `nolabel` and `orphans` are implemented since the vs-stata bank round
     // (save nolabel / orphans cells); `all` (e(sample) written into the file) is
-    // the suboption that is still a named reject, so it carries this leg.
+    // a named reject while an estimation sample is in memory, so it carries this
+    // leg after a fit (without one `all` changes nothing: bank 3c7c796016ab589e).
+    runCmd(session, "regress beertax spirits");
     auto jBad = runCmd(session, "save f.hbin, all replace");
     auto errBad = firstBlockOfType(jBad, "error");
     check(errBad.value("code", std::string()) == "unsupported_option",

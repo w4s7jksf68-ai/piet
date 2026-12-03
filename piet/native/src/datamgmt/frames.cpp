@@ -34,7 +34,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <optional>
@@ -52,6 +54,9 @@
 #include "piet/eval/macros.h"
 #include "piet/session_state.h"
 #include "piet/scratch_seq.h"
+#include "piet/cclass.h"       // settingCValue: c(dtascomplevel) for frames save
+#include "piet/user_paths.h"   // resolveUserPath: frames save/use FILE
+#include "fileio/zip_io.h"     // the .dtas container (frames save/use)
 
 namespace piet {
 namespace handlers {
@@ -172,6 +177,35 @@ ojson rcError(const std::string& message, int rc) {
   return ojson(eval::errorBlock(rc == 198 ? "syntax_error" : "engine_error", message,
                                 std::nullopt, std::nullopt, std::nullopt,
                                 "r(" + std::to_string(rc) + ")"));
+}
+
+// A list of frame names as the frameset messages write it: `f2`, `f2 and g1`,
+// `a, b, and c`, after "Frame" or "Frames" by its length.
+std::string frameNameList(const std::vector<std::string>& names) {
+  std::string out = names.size() > 1 ? "Frames " : "Frame ";
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (i > 0) out += names.size() == 2 ? " " : ", ";
+    if (names.size() >= 2 && i + 1 == names.size()) out += "and ";
+    out += names[i];
+  }
+  return out;
+}
+
+// The names listed more than once, each once, in the order of their repeats.
+std::vector<std::string> repeatedNames(const std::vector<std::string>& names) {
+  std::set<std::string> seen;
+  std::vector<std::string> dups;
+  for (const auto& n : names)
+    if (!seen.insert(n).second && std::find(dups.begin(), dups.end(), n) == dups.end())
+      dups.push_back(n);
+  return dups;
+}
+
+ojson framesDupError(const std::vector<std::string>& dups) {
+  return rcError("option frames() contains duplicates\n" + frameNameList(dups) +
+                     (dups.size() > 1 ? " are" : " is") +
+                     " listed more than once in option frames().",
+                 198);
 }
 
 bool isErrorBlock(const ojson& b) {
@@ -576,8 +610,9 @@ ojson runFramePwf(SessionState& session) {
 // frame dir: one line per frame, alphabetically -- "* " marks a frame with
 // unsaved changes -- and r(frames), r(changed) (StataBE 19.5 bank:
 // `  default  74 x 12; 1978 automobile data` / `  f2       0 x 0`).
-ojson runFrameDir(SessionState& session) {
-  const std::vector<std::string> names = allFrameNames(session);
+// The listing of `names` (every frame for `frames dir`, the loaded ones after
+// `frames use`).
+static ojson frameDirListing(SessionState& session, const std::vector<std::string>& names) {
   size_t w = 0;
   for (const auto& n : names) w = std::max(w, n.size());
   std::string text, framesList, changedList;
@@ -623,6 +658,10 @@ ojson runFrameDir(SessionState& session) {
   session.eval.rStrings.set("changed", changedList);
   eval::declareRPosted(session.eval, "frame dir", {"frames", "changed"});
   return displayText(text);
+}
+
+ojson runFrameDir(SessionState& session) {
+  return frameDirListing(session, allFrameNames(session));
 }
 
 // ---------------------------------------------------------------------------
@@ -1305,6 +1344,343 @@ nlohmann::ordered_json runFramesReset(SessionState& session) {
     session.mintedTempvars.clear();
   }
   return lastError;
+}
+
+// ---------------------------------------------------------------------------
+// frames save FILE, frames(LIST) [replace complevel(#)] / frames use FILE
+// [, frames(LIST) clear replace]
+//
+// A frameset file (.dtas, [D] frames save) is a ZIP archive holding a text
+// `.frameinfo` ("*! VERSION 1", "*! COMPLEVEL #", then one line per frame:
+// its name, its member's base name `NAME~0000` (a count from 0 in save
+// order) and the member's .dta release) and, per frame, NAME~####.dta (the
+// frame saved as a .dta) and NAME~####.hdr (the same dataset saved header
+// only: the .dta without its data and strL sections, the map's data and
+// strL offsets 0, which `frames describe using` reads). The archive's
+// members are deflated at c(dtascomplevel) unless complevel() says otherwise.
+namespace {
+
+std::optional<std::string> readWholeFile(const std::string& path) {
+  std::ifstream in(cecon::to_native_path(path), std::ios::binary);
+  if (!in) return std::nullopt;
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+bool writeWholeFile(const std::string& path, const std::string& bytes) {
+  std::ofstream out(cecon::to_native_path(path), std::ios::binary | std::ios::trunc);
+  if (!out) return false;
+  out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  return static_cast<bool>(out);
+}
+
+// FILE as frames save/use take it: no extension gets .dtas, a .dta is refused.
+std::optional<ojson> dtasFileName(std::string& name) {
+  if (name.size() >= 2 && name.front() == '"' && name.back() == '"')
+    name = name.substr(1, name.size() - 2);
+  const std::string ext = std::filesystem::path(name).extension().string();
+  if (ext == ".dta")
+    return rcError("filename " + name + " not allowed\nFrames are usually saved with a .dtas "
+                   "file extension. A file extension of .dta is not allowed.",
+                   198);
+  if (ext.empty()) name += ".dtas";
+  return std::nullopt;
+}
+
+// The header-only form of .dta (release 117+) bytes: everything but <data> and
+// <strls>, the map's offsets of those two 0 and the later ones moved up.
+std::optional<std::string> dtaHeaderOnly(const std::string& dta) {
+  const size_t mapAt = dta.find("<map>");
+  const size_t dataAt = dta.find("<data>");
+  const size_t vlAt = dta.find("<value_labels>");
+  if (mapAt == std::string::npos || dataAt == std::string::npos || vlAt == std::string::npos ||
+      vlAt < dataAt || dta.size() < mapAt + 5 + 14 * 8)
+    return std::nullopt;
+  const bool lsf = dta.find("<byteorder>LSF</byteorder>") != std::string::npos;
+  auto get = [&](size_t k) {
+    uint64_t v = 0;
+    for (int b = 0; b < 8; ++b) {
+      const auto byte = static_cast<uint64_t>(static_cast<unsigned char>(dta[mapAt + 5 + k * 8 + b]));
+      v |= lsf ? (byte << (8 * b)) : (byte << (8 * (7 - b)));
+    }
+    return v;
+  };
+  std::string out = dta.substr(0, dataAt) + dta.substr(vlAt);
+  const uint64_t removed = vlAt - dataAt;
+  auto put = [&](size_t k, uint64_t v) {
+    for (int b = 0; b < 8; ++b) {
+      const int shift = lsf ? 8 * b : 8 * (7 - b);
+      out[mapAt + 5 + k * 8 + b] = static_cast<char>((v >> shift) & 0xff);
+    }
+  };
+  // map: 0 stata_data, 1 map, 2 variable_types, 3 varnames, 4 sortlist, 5 formats,
+  // 6 value_label_names, 7 variable_labels, 8 characteristics, 9 data, 10 strls,
+  // 11 value_labels, 12 </stata_data>, 13 end of file
+  put(9, 0);
+  put(10, 0);
+  for (size_t k = 11; k < 14; ++k) put(k, get(k) - removed);
+  return out;
+}
+
+std::string dtaRelease(const std::string& dta) {
+  const size_t a = dta.find("<release>");
+  const size_t b = dta.find("</release>");
+  if (a == std::string::npos || b == std::string::npos || b < a + 9) return ".";
+  return dta.substr(a + 9, b - a - 9);
+}
+
+}  // namespace
+
+ojson runFramesSave(const std::string& fileArg, const std::string& framesOpt, bool replace,
+                    std::optional<int> complevel, const std::string& saveOpts,
+                    SessionState& session) {
+  std::string fname = fileArg;
+  if (auto err = dtasFileName(fname)) return *err;
+  // frames(): `_all` / `*` is every frame, the current one first; `.` the current one.
+  std::vector<std::string> list;
+  {
+    std::istringstream in(framesOpt);
+    for (std::string w; in >> w;) list.push_back(w);
+  }
+  if (list.size() == 1 && (list[0] == "_all" || list[0] == "*")) {
+    list = {session.currentFrame};
+    for (const auto& n : allFrameNames(session))
+      if (n != session.currentFrame) list.push_back(n);
+  } else {
+    for (auto& n : list)
+      if (n == ".") n = session.currentFrame;
+    const std::vector<std::string> dups = repeatedNames(list);
+    if (!dups.empty()) return framesDupError(dups);
+    for (const auto& n : list)
+      if (!frameExists(session, n)) return rcError("frame " + n + " not found", 111);
+  }
+  if (list.empty()) return rcError("option frames() required", 198);
+  const std::string target = resolveUserPath(session, fname);
+  std::vector<ojson> notes;
+  {
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(cecon::to_native_path(target), ec);
+    if (exists && !replace) return rcError("file " + fname + " already exists", 602);
+    if (!exists && replace) notes.push_back(displayText("(file " + fname + " not found)"));
+  }
+  int level = 1;
+  if (complevel.has_value()) {
+    level = *complevel;
+  } else if (auto c = settingCValue("dtascomplevel", session)) {
+    try {
+      level = std::stoi(c->text);
+    } catch (...) {
+    }
+  }
+  // Each frame saved as a .dta, its c(filename) and c(changed) kept as they were.
+  const std::string dir = mintScratchPath(session.workdir(), "dtas");
+  std::error_code dec;
+  std::filesystem::create_directories(cecon::to_native_path(dir), dec);
+  std::vector<zipio::Entry> members;
+  std::string frameinfo = "*! VERSION 1\n*! COMPLEVEL " + std::to_string(level) + "\n";
+  int id = 0;
+  for (const auto& name : list) {
+    char base[96];
+    std::snprintf(base, sizeof base, "%s~%04d", name.c_str(), id++);
+    const std::string dtaPath = dir + "/" + base + ".dta";
+    ojson saved = runWithFrameCurrent(name, session, [&]() -> ojson {
+      Datastore* ds = session.hasData() ? session.datastore() : nullptr;
+      if (ds == nullptr || ds->names().empty())
+        return rcError("no variables defined in frame " + name, 111);
+      const std::string fileBefore = session.currentFile();
+      const bool targetBefore =
+          !fileBefore.empty() && session.currentSaveTarget() == fileBefore;
+      const bool changedBefore = session.datasetChanged;
+      ojson r = dispatch("save \"" + dtaPath + "\", replace" +
+                             (saveOpts.empty() ? std::string() : " " + saveOpts),
+                         session);
+      session.setCurrentFile(fileBefore, targetBefore);
+      session.datasetChanged = changedBefore;
+      if (std::optional<ojson> err = firstError(r)) return *err;
+      return ojson::array();
+    });
+    if (std::optional<ojson> err = firstError(saved)) return *err;
+    std::optional<std::string> dta = readWholeFile(dtaPath);
+    std::optional<std::string> hdr = dta ? dtaHeaderOnly(*dta) : std::nullopt;
+    if (!dta || !hdr) return rcError("file " + fname + " could not be written", 603);
+    frameinfo += name + " " + base + " " + dtaRelease(*dta) + "\n";
+    members.push_back({std::string(base) + ".hdr", std::move(*hdr)});
+    members.push_back({std::string(base) + ".dta", std::move(*dta)});
+  }
+  members.insert(members.begin(), zipio::Entry{".frameinfo", frameinfo});
+  size_t compressed = 0;
+  try {
+    zipio::commit(target, zipio::build(members, level, &compressed));
+  } catch (const std::exception&) {
+    return rcError("file " + fname + " could not be written", 603);
+  }
+  double processed = 0;
+  for (const auto& m : members) processed += static_cast<double>(m.data.size());
+  std::string framesJoined;
+  for (const auto& n : list) framesJoined += (framesJoined.empty() ? "" : " ") + n;
+  eval::replaceRClass(session.eval);
+  session.eval.rValues.set("compratio", processed > 0 ? static_cast<double>(compressed) / processed
+                                                       : 0.0);
+  session.eval.rValues.set("compsize", static_cast<double>(compressed));
+  session.eval.rValues.set("processed", processed);
+  session.eval.markRHidden("processed");
+  session.eval.rValues.set("complevel", static_cast<double>(level));
+  session.eval.rStrings.set("frames", framesJoined);
+  session.eval.rStrings.set("first", list.front());
+  session.eval.rStrings.set("fn", target);
+  eval::declareRPosted(session.eval, "frames save",
+                       {"compratio", "compsize", "processed", "complevel", "frames", "first", "fn"});
+  ojson out = ojson::array();
+  for (auto& n : notes) out.push_back(std::move(n));
+  out.push_back(displayText("file " + fname + " saved"));
+  return out;
+}
+
+ojson runFramesUse(const std::string& fileArg, const std::string& framesOpt, bool clear,
+                   bool replace, bool swf, SessionState& session) {
+  if (clear && replace) return rcError("option clear may not be combined with option replace", 198);
+  // `clear` empties memory first, before the file is even looked for.
+  if (clear) {
+    ojson reset = runFramesReset(session);
+    if (std::optional<ojson> err = firstError(reset)) return *err;
+  }
+  std::string fname = fileArg;
+  if (auto err = dtasFileName(fname)) return *err;
+  const std::string target = resolveUserPath(session, fname);
+  {
+    std::error_code ec;
+    if (!std::filesystem::exists(cecon::to_native_path(target), ec))
+      return rcError("file " + fname + " not found", 601);
+  }
+  std::vector<std::string> wanted;
+  {
+    std::istringstream in(framesOpt);
+    for (std::string w; in >> w;) wanted.push_back(w);
+    const std::vector<std::string> dups = repeatedNames(wanted);
+    if (!dups.empty()) return framesDupError(dups);
+  }
+  std::vector<zipio::Entry> entries;
+  try {
+    entries = zipio::readEntries(target);
+  } catch (const std::exception&) {
+    return rcError("unable to read " + fname + "\nThe file you are attempting to use is not a "
+                   "valid Stata dtas file.",
+                   610);
+  }
+  auto member = [&](const std::string& nm) -> const std::string* {
+    for (const auto& e : entries)
+      if (e.name == nm) return &e.data;
+    return nullptr;
+  };
+  const std::string* info = member(".frameinfo");
+  if (info == nullptr)
+    return rcError(".frameinfo not found\nAn embedded .frameinfo file is required for a valid "
+                   "dtas archive.",
+                   111);
+  // .frameinfo: `*` comment lines, `*!` keyword lines, then NAME MEMBER RELEASE.
+  std::vector<std::string> onDisk, files;
+  {
+    std::istringstream in(*info);
+    for (std::string line; std::getline(in, line);) {
+      std::istringstream lw(line);
+      std::string a, b;
+      if (!(lw >> a)) continue;
+      if (a == "*" || a == "*!") continue;
+      lw >> b;
+      onDisk.push_back(a);
+      files.push_back(b);
+    }
+  }
+  if (wanted.empty() || (wanted.size() == 1 && (wanted[0] == "_all" || wanted[0] == "*")))
+    wanted = onDisk;
+  {
+    std::vector<std::string> invalid;
+    for (const auto& n : wanted)
+      if (std::find(onDisk.begin(), onDisk.end(), n) == onDisk.end() &&
+          std::find(invalid.begin(), invalid.end(), n) == invalid.end())
+        invalid.push_back(n);
+    if (!invalid.empty())
+      return rcError("invalid frame specification\n" + frameNameList(invalid) +
+                         (invalid.size() > 1 ? " do" : " does") + " not exist in " + fname + ".",
+                     111);
+  }
+  if (!clear && !replace) {
+    // A frame of the file already in memory is a conflict, except the current
+    // frame when some frame in memory has no variables (frame_use.ado's test).
+    std::vector<std::string> inMemory = allFrameNames(session);
+    bool anyEmpty = false;
+    for (const auto& n : inMemory) {
+      auto snap = frameSnapshot(session, n);
+      bool hasVars = false;
+      if (snap.has_value() && !snap->first.empty()) {
+        Datastore ds(snap->first);
+        hasVars = !ds.names().empty();
+      }
+      anyEmpty = anyEmpty || !hasVars;
+    }
+    if (anyEmpty)
+      inMemory.erase(std::remove(inMemory.begin(), inMemory.end(), session.currentFrame),
+                     inMemory.end());
+    std::vector<std::string> dups;
+    for (const auto& n : wanted)
+      if (std::find(inMemory.begin(), inMemory.end(), n) != inMemory.end()) dups.push_back(n);
+    if (!dups.empty()) {
+      return rcError("frames in memory are in conflict with frames on disk\n" +
+                         frameNameList(dups) + (dups.size() > 1 ? " are" : " is") +
+                         " already in memory. Specify option clear to clear all frames or option "
+                         "replace to replace only the frames in conflict.",
+                     4);
+    }
+  }
+  const std::vector<std::string> original = allFrameNames(session);
+  const std::string dir = mintScratchPath(session.workdir(), "dtas_use");
+  std::error_code dec;
+  std::filesystem::create_directories(cecon::to_native_path(dir), dec);
+  for (const auto& n : wanted) {
+    const size_t k = static_cast<size_t>(
+        std::find(onDisk.begin(), onDisk.end(), n) - onDisk.begin());
+    const std::string* dta = member(files[k] + ".dta");
+    if (dta == nullptr) return rcError("unable to read " + fname, 610);
+    const std::string path = dir + "/" + files[k] + ".dta";
+    if (!writeWholeFile(path, *dta)) return rcError("unable to read " + fname, 610);
+    if (!frameExists(session, n)) {
+      ojson made = runFrameCreate(n, {}, session);
+      if (std::optional<ojson> err = firstError(made)) return *err;
+    }
+    ojson loaded = runWithFrameCurrent(n, session, [&]() -> ojson {
+      ojson r = dispatch("use \"" + path + "\", clear", session);
+      if (std::optional<ojson> err = firstError(r)) return *err;
+      // the member's name is no use as the dataset's file ($S_FN cleared)
+      session.setCurrentFile(std::string(), false);
+      session.datasetChanged = false;
+      return ojson::array();
+    });
+    if (std::optional<ojson> err = firstError(loaded)) return *err;
+  }
+  ojson out = ojson::array();
+  if (!wanted.empty()) {
+    std::vector<std::string> sorted = wanted;
+    std::sort(sorted.begin(), sorted.end());
+    out.push_back(frameDirListing(session, sorted));
+  }
+  // swf (implied by clear): the first frame loaded becomes current; clear then
+  // drops the frames left from before that the file does not hold
+  if ((clear || swf) && !wanted.empty()) {
+    ojson ch = runFrameChange(wanted.front(), session);
+    if (std::optional<ojson> err = firstError(ch)) return *err;
+  }
+  if (clear && !wanted.empty()) {
+    for (const auto& n : original)
+      if (std::find(wanted.begin(), wanted.end(), n) == wanted.end()) (void)runFrameDrop(n, session);
+  }
+  std::string framesJoined;
+  for (const auto& n : wanted) framesJoined += (framesJoined.empty() ? "" : " ") + n;
+  eval::replaceRClass(session.eval);
+  session.eval.rStrings.set("frames", framesJoined);
+  session.eval.rStrings.set("fn", target);
+  eval::declareRPosted(session.eval, "frames use", {"frames", "fn"});
+  return out;
 }
 
 }  // namespace handlers

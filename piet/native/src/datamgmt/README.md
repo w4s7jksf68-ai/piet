@@ -39,6 +39,10 @@ word to its `run*` function is in `dispatch/`.
 | `preserve`, `restore`, the nested-level unwinder | `preserve_restore.cpp` |
 | `gcollapse`, `fcollapse`, `gegen`, `gduplicates`, `glevelsof`, `gisid`, `greshape`, `fmerge` aliases | `gtools_aliases.cpp` |
 | `gquantiles` (`pctile`/`_pctile` forms); `gstats winsor`/`sum` | `gquantiles_pctile.cpp`; `gstats.cpp` |
+| `gstats sum`/`winsor` with weights, `by()` or `in`; `gstats transform`/`moving`/`range`; the gtools sample, groups and weighted statistics | `gstats_compute.cpp` |
+| `gcollapse`/`fcollapse` options beyond collapse's (`merge`, `freq()`, `double`, `sumcheck`, `pool()`, ...) | `gtools_collapse.cpp` |
+| `greshape gather`/`spread` and its options beyond reshape's (`xi(drop)`, `dropmiss`, `match()`, `prefix()`, `labelformat()`, `unsorted`) | `gtools_reshape.cpp` |
+| `glevelsof` `gen()`, `unsorted`, `matasave` | `gtools_levels.cpp` |
 | Mode-word and strict-number parsing for the `gtools` handlers | `gtools_support.cpp` |
 | Option vocabularies of the shape/sample verbs (`split` through `_pctile`) | `dataset_shape_options.cpp` |
 | Shared helpers of those verbs (CSV round trip, errors, `runVerb`) | `dataset_shape_support.cpp` |

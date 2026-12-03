@@ -55,7 +55,38 @@ nlohmann::ordered_json runGQuantilesPctile(const eval::ParsedCommand& parsed,
 // `gstats winsor|sum` -- a multiplex, not an alias: the two sub-commands forward
 // to different native handlers and the rest are refused by name.
 nlohmann::ordered_json runGstats(const eval::ParsedCommand& parsed, SessionState& session);
+// The option a typed spelling means under `gstats <sub>` (sub as typed, lower-cased): gstats'
+// own options first, then the sub-command's syntax line; the key itself when neither has it.
+// nullopt when `sub` is not a gstats sub-command.
+std::optional<std::string> gstatsOptionSpelling(const std::string& sub, const std::string& key,
+                                                bool withArgs);
 void gstatsPublishGroupResults(const eval::ParsedCommand& parsed, SessionState& session);
+// gegen's gtools functions egen's path does not serve: a string source of a numeric function
+// (r(7)) and weighted statistics (datamgmt/gstats_compute.cpp). True when it answered.
+bool runGegenGtools(const eval::ParsedCommand& parsed, SessionState& session,
+                    const std::string& typeToken, const std::string& name,
+                    const std::string& fcn, const std::string& args,
+                    std::vector<nlohmann::ordered_json>* blocks);
+// gcollapse/fcollapse options beyond collapse's own (merge, freq, double, sumcheck, pool, ...),
+// computed around an ordinary collapse line of the same flavor (datamgmt/gtools_collapse.cpp).
+bool gtoolsCollapseNeedsExtras(const eval::ParsedCommand& parsed, const std::string& flavor);
+// greshape's gather/spread forms and options beyond reshape's (xi(drop), dropmiss, match(),
+// prefix(), labelformat(), unsorted), around a native reshape line (datamgmt/gtools_reshape.cpp).
+bool greshapeNeedsExtras(const eval::ParsedCommand& parsed);
+nlohmann::ordered_json runGreshapeExtras(const eval::ParsedCommand& parsed, SessionState& session);
+// glevelsof's gen(), unsorted and matasave around an ordinary glevelsof line
+// (datamgmt/gtools_levels.cpp); the alias step leaves such a line named glevelsof.
+bool glevelsofNeedsExtras(const eval::ParsedCommand& parsed);
+nlohmann::ordered_json runGlevelsofExtras(const eval::ParsedCommand& parsed, SessionState& session);
+nlohmann::ordered_json runGtoolsCollapse(const eval::ParsedCommand& parsed, SessionState& session,
+                                         const std::string& flavor);
+// gegen's functions gtools computes with `gstats transform` (rank, standardize, normalize, demean,
+// demedian, moving_<stat>, range_<stat>, cumsum, shift): true when `fcn` is one; then *blocks
+// receives the reply. `fcn` is as typed (gtools spells its `_` as `|`).
+bool runGegenTransform(const eval::ParsedCommand& parsed, SessionState& session,
+                       const std::string& typeToken, const std::string& name,
+                       const std::string& fcn, const std::string& args,
+                       std::vector<nlohmann::ordered_json>* blocks);
 void gquantilesPublishXtile(const eval::ParsedCommand& parsed, SessionState& session,
                             const std::string& expText);
 

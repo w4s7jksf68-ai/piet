@@ -574,6 +574,22 @@ std::vector<double> run_on(MlObjective& objective, std::vector<double> point, do
     return point;
 }
 
+// certify_rank: true when the generalized-inverse sweep keeps every column of A.
+bool rank_certified(const std::vector<double>& A, size_t k) {
+    const std::vector<char> keep = invsym_kept_columns(A, k);
+    return std::all_of(keep.begin(), keep.end(), [](char kept) { return kept != 0; });
+}
+
+// certify_rank: a point whose A the sweep cannot keep whole counts as non-concave,
+// its inverse the generalized one (singular when the kept block does not invert).
+void mark_rank_deficient(const std::vector<double>& A, size_t k, Curvature& curv) {
+    curv.concave = false;
+    if (!invsym_generalized(A, k, curv.inv)) {
+        curv.singular = true;
+        curv.inv.assign(k * k, 0.0);
+    }
+}
+
 // One iteration: choose a direction, settle how far to go, and move there.
 void search_step(MlObjective& objective, const MlMaxOptions& opt, size_t k, MlSearch& search) {
     MlPoint& here = search.here;
@@ -616,6 +632,10 @@ void search_step(MlObjective& objective, const MlMaxOptions& opt, size_t k, MlSe
     MlPoint next = evaluate_point(objective, std::move(landing), k, opt);
     ++search.iterations;
     search.converged = stop_rule_holds(here, next, k, opt);
+    if (search.converged && opt.certify_rank && !rank_certified(next.neg_hess, k)) {
+        search.converged = false;
+        mark_rank_deficient(next.neg_hess, k, next.curv);
+    }
     search.ll_trace.push_back(next.ll);
     here = std::move(next);
 }
@@ -635,6 +655,11 @@ MlPath ml_newton_path(MlObjective& obj, std::vector<double> start, const MlMaxOp
         search_step(obj, opt, k, search);
 
     MlPoint& final_point = search.here;
+    // certify_rank: a last iterate the limit stopped on (or the start, under
+    // iterate(0)) whose A passed the Cholesky test but not the sweep.
+    if (opt.certify_rank && !search.converged && !search.failed && final_point.curv.concave &&
+        !final_point.curv.singular && !rank_certified(final_point.neg_hess, k))
+        mark_rank_deficient(final_point.neg_hess, k, final_point.curv);
     MlPath path;
     path.failed = search.failed || final_point.curv.singular;
     path.converged = search.converged && !path.failed;

@@ -1,0 +1,96 @@
+{
+ "type": "estimation",
+ "estimator": "ivreghdfe",
+ "depvar": "price",
+ "n_obs": 74.0,
+ "coeftable": [
+  {
+   "b": 6165.256756756757,
+   "ci_hi": 6832.717297423509,
+   "ci_lo": 5497.796216090004,
+   "name": "(intercept)",
+   "p": 2.965412140159816e-73,
+   "se": 340.5473498143823,
+   "t": 18.103963399266423
+  },
+  {
+   "name": "o.mpg",
+   "b": null,
+   "se": null,
+   "t": null,
+   "p": null,
+   "ci_lo": null,
+   "ci_hi": null
+  },
+  {
+   "name": "o.make",
+   "b": null,
+   "se": null,
+   "t": null,
+   "p": null,
+   "ci_lo": null,
+   "ci_hi": null
+  }
+ ],
+ "n_clusters": 0.0,
+ "cluster_dof_k": 0,
+ "dof_resid": 72,
+ "kp_wald_F": null,
+ "rmse": 2929.499071932665,
+ "vcov_type": "iid",
+ "r_after_fit": {
+  "scalars": {
+   "omit": 0.0,
+   "k_fac": 0.0,
+   "k_var": 1.0,
+   "k_Lvar": 0.0,
+   "k_func": 0.0
+  },
+  "macros": {
+   "name": "mpg",
+   "type": "variable"
+  }
+ },
+ "ivreg2": {
+  "title": "OLS estimation",
+  "model": "ols",
+  "hac_b": "Estimates efficient for homoskedasticity only",
+  "hac_v": "Statistics consistent for homoskedasticity only",
+  "hac_v2": "",
+  "N": 74.0,
+  "Fdf1": 0.0,
+  "Fdf2": 73.0,
+  "F": null,
+  "Fp": null,
+  "yyc": 635065396.1216216,
+  "yy": 3447834321.0,
+  "rss": 635065396.1216216,
+  "r2c": 0.0,
+  "r2u": 0.8158074498378365,
+  "rmse": 2929.499071932665,
+  "robust": false,
+  "has_kernel": false,
+  "endog_ct": 0.0,
+  "j": 0.0,
+  "jdf": 0.0,
+  "jp": null,
+  "nocollin": false,
+  "lists": {
+   "instd": [],
+   "inexog": [],
+   "exexog": [],
+   "partial": [],
+   "dups": [],
+   "collin": [
+    "mpg",
+    "make",
+    "length",
+    "turn"
+   ],
+   "ecollin": [
+    "mpg"
+   ]
+  },
+  "pre": []
+ }
+}

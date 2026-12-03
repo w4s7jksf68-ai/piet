@@ -23,6 +23,9 @@ namespace handlers {
 // `bootstrap:` (bootstrap_prefix.cpp); runResample forwards method "bootstrap" here.
 nlohmann::ordered_json runBootstrap(const std::string& expListRaw, const std::string& optsRaw,
                                     const std::string& innerCmd, SessionState& session);
+// `jackknife:` (jackknife_prefix.cpp); runResample forwards method "jackknife" here.
+nlohmann::ordered_json runJackknife(const std::string& expListRaw, const std::string& optsRaw,
+                                    const std::string& innerCmd, SessionState& session);
 
 namespace resampling_detail {
 

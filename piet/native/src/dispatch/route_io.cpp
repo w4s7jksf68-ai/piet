@@ -339,10 +339,21 @@ bool route_io(std::string& cmd,
           noLabel = true;
         } else if (abbrev(opt, "orphans", 1)) {
           orphans = true;
+        } else if (opt == "all") {
+          // `all` adds e(sample) to the file. With no estimation sample there
+          // is nothing to add and the file is the plain save (bank 3c7c796016ab589e,
+          // 3812e29919d0a1df: auto, `save a.dta, all replace` rc 0, 12765 bytes
+          // like any save of auto). Writing a live e(sample) is not built:
+          // refused by name rather than dropped.
+          if (session.esampleReading().kind != SessionState::EsampleReading::Kind::kZero) {
+            blocks.push_back(ojson(eval::unsupportedOption(
+                opt, "`save, all` with an estimation sample in memory (e(sample) written into "
+                     "the file) is not implemented; without one, `all` changes nothing.")));
+            return true;
+          }
         } else {
           blocks.push_back(ojson(eval::unsupportedOption(
-              opt, "`save` implements `replace`, `nolabel`, `orphans` and `emptyok`; `all` "
-                   "(e(sample) written into the file) is not implemented.")));
+              opt, "`save` implements `replace`, `nolabel`, `orphans`, `emptyok` and `all`.")));
           return true;
         }
       }
@@ -357,6 +368,18 @@ bool route_io(std::string& cmd,
         blocks.push_back(ojson(eval::errorBlock("engine_error", "invalid file specification",
                                                 std::nullopt, std::nullopt, std::nullopt,
                                                 std::string("r(198)"))));
+        return true;
+      }
+    }
+    // With nothing in memory -- or the 0-variable, 0-observation dataset the
+    // dispatcher materializes for an emptyok save -- the file is Stata's empty
+    // dataset (555 bytes with its time stamp, bank bd7a49328339f972) and the
+    // save says "file ... saved".
+    if (emptyOk) {
+      Datastore* ds = session.hasData() ? session.datastore() : nullptr;
+      if (!session.hasData() || (ds != nullptr && ds->names().empty() && ds->nRows() == 0)) {
+        blocks.push_back(
+            ojson(handlers::runSaveEmptyData(filepath, replace, session, orphans && !noLabel)));
         return true;
       }
     }
@@ -557,6 +580,53 @@ bool route_io(std::string& cmd,
                                                 "r(198)")));
         return true;
       }
+    }
+    // SAS transport (version 5 and 8; plain `sasxport` is version 5) and dBase
+    // (fileio/sas_xport.cpp). Each form judges its own option vocabulary.
+    if (sub == "sasxport" || sub == "sasxport5" || sub == "sasxport8" || sub == "dbase" ||
+        sub == "dbas") {
+      const bool isExport = cmd == "export";
+      const int version = sub == "sasxport8" ? 8 : 5;
+      std::unordered_set<std::string> known, unimpl;
+      if (sub == "dbase" || sub == "dbas") {
+        if (isExport) known = {"replace", "version", "datafmt", "origdbfdate"};
+        else known = {"clear", "case"};
+      } else if (isExport) {
+        known = version == 8 ? std::unordered_set<std::string>{"replace", "vallabfile"}
+                             : std::unordered_set<std::string>{"replace", "rename"};
+        if (version == 5) unimpl = {"vallabfile"};
+      } else {
+        known = version == 8 ? std::unordered_set<std::string>{"clear", "case"}
+                             : std::unordered_set<std::string>{"clear", "novallabels", "member"};
+        unimpl = version == 8 ? std::unordered_set<std::string>{"vlabfile"}
+                              : std::unordered_set<std::string>{"describe"};
+      }
+      if (auto err = eval::rejectUnknownOptions(parsed.opts, known, unimpl)) {
+        blocks.push_back(ojson(*err));
+        return true;
+      }
+      if (pathArg.empty()) {
+        blocks.push_back(ojson(eval::errorBlock(
+            "syntax_error", isExport ? "using required" : "filename required", std::nullopt,
+            std::nullopt, std::nullopt, isExport ? "r(100)" : "r(100)")));
+        return true;
+      }
+      ojson r;
+      if (sub == "dbase" || sub == "dbas") {
+        r = isExport ? handlers::runExportDbase(varlist, pathArg, parsed.opts, parsed.ifExpr,
+                                                parsed.inRange, session)
+                     : handlers::runImportDbase(pathArg, parsed.opts, session);
+      } else {
+        r = isExport ? handlers::runExportSasxport(version, varlist, pathArg, parsed.opts,
+                                                   parsed.ifExpr, parsed.inRange, session)
+                     : handlers::runImportSasxport(version, pathArg, parsed.opts, session);
+      }
+      if (r.is_array()) {
+        for (auto& b : r) blocks.push_back(std::move(b));
+      } else if (!r.is_null()) {
+        blocks.push_back(std::move(r));
+      }
+      return true;
     }
     if (sub != "delimited" && sub != "excel") {
       blocks.push_back(ojson(eval::engineError(

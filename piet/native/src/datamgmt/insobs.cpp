@@ -57,6 +57,137 @@ namespace piet::handlers {
 using namespace dataset_shape_detail;
 
 // ===========================================================================
+// range
+// ===========================================================================
+// `range newvar #first #last [#obs]` (base r/range.ado): newvar runs evenly from
+// first to last over observations 1..#obs (default _N); #obs above _N first
+// grows the data to #obs, and with no observations #obs is required. The words
+// are positional: fewer than three, or more than four, is r(198) "invalid
+// syntax" (vs-stata bank a554eae9c24a4543 `range , zzabbrprobe`). The values are
+// the ado's own expression, generated as generate would.
+ojson runRange(const eval::ParsedCommand& parsed, SessionState& session) {
+  std::vector<std::string> words;
+  {
+    std::string raw = parsed.raw;
+    // the words after the command name, as the ado's positional `1' `2' ... see them
+    std::istringstream in(raw);
+    std::string w;
+    in >> w;  // the command word
+    while (in >> w) words.push_back(w);
+  }
+  if (words.size() < 3 || words.size() > 4)
+    return ojson(eval::errorBlock("syntax_error", "invalid syntax", std::nullopt, std::nullopt,
+                                  std::nullopt, "r(198)"));
+  const std::string& var = words[0];
+  if (!strutil::isValidStataIdentifier(var))
+    return ojson(eval::errorBlock("syntax_error", var + " invalid name", std::nullopt,
+                                  std::nullopt, std::nullopt, "r(198)"));
+  long long nNow = 0;
+  if (session.hasData()) {
+    Datastore* ds = session.datastore();
+    if (ds != nullptr) {
+      if (ds->has(var))
+        return ojson(eval::errorBlock("engine_error", "variable " + var + " already defined",
+                                      std::nullopt, std::nullopt, std::nullopt, "r(110)"));
+      nNow = ds->nRows();
+    }
+  }
+  std::string obs;
+  if (nNow == 0) {
+    if (words.size() < 4)
+      return ojson(eval::errorBlock("syntax_error", "invalid syntax", std::nullopt, std::nullopt,
+                                    std::nullopt, "r(198)"));
+    obs = words[3];
+  } else {
+    obs = words.size() == 4 ? words[3] : std::to_string(nNow);
+  }
+  ojson blocks = ojson::array();
+  auto failed = [](const ojson& r) -> std::optional<ojson> {
+    for (const auto& b : r)
+      if (b.is_object() && b.value("type", std::string()) == "error") return b;
+    return std::nullopt;
+  };
+  // grow the data when #obs is past _N (`set obs` refuses what is not a count)
+  {
+    double o = 0;
+    if (!parseStrictDouble(obs, &o))
+      return ojson(eval::errorBlock("syntax_error", "'" + obs + "' found where number expected",
+                                    std::nullopt, std::nullopt, std::nullopt, "r(7)"));
+    if (nNow == 0 || o > static_cast<double>(nNow)) {
+      const ojson r = dispatch("set obs " + obs, session);
+      if (auto e = failed(r)) return *e;
+    }
+  }
+  const ojson r = dispatch("generate " + var + " = (_n-1)/(" + obs + "-1)*((" + words[2] + ")-(" +
+                               words[1] + "))+(" + words[1] + ") in 1/" + obs,
+                           session);
+  if (auto e = failed(r)) return *e;
+  for (const auto& b : r)
+    if (!(b.is_object() && b.value("type", std::string()) == "echo")) blocks.push_back(b);
+  return blocks;
+}
+
+// ===========================================================================
+// st
+// ===========================================================================
+// `st [, nocmd notable mi notitle]` (base s/st.ado) reports the stset settings.
+// Its syntax is checked first (`st , zzabbrprobe` is r(198) "option zzabbrprobe
+// not allowed", vs-stata bank 8379959105ec0e32), then data that are not stset
+// are r(119) "data not st". The report is drawn from what this build's stset
+// keeps: the time, failure and id variables (no other stset option is held).
+ojson runSt(const eval::ParsedCommand& parsed, SessionState& session) {
+  bool noCmd = false, noTable = false, noTitle = false;
+  for (const auto& [k, v] : parsed.opts) {
+    const std::string key = strutil::lower(k);
+    auto is = [&](const char* full, size_t minLen) {
+      return key.size() >= minLen && std::string(full).compare(0, key.size(), key) == 0;
+    };
+    if (v.isBool && is("nocmd", 3)) noCmd = true;
+    else if (v.isBool && is("notable", 3)) noTable = true;
+    else if (v.isBool && is("notitle", 4)) noTitle = true;
+    else if (v.isBool && key == "mi") continue;
+    else
+      return ojson(eval::errorBlock("syntax_error", "option " + k + " not allowed", std::nullopt,
+                                    std::nullopt, std::nullopt, "r(198)"));
+  }
+  if (!parsed.varlist.empty())
+    return ojson(eval::errorBlock("syntax_error", "varlist not allowed", std::nullopt,
+                                  std::nullopt, std::nullopt, "r(101)"));
+  if (!session.stContext.has_value())
+    return ojson(eval::errorBlock("engine_error", "data not st", std::nullopt, std::nullopt,
+                                  std::nullopt, "r(119)"));
+  const auto& st = *session.stContext;
+  std::ostringstream o;
+  if (!noCmd) {
+    std::string cmd = ",";
+    if (!st.idvar.empty()) cmd += " id(" + st.idvar + ")";
+    if (!st.failvar.empty()) cmd += " failure(" + st.failvar + ")";
+    o << "-> stset " << st.timevar << (cmd.size() > 1 ? cmd : std::string(",")) << "\n";
+  }
+  if (!noTable) {
+    if (!noTitle) o << "\nSurvival-time data settings\n";
+    o << "\n";
+    const size_t w = std::string("Observed time interval").size();
+    auto line = [&](const std::string& head, const std::string& value) {
+      o << std::string(w > head.size() ? w - head.size() : 0, ' ') << head << ": " << value << "\n";
+    };
+    if (!st.idvar.empty()) line("ID variable", st.idvar);
+    line("Failure event", st.failvar.empty()
+                              ? "(assumed to fail at time=" + st.timevar + ")"
+                              : (st.failvar.find("==") != std::string::npos
+                                     ? st.failvar
+                                     : st.failvar + "!=0 & " + st.failvar + "<."));
+    line("Observed time interval",
+         "(" + (st.idvar.empty() ? std::string("0") : st.timevar + "[_n-1]") + ", " + st.timevar + "]");
+    line("Exit on or before", "failure");
+  }
+  ojson b;
+  b["type"] = "display";
+  b["text"] = o.str();
+  return b;
+}
+
+// ===========================================================================
 // insobs
 // ===========================================================================
 

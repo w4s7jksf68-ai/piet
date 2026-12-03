@@ -76,7 +76,10 @@ struct IvmlResult {
     int i_athrho = 0, i_lnsv = 0, i_lnse = -1;  // θ / vcov indices of the ancillaries
     int iters = 0;
     bool converged = false;
-    bool ok = false;
+    bool concave = true;   // -H at the last iterate counted as concave
+    bool ok = false;       // false: the fit failed; a non-converged or non-concave end is still ok
+    std::vector<double> ilog;      // ll at iteration 0..iters (e(ilog))
+    std::vector<double> gradient;  // np, θ order: d ll / d θ at the last evaluated iterate
     std::vector<double> theta;  // np — the converged parameter vector
     std::vector<double> vcov;   // np*np in θ's metric
 };
@@ -108,7 +111,7 @@ inline double npdf(double x) { return 0.39894228040143267794 * std::exp(-0.5 * x
 inline double ivprobit_ll_grad(const double* Xs, const double* Xw, int64_t n, int ks, int kw,
                                const double* y1, const double* y2,
                                const std::vector<double>& theta, std::vector<double>* grad,
-                               std::vector<double>* scores = nullptr) {
+                               std::vector<double>* scores = nullptr, const double* w = nullptr) {
     const int ia = ks + kw, ig = ks + kw + 1, np = ks + kw + 2;
     const double rho = std::tanh(theta[static_cast<size_t>(ia)]);
     const double s2 = 1.0 - rho * rho;  // = sech²(athrho) > 0 for every finite athrho
@@ -130,8 +133,20 @@ inline double ivprobit_ll_grad(const double* Xs, const double* Xw, int64_t n, in
         const double q = (y1[i] > 0.5) ? 1.0 : -1.0;
         double Phi = ncdf(q * m);
         if (Phi < 1e-300) Phi = 1e-300;
-        LL += -g - 0.5 * log2pi - 0.5 * c * c + std::log(Phi);
-        if (grad) {
+        if (w) LL += w[i] * (-g - 0.5 * log2pi - 0.5 * c * c + std::log(Phi));
+        else LL += -g - 0.5 * log2pi - 0.5 * c * c + std::log(Phi);
+        if (grad && w) {  // weights: each row's score times its weight
+            const double wi = w[i];
+            const double lam = q * npdf(q * m) / Phi;
+            const double cd = wi * (lam / s);
+            for (int p = 0; p < ks; ++p)
+                (*grad)[static_cast<size_t>(p)] += cd * Xs[static_cast<int64_t>(p) * n + i];
+            const double cw = wi * ((c - lam * rho / s) / sv);
+            for (int p = 0; p < kw; ++p)
+                (*grad)[static_cast<size_t>(ks + p)] += cw * Xw[static_cast<int64_t>(p) * n + i];
+            (*grad)[static_cast<size_t>(ia)] += wi * (lam * (c + rho * d) / s);
+            (*grad)[static_cast<size_t>(ig)] += wi * (-1.0 + c * c - lam * rho * c / s);
+        } else if (grad) {
             const double lam = q * npdf(q * m) / Phi;  // ∂LL/∂m
             const double cd = lam / s;
             for (int p = 0; p < ks; ++p)
@@ -164,7 +179,8 @@ inline double ivprobit_ll_grad(const double* Xs, const double* Xw, int64_t n, in
 inline double ivtobit_ll_grad(const double* Xs, const double* Xw, int64_t n, int ks, int kw,
                               const double* y1, const double* y2, const int8_t* cls,
                               double ll_lim, double ul_lim, const std::vector<double>& theta,
-                              std::vector<double>* grad, std::vector<double>* scores = nullptr) {
+                              std::vector<double>* grad, std::vector<double>* scores = nullptr,
+                              const double* w = nullptr) {
     const int ia = ks + kw, ig = ks + kw + 1, ih = ks + kw + 2, np = ks + kw + 3;
     const double rho = std::tanh(theta[static_cast<size_t>(ia)]);
     const double s2 = 1.0 - rho * rho;
@@ -209,8 +225,20 @@ inline double ivtobit_ll_grad(const double* Xs, const double* Xw, int64_t n, int
             Gm = del / sc;
             Gs = del * A / sc;
         }
-        LL += -g - 0.5 * log2pi - 0.5 * c * c + Lc;
-        if (grad) {
+        if (w) LL += w[i] * (-g - 0.5 * log2pi - 0.5 * c * c + Lc);
+        else LL += -g - 0.5 * log2pi - 0.5 * c * c + Lc;
+        if (grad && w) {  // weights: each row's score times its weight
+            const double wi = w[i];
+            const double gm = wi * Gm;
+            for (int p = 0; p < ks; ++p)
+                (*grad)[static_cast<size_t>(p)] += gm * Xs[static_cast<int64_t>(p) * n + i];
+            const double cw = wi * ((c - Gm * rho * se) / sv);
+            for (int p = 0; p < kw; ++p)
+                (*grad)[static_cast<size_t>(ks + p)] += cw * Xw[static_cast<int64_t>(p) * n + i];
+            (*grad)[static_cast<size_t>(ia)] += wi * (Gm * s2 * se * c - Gs * rho * sc);
+            (*grad)[static_cast<size_t>(ig)] += wi * (-1.0 + c * c - Gm * rho * se * c);
+            (*grad)[static_cast<size_t>(ih)] += wi * (Gm * rho * se * c + Gs * sc);
+        } else if (grad) {
             for (int p = 0; p < ks; ++p)
                 (*grad)[static_cast<size_t>(p)] += Gm * Xs[static_cast<int64_t>(p) * n + i];
             const double cw = (c - Gm * rho * se) / sv;
@@ -239,13 +267,34 @@ inline double ivtobit_ll_grad(const double* Xs, const double* Xw, int64_t n, int
 // Fit ivprobit. Xs col-major n*ks = [y2, x…, intercept]; Xw col-major n*kw =
 // [x…, z…, intercept]. y1 must be in {0,1}. Returns ok=false if the information
 // matrix is singular or a starting value could not be formed.
+// maxiter: iterate(#), the most Newton steps of the joint fit (Stata's default
+// c(maxiter) 300); a fit stopped there reports converged = false at that iterate.
+// w: the observations' weights (length n; nullptr unweighted). The likelihood,
+// its derivatives and the starting fits (the reduced-form regression, its
+// residual variance over Sum w - k, the control-function probit) count row i
+// w[i] times, which is how Stata's ivprobit treats fweights, iweights and
+// pweights alike (vs-stata bank af860fcd / 6b5fe0d1 / 13e8faa5: one e(ilog)[1,1]
+// for all three).
 IvmlResult ivprobit_fit(const double* Xs, const double* Xw, int64_t n, int ks, int kw,
-                        const double* y1, const double* y2);
+                        const double* y1, const double* y2, int maxiter = 300,
+                        const double* w = nullptr);
 
+// The reduced form ivtobit starts from: Pi in Xw column order and ln sigma_v.
+// ivtobit.ado takes them from a regression of the endogenous regressor on the
+// exogenous regressors and instruments that is NOT restricted to the estimation
+// sample (its `sureg` has no `if`), so the caller may supply them from the rows
+// that regression sees; absent, the fit's own sample is used.
+struct IvReducedFormStart {
+    std::vector<double> pi;
+    double ln_sigma_v = 0.0;
+};
 // Fit ivtobit. Same design convention; y1 is the (censored) continuous outcome.
+// w as for ivprobit_fit: the likelihood and the exogenous tobit start are weighted;
+// the supplied reduced-form start is not (ivtobit.ado's `sureg` takes no weight).
 IvmlResult ivtobit_fit(const double* Xs, const double* Xw, int64_t n, int ks, int kw,
                        const double* y1, const double* y2, bool has_ll, double ll_lim,
-                       bool has_ul, double ul_lim);
+                       bool has_ul, double ul_lim, const IvReducedFormStart* start = nullptr,
+                       int maxiter = 300, const double* w = nullptr);
 
 // Per-observation score rows at the converged θ (n*np, col-major) — the sandwich
 // meat's raw material for vce(robust)/vce(cluster). Parameter order matches

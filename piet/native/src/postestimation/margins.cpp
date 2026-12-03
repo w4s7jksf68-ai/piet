@@ -122,6 +122,9 @@ struct MarginsRInfoM4 {
   std::vector<std::vector<double>> jacobian;  // r(Jacobian) rows over fit.ebNames; empty = unknown
   bool nKnown = false;            // r(_N): r(N) per column, 0 for a dydx() base level
   std::vector<double> marginLevels;  // the marginlist factor's e(sample) levels, when read
+  // BUG-1997: the level the intervals were built at (level(#), else `set level`):
+  // r(level) and r(table)'s. NaN = `set level`.
+  double level = std::numeric_limits<double>::quiet_NaN();
 };
 
 // _marg_work.class :900-913 titles the results by `.noasobs` (:4001-4016): no
@@ -452,9 +455,10 @@ void postMarginsHiddenRM4(SessionState& session, const MarginsRInfoM4& info) {
 // FU-179/FU-276: margins is r-class. Every served form replaces r() wholesale --
 // a stale r() from the previous command must not answer for it -- posts the
 // results this handler knows exactly, and declares Stata's set for the
-// invocation (marginsDeclaredRM4). Posted: r(N), r(level) (margins takes no
-// level(); `set level`), r(k_margins), r(df_r) after a least-squares fit (its
-// e(df_r): StataBE `margins` after `regress` posts 52 = e(df_r)), r(cmd),
+// invocation (marginsDeclaredRM4). Posted: r(N), r(level) (the level the
+// intervals were built at: level(#), else `set level`), r(k_margins), r(df_r)
+// after a least-squares fit (its e(df_r): StataBE `margins` after `regress`
+// posts 52 = e(df_r)), r(cmd),
 // r(derivatives)/r(xvars) for dydx(), and -- when `names` is non-empty -- r(b)
 // (1 x k, row `r1`), r(V) (k x k) and r(table) (9 x k; posted only when the
 // printed p-values and intervals reproduce at the declared level and reference,
@@ -483,7 +487,8 @@ void postMarginsRClassM4(SessionState& session, const ojson& block, const Margin
   if (block.contains("n_obs") && block["n_obs"].is_number()) {
     ev.rValues.set("N", block["n_obs"].get<double>());
   }
-  ev.rValues.set("level", static_cast<double>(session.level));
+  const double level = std::isnan(info.level) ? static_cast<double>(session.level) : info.level;
+  ev.rValues.set("level", level);
   ev.rValues.set("k_margins", static_cast<double>(info.kMargins));
   if (std::isfinite(dfR)) ev.rValues.set("df_r", dfR);
   ev.rStrings.set("cmd", "margins");
@@ -529,7 +534,7 @@ void postMarginsRClassM4(SessionState& session, const ojson& block, const Margin
       tb["estimator"] = "margins_rtable";
       if (std::isfinite(dfR)) tb["df_r"] = dfR;
       tb["coeftable"] = tableRows;
-      (void)postRTableFromBlock(session, tb, static_cast<double>(session.level));
+      (void)postRTableFromBlock(session, tb, level);
     }
     // BUG-1449 matrices (s1.do/s2.do): r(error) 0 per column (every column was
     // computed); r(_N) the observations behind each column, 0 for a dydx() base
@@ -1271,17 +1276,52 @@ bool marginsNormalRefM4(const LastModel& lm) {
 }
 
 // A t-referenced margins row re-referenced to the normal, runMarginsGrid's rule:
-// z = b/se, p = 2*normal(-|z|), the interval b -+ 1.959964*se, `t` mirroring `z`.
-// A row with no positive se keeps its missing statistics.
-void marginsNormalRowM4(ojson& row) {
+// z = b/se, p = 2*normal(-|z|), the interval b -+ invnormal(1 - (1 - level/100)/2)*se
+// (1.959964*se at 95), `t` mirroring `z`. A row with no positive se keeps its
+// missing statistics.
+void marginsNormalRowM4(ojson& row, double level) {
   const double b = marginsNumM4(row, "b"), se = marginsNumM4(row, "se");
   if (!std::isfinite(b) || !(se > 0)) return;
-  const double z = b / se, crit = cecon::z_critical(0.05);
+  const double z = b / se, crit = levelCritM4(level, false, 0.0);
   row["z"] = z;
   row["t"] = z;
   row["p"] = std::erfc(std::fabs(z) / std::sqrt(2.0));
   row["ci_lo"] = b - crit * se;
   row["ci_hi"] = b + crit * se;
+}
+
+// BUG-1997: every interval of an engine margins reply at `level`. The engine builds
+// its margins tables at 95% -- t(df) after the linear refit, the normal after the
+// maximum-likelihood refits -- and margins' intervals are at level(#), else `set
+// level` (Stata's margins: `level(#)`, default c(level)). Each row is rebuilt on its
+// own reference: `tRef` a t(df) reply, df the row's own `df` (else the reply's). The
+// block made from a reply (cobraToEstimationM4) is walked the same way: its AME rows
+// are rebuilt there from coefs[] at 95%. A row already at the level is untouched.
+void marginsLimitsAtLevelM4(ojson& reply, double level, bool tRef) {
+  if (!reply.is_object()) return;
+  const double replyDf = reply.contains("df") && reply["df"].is_number()
+                             ? reply["df"].get<double>()
+                             : std::numeric_limits<double>::quiet_NaN();
+  auto rows = [&](ojson& arr) {
+    if (!arr.is_array()) return;
+    for (auto& row : arr) {
+      if (!row.is_object()) continue;
+      const char* bKey = row.contains("b") && row["b"].is_number() ? "b"
+                         : row.contains("margin")                  ? "margin"
+                                                                   : "dydx";
+      const double df = row.contains("df") && row["df"].is_number() ? row["df"].get<double>() : replyDf;
+      rowLimitsAtLevelM4(row, level, tRef, df, bKey);
+    }
+  };
+  for (const char* key : {"coeftable", "coefs", "margins"})
+    if (reply.contains(key)) rows(reply[key]);
+  for (const char* key : {"equations", "outcomes"}) {
+    if (!reply.contains(key) || !reply[key].is_array()) continue;
+    for (auto& eq : reply[key])
+      if (eq.is_object())
+        for (const char* k2 : {"coeftable", "coefs"})
+          if (eq.contains(k2)) rows(eq[k2]);
+  }
 }
 
 // The predictive margins of a least-squares fit without absorbed effects:
@@ -1291,7 +1331,8 @@ void marginsNormalRowM4(ojson& row) {
 // and `--atmeans` holds the other design columns at their float-stored means.
 ojson runLinearPredictiveMarginsM4(const LastModel& lm, SessionState& session,
                                    std::vector<std::string> args, const std::string& marginVar,
-                                   bool atmeans, bool postOpt, const MarginsFitInfoM4& fitInfo) {
+                                   bool atmeans, bool postOpt, const MarginsFitInfoM4& fitInfo,
+                                   double level) {
   if (marginVar.empty()) {
     args.push_back("--at");
     args.push_back("");
@@ -1326,6 +1367,7 @@ ojson runLinearPredictiveMarginsM4(const LastModel& lm, SessionState& session,
     }
     return engineErrorBlockM4(cobraErrorStrM4(ce), ce.code);
   }
+  marginsLimitsAtLevelM4(raw, level, true);  // BUG-1997: the refit's t(df) rows at `level`
   ojson ct = ojson::array();
   if (raw.contains("margins") && raw["margins"].is_array()) {
     for (const auto& m : raw["margins"]) {
@@ -1336,7 +1378,7 @@ ojson runLinearPredictiveMarginsM4(const LastModel& lm, SessionState& session,
                {"ci_hi", "ci_hi"}}) {
         row[to] = m.contains(from) ? m[from] : ojson(nullptr);
       }
-      if (marginsNormalRefM4(lm)) marginsNormalRowM4(row);  // BUG-1549: after reghdfe
+      if (marginsNormalRefM4(lm)) marginsNormalRowM4(row, level);  // BUG-1549: after reghdfe
       ct.push_back(std::move(row));
     }
   }
@@ -1350,6 +1392,7 @@ ojson runLinearPredictiveMarginsM4(const LastModel& lm, SessionState& session,
   session.lastMarginsDydx.clear();
   MarginsRInfoM4 info;
   info.leastSquares = !marginsNormalRefM4(lm);
+  info.level = level;
   info.kMargins = marginVar.empty() ? 0 : 1;
   info.atPoints = atmeans ? 1 : 0;  // StataBE `margins, atmeans`: r(k_at) 1, r(atstats1)
   info.cluster = !lm.cluster.empty();
@@ -2125,7 +2168,10 @@ std::optional<ojson> runMarginsGrid(SessionState& session, const MarginsGridFit&
     nObs = 0;
     for (double w : fit.weights) nObs += w;
   }
-  const double crit = fit.tRef ? cecon::t_critical(0.05, fit.dfR) : cecon::z_critical(0.05);
+  // BUG-1997: level(#), else `set level` (every caller has refused a level() out of range)
+  const double level = typedLevelOr(opts, static_cast<double>(session.level))
+                            .value_or(static_cast<double>(session.level));
+  const double crit = levelCritM4(level, fit.tRef, fit.dfR);
   ojson tableRows = ojson::array(), ct = ojson::array(), coefs = ojson::array();
   std::vector<std::vector<double>> V(m, std::vector<double>(m, 0.0));
   for (size_t a = 0; a < m; ++a)
@@ -2176,6 +2222,7 @@ std::optional<ojson> runMarginsGrid(SessionState& session, const MarginsGridFit&
 
   MarginsRInfoM4 info;
   info.leastSquares = fit.tRef;
+  info.level = level;
   info.dydx = !dydx.empty();
   for (const auto& v : dydx) info.xvars += (info.xvars.empty() ? "" : " ") + v;
   info.kMargins = over.empty() ? 0 : 1;
@@ -2273,12 +2320,13 @@ void clearGlmMarginsFit() { tGlmMarginsFit.reset(); }
 
 void postGlmDydxRClass(SessionState& session, const ojson& block, const std::vector<std::string>& names,
                        const std::vector<double>& b, const std::vector<std::vector<double>>& V,
-                       const ojson& tableRows, const std::string& xvars, bool cluster,
+                       const ojson& tableRows, const std::string& xvars, bool cluster, double level,
                        const std::vector<std::vector<double>>* jacobian) {
   MarginsRInfoM4 info;
   info.dydx = true;
   info.xvars = xvars;
   info.cluster = cluster;
+  info.level = level;
   if (tGlmMarginsFit.has_value() && tGlmMarginsFit->first == &session) {
     // `margins, dydx()` without at(): the average marginal effects over the
     // estimation sample, the rest of Stata's set as the grid path posts it
@@ -2633,13 +2681,12 @@ ojson runMargins(const std::vector<std::string>& marginlist,
     if (k == "post" && (!v.isBool || v.boolValue)) postOpt = true;
   }
 
-  // BS-097: `at`/`dydx`/`post`/`atmeans` are the ONLY margins options this
+  // BS-097: `at`/`dydx`/`post`/`atmeans`/`level` are the ONLY margins options this
   // handler reads (B6 audit: margins had ZERO unknown-option net; `post` joined
-  // 2026-09-09, `atmeans` with FU-94). --fe/--vcov/--cluster (BS-086, BETA D5 batch) are
-  // forwarded from session.lastModel() itself, not from a new opts-derived
-  // key here, so they don't collide with this net. Any other leftover key
-  // (e.g. `level()`, or a typo) reads as an honest reject instead of a
-  // silent no-op.
+  // 2026-09-09, `atmeans` with FU-94, `level` with BUG-1997). --fe/--vcov/--cluster
+  // (BS-086, BETA D5 batch) are forwarded from session.lastModel() itself, not from a
+  // new opts-derived key here, so they don't collide with this net. Any other leftover
+  // key (a typo, say) reads as an honest reject instead of a silent no-op.
   // BUG-233: the one copy of this vocabulary now lives in the file-scope
   // registration block (see top of file); this binding keeps every existing
   // use — including the reject net below — reading the same set.
@@ -2675,6 +2722,12 @@ ojson runMargins(const std::vector<std::string>& marginlist,
   if (auto err = eval::rejectUnknownOptions(opts, kMarginsKnownOpts)) {
     return *err;
   }
+  // BUG-1997: margins' level(#), default c(level) (the dispatcher supplies `set level`
+  // as the option when it is not typed); every interval below is built at it.
+  const std::optional<double> levelOpt = typedLevelOr(opts, static_cast<double>(session.level));
+  if (!levelOpt.has_value())
+    return marginsRefusalM4("level() must be between 10 and 99.99 inclusive", 198, "syntax_error");
+  const double level = *levelOpt;
   if (auto refused = marginsCovariateRefusalM4(lm, dydxVal, atVal))
     return marginsStataErrorM4(session, std::move(*refused));
 
@@ -2860,7 +2913,7 @@ ojson runMargins(const std::vector<std::string>& marginlist,
       ojson reject;
       if (!postestRefitMatchesFitM4("margins " + vars[0], lm, reject)) return reject;
     }
-    return runLinearPredictiveMarginsM4(lm, session, args, vars[0], atmeansOpt, postOpt, fitInfo);
+    return runLinearPredictiveMarginsM4(lm, session, args, vars[0], atmeansOpt, postOpt, fitInfo, level);
   }
 
   // FU-95: bare `margins` is the predictive margin of the response -- one row,
@@ -2888,7 +2941,8 @@ ojson runMargins(const std::vector<std::string>& marginlist,
       ojson reject;
       if (!postestRefitMatchesFitM4("margins", lm, reject)) return reject;
     }
-    return runLinearPredictiveMarginsM4(lm, session, args, std::string(), atmeansOpt, postOpt, fitInfo);
+    return runLinearPredictiveMarginsM4(lm, session, args, std::string(), atmeansOpt, postOpt, fitInfo,
+                                        level);
   }
 
   // `atmeans` with at()/dydx(): after a least-squares fit dy/dx is the
@@ -3030,7 +3084,9 @@ ojson runMargins(const std::vector<std::string>& marginlist,
       } catch (const CobraError& ce) {
         return engineErrorBlockM4(cobraErrorStrM4(ce), ce.code);
       }
+      marginsLimitsAtLevelM4(raw, level, false);  // BUG-1997: the normal rows at `level`
       ojson block = cobraToEstimationM4(raw, "margins", &session);
+      marginsLimitsAtLevelM4(block, level, false);
       // session.lastMargins/lastMarginsDydx feed marginsplot — publish the
       // `post` e() AFTER them, so marginsplot keeps working post-`post`.
       session.lastMargins = raw;
@@ -3044,6 +3100,7 @@ ojson runMargins(const std::vector<std::string>& marginlist,
       {
         MarginsRInfoM4 info;
         info.dydx = true;
+        info.level = level;
         if (dydxVal->find('*') == std::string::npos)  // dydx(*): expansion not reproduced
           for (const auto& v : splitTokensM4(*dydxVal))
             info.xvars += (info.xvars.empty() ? "" : " ") + v;
@@ -3284,8 +3341,19 @@ ojson runMargins(const std::vector<std::string>& marginlist,
       if (!buildLinearAmeRawM4(lm, dydxVars, built, reject)) return reject;
       // BUG-1549: the fit's rows are t(e(df_r))-referenced; after reghdfe and
       // xtreg, fe margins' are normal-referenced.
-      if (marginsNormalRefM4(lm))
-        for (auto& row : built["coeftable"]) marginsNormalRowM4(row);
+      if (marginsNormalRefM4(lm)) {
+        for (auto& row : built["coeftable"]) marginsNormalRowM4(row, level);
+      } else {
+        // BUG-1997: the fit's rows are at the fit's level; margins' at its own, on the
+        // same t(e(df_r)) (e(df_r) as postMarginsRClassM4 reads it for r(df_r))
+        double dfR = std::numeric_limits<double>::quiet_NaN();
+        if (lm.result.has_value() && lm.result->is_object() && lm.result->contains("df_r") &&
+            (*lm.result)["df_r"].is_number())
+          dfR = (*lm.result)["df_r"].get<double>();
+        else if (const double* dfrE = session.eval.eScalars.find("df_r"))
+          dfR = *dfrE;
+        limitsAtLevelM4(built["coeftable"], level, true, dfR);
+      }
       linearAmeRaw = std::move(built);
     }
     // BUG-473-sibling (item 4, 2026-09-09): the remaining ten names have real
@@ -3395,6 +3463,8 @@ ojson runMargins(const std::vector<std::string>& marginlist,
     } catch (const CobraError& ce) {
       return engineErrorBlockM4(cobraErrorStrM4(ce));
     }
+    // BUG-1997: the linear at() refit's rows are t(df), the ML refits' normal
+    marginsLimitsAtLevelM4(raw, level, hasAt && leastSquares);
   }
   // 1.5.0 marginsplot (dispatcher.py's session.set_last_margins): cache the
   // RAW cobra JSON (not the formatted estimation block) + the requested
@@ -3403,6 +3473,8 @@ ojson runMargins(const std::vector<std::string>& marginlist,
   session.lastMarginsDydx = dydxVars;
 
   ojson est = cobraToEstimationM4(raw, "margins_cmd", &session);
+  // the AME rows cobraToEstimationM4 rebuilds from coefs[] at 95% (BUG-1997)
+  if (!linearAme) marginsLimitsAtLevelM4(est, level, hasAt && leastSquares);
   if (!dydxVars.empty() && est.contains("coeftable") && est["coeftable"].is_array()) {
     std::set<std::string> dydxSet(dydxVars.begin(), dydxVars.end());
     ojson filtered = ojson::array();
@@ -3467,6 +3539,7 @@ ojson runMargins(const std::vector<std::string>& marginlist,
   }
   MarginsRInfoM4 info;
   info.leastSquares = leastSquares && !marginsNormalRefM4(lm);  // BUG-1549
+  info.level = level;
   info.dydx = hasDydx;
   // dydx(*) over a fit whose e(b) has no factor and no interaction column is
   // every covariate, each its own effect row, in e(b) order (vs-stata bank

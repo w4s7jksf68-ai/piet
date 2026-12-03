@@ -44,6 +44,34 @@ namespace postest_detail {}
 using namespace postest_detail;
 using namespace postestimation_vocab;
 
+InRangeFilterResult applyIfAndInFilterKeepingIndex(SessionState&, const std::string&,
+    const std::optional<std::string>&, const std::optional<std::string>&, std::string*);
+
+namespace {
+struct TimeSeriesFitInput {
+  std::string path;
+  std::string rowIndex;
+  int64_t headRows = 0;
+};
+
+std::optional<ojson> applyTimeSeriesRange(const eval::ParsedCommand& parsed, SessionState& session,
+                                          const char* command, TimeSeriesFitInput& input) {
+  if (!parsed.inRange.has_value()) return std::nullopt;
+  InRangeFilterResult result;
+  try {
+    result = applyIfAndInFilterKeepingIndex(session, input.path, parsed.ifExpr,
+                                           parsed.inRange, &input.rowIndex);
+  } catch (const CobraError& error) {
+    return engineErrorBlockM4(cobraErrorStrM4(error), error.code);
+  }
+  if (!result.ok) return inRangeRejectError(result, *parsed.inRange, command);
+  if (result.dataPath != input.path) session.noteProjectionScratch(result.dataPath);
+  input.path = result.dataPath;
+  input.headRows = session.macroObsCount();
+  return std::nullopt;
+}
+}  // namespace
+
 ojson runNewey(const eval::ParsedCommand& parsed, SessionState& session) {
   if (!session.currentHbin().has_value()) return eval::noDataLoaded();
   if (parsed.varlist.size() < 2) {
@@ -63,9 +91,11 @@ ojson runNewey(const eval::ParsedCommand& parsed, SessionState& session) {
   std::optional<std::string> lagVal;
   std::optional<double> neweyLevel;
   bool force = false;
+  bool noConstant = false;
   for (const auto& [k, v] : parsed.opts) {
     if (k == "lag" && !v.isBool) lagVal = v.strValue;
     if (k == "force" && v.isBool && v.boolValue) force = true;
+    if (k == "noconstant" && v.isBool && v.boolValue) noConstant = true;
     if (k == "level") {
       // level(#): the table's t interval at that level, set on the block below (bank
       // f7530536 `newey price mpg weight, lag(3) level(90)`); Stata's range 10..99.99.
@@ -89,7 +119,8 @@ ojson runNewey(const eval::ParsedCommand& parsed, SessionState& session) {
     argv.push_back(*session.panelvar);
   }
   if (force) argv.push_back("--force");
-  if (parsed.ifExpr.has_value()) {
+  if (noConstant) argv.push_back("--nocons");
+  if (parsed.ifExpr.has_value() && !parsed.inRange.has_value()) {
     argv.push_back("--keepif");
     argv.push_back(*parsed.ifExpr);
   }
@@ -108,13 +139,15 @@ ojson runNewey(const eval::ParsedCommand& parsed, SessionState& session) {
     return *err;
   }
 
+  TimeSeriesFitInput input{*session.currentHbin(), {}, 0};
+  if (auto error = applyTimeSeriesRange(parsed, session, "newey", input)) return *error;
   argv.push_back("--data");
-  argv.push_back(*session.currentHbin());
+  argv.push_back(input.path);
   argv.push_back("--tidy");
   // e(sample) T2: the engine writes the fit's admitted rows over the --data
   // rows (its own --keepif included); installed below, before setLastModel.
   const std::vector<std::string> fitArgv = argv;  // captureFitFilterM4 reads the fit's own flags
-  const std::string esampleValues = esampleFitArgs(session, argv, std::string(), 0);
+  const std::string esampleValues = esampleFitArgs(session, argv, input.rowIndex, input.headRows);
   argv.push_back("--emit-v");  // BUG-1196: the fit's e(V), joined below
 
   ojson raw;
@@ -150,6 +183,7 @@ ojson runNewey(const eval::ParsedCommand& parsed, SessionState& session) {
   }
   block["estimator"] = "newey";
   block["depvar"] = y;
+  if (noConstant) block["noconstant"] = true;
   if (raw.contains("lag")) block["lag"] = raw["lag"];
 
   LastModel lm;
@@ -159,6 +193,7 @@ ojson runNewey(const eval::ParsedCommand& parsed, SessionState& session) {
   lm.depvar = y;
   captureFitFilterM4(lm, fitArgv);
   lm.dataPath = *session.currentHbin();
+  if (!input.rowIndex.empty()) lm.fitDataPath = input.path;
   (void)esampleInstallOnHead(session, esampleValues, raw, lm);  // e(sample) T2
   lm.result = raw;
   session.setLastModel(lm);
@@ -353,7 +388,7 @@ ojson runPrais(const eval::ParsedCommand& parsed, SessionState& session) {
     argv.push_back("--panelvar");
     argv.push_back(*session.panelvar);
   }
-  if (parsed.ifExpr.has_value()) {
+  if (parsed.ifExpr.has_value() && !parsed.inRange.has_value()) {
     argv.push_back("--keepif");
     argv.push_back(*parsed.ifExpr);
   }
@@ -377,9 +412,17 @@ ojson runPrais(const eval::ParsedCommand& parsed, SessionState& session) {
   if (auto err = eval::rejectUnknownOptions(parsed.opts, kKnown)) {
     return *err;
   }
+  // BUG-1999: level(#) (the dispatcher supplies `set level` when it is not typed). The
+  // engine's table is t(N - k) at 95%; the interval is rebuilt at the level on it.
+  const std::optional<double> praisLevel = typedLevelOr(parsed.opts, 95.0);
+  if (!praisLevel.has_value())
+    return ojson(eval::errorBlock("engine_error", "level() must be between 10 and 99.99 inclusive",
+                                  std::nullopt, std::nullopt, std::nullopt, "r(198)"));
 
+  TimeSeriesFitInput input{*session.currentHbin(), {}, 0};
+  if (auto error = applyTimeSeriesRange(parsed, session, "prais", input)) return *error;
   argv.push_back("--data");
-  argv.push_back(*session.currentHbin());
+  argv.push_back(input.path);
   argv.push_back("--tidy");
   // e(sample) T2: the engine writes the fit's admitted rows over the --data
   // rows (its own --keepif included); installed below, before setLastModel.
@@ -388,7 +431,7 @@ ojson runPrais(const eval::ParsedCommand& parsed, SessionState& session) {
   // refuses --esample-out with --corc), so `prais, corc` stays kUnavailable:
   // e(sample) after it is the named r(198).
   const std::string esampleValues =
-      corc ? std::string() : esampleFitArgs(session, argv, std::string(), 0);
+      corc ? std::string() : esampleFitArgs(session, argv, input.rowIndex, input.headRows);
   argv.push_back("--emit-v");  // BUG-1196: the fit's e(V), joined below
 
   ojson raw;
@@ -400,6 +443,8 @@ ojson runPrais(const eval::ParsedCommand& parsed, SessionState& session) {
   }
 
   ojson block = cobraToEstimationM4(raw, "prais", &session);
+  if (block.contains("coeftable") && raw.contains("df_r") && raw["df_r"].is_number())
+    limitsAtLevelM4(block["coeftable"], *praisLevel, true, raw["df_r"].get<double>());
   block["estimator"] = "prais";
   block["depvar"] = y;
   static const char* kPraisFields[] = {"rho", "dw", "dw_0", "method"};
@@ -414,6 +459,7 @@ ojson runPrais(const eval::ParsedCommand& parsed, SessionState& session) {
   lm.depvar = y;
   captureFitFilterM4(lm, fitArgv);
   lm.dataPath = *session.currentHbin();
+  if (!input.rowIndex.empty()) lm.fitDataPath = input.path;
   (void)esampleInstallOnHead(session, esampleValues, raw, lm);  // e(sample) T2
   lm.result = raw;
   session.setLastModel(lm);

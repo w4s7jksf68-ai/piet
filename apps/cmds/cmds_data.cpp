@@ -15,6 +15,7 @@
 #include <cstdlib>  // getenv (COBRA_MERGE_IO_DIAG)
 #include <fstream>  // cmd_setcol --ones-as reads its 0/1 values file
 #include <limits>  // cmd_append --type-clash force: numeric missing (BUG-550)
+#include <sstream>  // cmd_reshape --jvalues
 #include <unordered_set>  // cmd_append --keepusing membership set (BUG-549)
 
 namespace cecon {
@@ -515,7 +516,7 @@ int cmd_eval(const std::vector<std::string>& a) {
             std::vector<double> knots;
             std::string kl = paren_arg(opts_kl, "knots");
             if (!kl.empty()) for (const auto& s : split_vars(kl)) knots.push_back(std::stod(s));
-            auto nm = fr.mkspline_cubic(stub, var, nk, knots);
+            auto nm = fr.mkspline_cubic(stub, var, nk, knots, storeType);
             std::fprintf(stderr, "mkspline: generated %zu RCS basis cols (%s..)\n", nm.size(), nm.empty() ? "" : nm.front().c_str());
             ++i;
         } else if (f == "--bygen") {
@@ -1690,9 +1691,17 @@ int cmd_reshape(const std::vector<std::string>& a) {
     // rc 0), and the observations they marked do not survive a reshape anyway.
     if (stata) drop_piet_hidden_columns(fr);
     Frame::ReshapeResult r;
-    if (direction == "long") r = stata ? fr.reshape_long_stata(stubs, ivars, jvar, jstring)
+    // --atwl: reshape's atwl() — what replaces a stub's `@` in the long name.
+    const std::string atwl = opt(a, "--atwl");
+    // --jvalues "v1 v2 ...": reshape's j value list (blank-separated words).
+    std::vector<std::string> jvalues;
+    {
+        std::istringstream in(opt(a, "--jvalues"));
+        for (std::string w; in >> w;) jvalues.push_back(w);
+    }
+    if (direction == "long") r = stata ? fr.reshape_long_stata(stubs, ivars, jvar, jstring, atwl, jvalues)
                                        : fr.reshape_long(stubs, ivars, jvar);
-    else if (direction == "wide") r = stata ? fr.reshape_wide_stata(stubs, ivars, jvar, jstring)
+    else if (direction == "wide") r = stata ? fr.reshape_wide_stata(stubs, ivars, jvar, jstring, atwl, jvalues)
                                             : fr.reshape_wide(stubs, ivars, jvar);
     else { std::fprintf(stderr, "reshape: direction must be 'long' or 'wide', got '%s'\n", direction.c_str()); return 2; }
 

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="620" viewBox="0 0 620 430" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, 'Helvetica Neue', Arial, sans-serif" role="img" aria-label="Drawing of the expanded Windows warning window. The app is the PIET setup file and the publisher is Unknown publisher. The Run anyway button at the bottom right has an orange frame and a Click mark. Next to it is a Don’t run button.">
+<defs><filter id="sh7" x="-10%" y="-10%" width="120%" height="125%"><feDropShadow dx="0" dy="5" stdDeviation="7" flood-color="#000" flood-opacity="0.25"/></filter></defs>
+<rect width="620" height="430" fill="#fff"/>
+<rect x="10" y="10" width="600" height="400" fill="#0078d4" stroke="#5aa9e6" stroke-width="1" filter="url(#sh7)"/>
+<rect x="572" y="18" width="30" height="26" fill="#fff"/>
+<text x="587" y="37" font-size="13" text-anchor="middle" fill="#333">✕</text>
+<text x="40" y="96" font-size="26" fill="#fff">Windows protected your PC</text>
+<text font-size="14" fill="#fff"><tspan x="40" y="134">Microsoft Defender SmartScreen prevented an unrecognized app</tspan><tspan x="40" y="158">from starting. Running this app might put your PC at risk.</tspan></text>
+<text font-size="14" fill="#fff"><tspan x="40" y="198">App:</tspan><tspan x="128" y="198">PIET-&lt;version&gt;-setup.exe</tspan><tspan x="40" y="224">Publisher:</tspan><tspan x="128" y="224">Unknown publisher</tspan></text>
+<rect x="346" y="358" width="116" height="36" fill="#fff"/>
+<text x="404" y="381" font-size="14" font-weight="bold" text-anchor="middle" fill="#111">Run anyway</text>
+<rect x="482" y="358" width="116" height="36" fill="#fff"/>
+<text x="540" y="381" font-size="14" font-weight="bold" text-anchor="middle" fill="#111">Don’t run</text>
+<rect x="343" y="355" width="122" height="42" rx="3" fill="none" stroke="#d9480f" stroke-width="2.5"/>
+<circle cx="300" cy="376" r="15" fill="#d9480f" stroke="#fff" stroke-width="1.5"/>
+<text x="300" y="379.5" font-size="10" font-weight="bold" text-anchor="middle" fill="#fff">Click</text>
+<path d="M315 376H325" stroke="#fff" stroke-width="2.5"/>
+<polygon points="333,376 324,370.5 324,381.5" fill="#fff"/>
+</svg>

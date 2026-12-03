@@ -138,6 +138,44 @@ static std::string nlSampleRc(const std::string& message) {
   return std::string();
 }
 
+// nl's other refusals as the engine words them (apps/cmds/cmds_nlgmm.cpp,
+// src/estimators/nlgmm.cpp), with nl.ado's codes: a dependent variable with
+// one value r(498); a hasconstant() parameter that is not one r(498); lnlsq(k)
+// with y - k <= 0 r(482); the optimizer's start with a missing residual r(1400)
+// and a missing derivative r(430). {tag+text prefix, text suffix, rc}; the
+// message shown is the text without its tag; rc "-" is a refusal of PIET's own
+// that keeps the default code.
+static std::string nlRefusalRc(const std::string& message, size_t* tagLen) {
+  struct Row {
+    const char* head;
+    const char* tail;
+    const char* rc;
+  };
+  static const Row kRows[] = {
+      {"[bad_input] ", " has zero variance", "498"},
+      {"[bad_input] ", " not found among parameters check hasconstant() option or try using nl without it", "498"},
+      {"[bad_input] nonpositive value(s) among ", ", cannot log transform", "482"},
+      {"[no_convergence] initial values not feasible", "", "1400"},
+      {"[no_convergence] could not calculate numerical derivatives -- discontinuous region with missing "
+       "values encountered",
+       "", "430"},
+      {"[no_convergence] nl: the variance needs more observations (", "", "2001"},
+      // one cluster: PIET's refusal (no Stata record), shown without its tag
+      {"[no_convergence] insufficient clusters: vce(cluster) requires at least 2 clusters", "", "-"},
+  };
+  for (const Row& r : kRows) {
+    const std::string head = r.head, tail = r.tail;
+    if (message.size() < head.size() + tail.size() || message.rfind(head, 0) != 0) continue;
+    if (!tail.empty() && message.compare(message.size() - tail.size(), tail.size(), tail) != 0) continue;
+    if (tail.empty() && head.back() != '(' && message != head &&
+        std::string(r.rc) != "-")
+      continue;
+    *tagLen = message.find("] ") + 2;
+    return r.rc;
+  }
+  return std::string();
+}
+
 nlohmann::json engineError(const std::string& message, const std::string& code,
                             std::optional<int> lineNumber, std::optional<std::string> context) {
   // BUG-1269: the engine's sample-size refusal (src/core/error.h require_sample)
@@ -171,6 +209,14 @@ nlohmann::json engineError(const std::string& message, const std::string& code,
   if (const std::string rc = nlSampleRc(message); !rc.empty())
     return errorBlock("engine_error", message.substr(9), std::nullopt, lineNumber, context,
                       "r(" + rc + ")");
+  {
+    size_t tagLen = 0;
+    if (const std::string rc = nlRefusalRc(message, &tagLen); rc == "-")
+      return errorBlock("engine_error", message.substr(tagLen), std::nullopt, lineNumber, context);
+    else if (!rc.empty())
+      return errorBlock("engine_error", message.substr(tagLen), std::nullopt, lineNumber, context,
+                        "r(" + rc + ")");
+  }
   // The engine's level range refusal ("<cmd>: --level must be in [10, 99.99] (got
   // 0).", apps/cmds) is Stata's r(198) "level() must be between 10 and 99.99
   // inclusive" for every command that takes level(): vs-stata bank 70443ff6f18044c8
@@ -413,6 +459,12 @@ std::string coarseRc(const nlohmann::ordered_json& block) {
     // carries it (vs-stata bank 2026-11-10: ivregress x2, ivreghdfe x1).
     if (lower.find("under-identified: fewer instruments than endogenous") != std::string::npos)
       return "481";
+    // ivprobit / ivtobit refusing to omit a collinear endogenous regressor: r(498) in
+    // each ado's words (ivprobit.ado CheckEndogDropped "dropping an endogenous variable
+    // is not allowed"; ivrmcollin "may not drop an endogenous regressor").
+    if (lower.find("dropping an endogenous variable is not allowed") != std::string::npos ||
+        lower.find("may not drop an endogenous regressor") != std::string::npos)
+      return "498";
     // The engine's missing-column refusals: "[missing_column] column not found:
     // X" (feols/fepois/iv), "[missing_column] logit: column 'X' not found in
     // dataset", collapse's "no column: X". Stata: "variable X not found" r(111)

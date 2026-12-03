@@ -3,6 +3,7 @@
 #include <unordered_map>
 #include "options.h"
 #include "handler_declarations.h"
+#include "piet/handlers/gtools_aliases.h"
 
 namespace piet::dispatch_detail {
 
@@ -370,26 +371,37 @@ const piet::eval::OptVocab& kVocabReplace = piet::eval::registerOptVocab(
     {"replace"}, {{"nopromote"},
      {}});
 
+// nl (nl.sthlp): the options runNlM4 implements, then the rest of Stata's list.
 const piet::eval::OptVocab& kVocabNlGmm = piet::eval::registerOptVocab(
-    {"nl"}, {{"instruments", "onestep", "vce", "vcov", "robust", "cluster", "level"},
-     {}});
+    {"nl"}, {{"vce", "robust", "cluster", "level", "variables", "lnlsq", "hc2", "hc3", "iterate",
+              "noconstant", "hasconstant", "nolog", "log", "tolerance", "ltolerance", "nrtolerance",
+              "nonrtolerance", "eps", "delta", "epsilon", "initial", "nodots"},
+     {"from", "leave", "title", "title2", "mse1", "constraints", "parameters", "nparameters",
+      "define", "search", "minderiv", "trace", "showstep", "showtolerance", "gradient", "hessian",
+      "difficult", "coeflegend"},
+     // nl.ado's one- and two-letter stems, below the prefix rule's floor:
+     // INitial(), Hasconstant(), Level(), Robust (runNlM4 holds every option to
+     // its stem: nl_estimation.cpp kNlOptSpellings)
+     {{"in", "initial"}, {"h", "hasconstant"}, {"l", "level"}, {"r", "robust"}}});
 
 // gmm's interactive syntax (gmm.sthlp). `robust`, `cluster()` and `vcov()` are not
 // options of the interactive version (bank 3e172cb0 "robust not allowed with
 // interactive version", 754172e1 vcov(), r(198)).
 const piet::eval::OptVocab& kVocabGmm = piet::eval::registerOptVocab(
     {"gmm"}, {{"instruments", "onestep", "twostep", "igmm", "winitial", "wmatrix", "vce", "level",
-               "nolog", "log"},
+               "nolog", "log", "nodots"},
      {}});
 
 const piet::eval::OptVocab& kVocabMixed = piet::eval::registerOptVocab(
     {"mixed"}, {{"vce", "vcov", "robust", "cluster", "level"},
      {}});
 
-// BUG-1500: `twostep`, ivprobit's Newey two-step estimator (runIvMl); ivtobit's
-// two-step form is refused there by name.
+// BUG-1500: `twostep`, Newey's two-step estimator (runIvMl). iterate(#) stops the
+// ML fit's Newton steps, log/nolog choose the iteration log (PIET draws none), first
+// shows the reduced-form equation (ML) or the first-stage regressions (two-step).
 const piet::eval::OptVocab& kVocabIvMl = piet::eval::registerOptVocab(
-    {"ivprobit", "ivtobit"}, {{"vce", "vcov", "robust", "cluster", "ll", "ul", "level", "twostep"},
+    {"ivprobit", "ivtobit"}, {{"vce", "vcov", "robust", "cluster", "ll", "ul", "level", "twostep",
+                               "iterate", "nolog", "log", "first"},
      {}});
 
 const piet::eval::OptVocab& kVocabFracreg = piet::eval::registerOptVocab(
@@ -563,21 +575,22 @@ const std::unordered_set<std::string> kExportDelimKnown = {"delimiter", "delim",
 
 const std::unordered_set<std::string> kExportDelimUnimpl = {};
 
-// AER scope-2 W3a: `sheet()` and `sheetreplace`/`sheetmodify` land; `cell()`
-// (a start cell for the rectangle) and `keepcellfmt` (needs a styles part this
-// writer does not author) stay named gaps.
-// keepcellfmt is accepted: this writer authors no styles part, so there is no
-// cell format to keep, and a sheetreplace keeps every other part of the
-// workbook verbatim (w2ar dx_exx_sheetreplace_keep rc 0, log:1207).
+// AER scope-2 W3a: `sheet()` and `sheetreplace`/`sheetmodify` land, and
+// `cell()` places the rectangle.
+// keepcellfmt: under sheetmodify every overwritten cell keeps its style index
+// (font, fill, border, number format) and the column's 0.00 format is not
+// written (xlsx::writeSheetInto, spreadsheet_export.cpp); a sheetreplace or a
+// new workbook has no existing cell style to keep (w2ar
+// dx_exx_sheetreplace_keep rc 0, log:1207).
 const std::unordered_set<std::string> kExportExcelKnown = {"replace", "nolabel", "firstrow",
                                                            "sheet", "sheetreplace", "sheetmodify",
-                                                           "keepcellfmt"};
+                                                           "keepcellfmt", "cell", "locale"};
 
 // `datestring()`/`missing()` are deliberately NOT listed: adding `datestring`
 // would make `da` an ambiguous prefix against export delimited's `datafmt` in
 // the per-command union, trading one honest message for a worse one on a
 // spelling that already resolved.
-const std::unordered_set<std::string> kExportExcelUnimpl = {"cell", "locale"};
+const std::unordered_set<std::string> kExportExcelUnimpl = {};
 
 // AER scope-2 W3a: `varnames`/`rowrange`/`colrange`/`numericcols`/`encoding`
 // land. BUG-477: `case` for DELIMITED lands too -- it is a DIFFERENT rule
@@ -802,8 +815,13 @@ const piet::eval::OptVocab& kVocabPredict = piet::eval::registerOptVocab(
 const piet::eval::OptVocab& kVocabIvreg2 = piet::eval::registerOptVocab(
     {"ivreg2", "xtivreg2"}, {{"r", "robust", "cl", "cluster", "gmm2s", "fe", "small",
                               "vce", "vcov", "gmm", "absorb", "noconstant", "nocons", "level",
-                              "first", "partial", "ffirst", "savefirst", "savefprefix"},
-     {"sfirst", "saverfprefix"}});
+                              "first", "partial", "ffirst", "savefirst", "savefprefix",
+                              // m15 S2b: read by runIvreg2 for the native fit (ivreg2_native.cpp)
+                              "sfirst", "saverfprefix", "savesfirst", "savesfprefix", "rf", "saverf",
+                              "liml", "cue", "coviv", "fuller", "kclass", "bw", "kernel", "dkraay",
+                              "kiefer", "center", "orthog", "endogtest", "redundant", "noid",
+                              "nocollin", "fwl", "dofminus", "sdofminus", "fd"},
+     {}});
 
 // estimates/eststo: `estimates table` is the one sub-form carrying options and
 // runEstimatesTable (tables/estimates_table.cpp) reads b/se/stats. B4-W3b moved `title` and
@@ -1451,6 +1469,20 @@ OptKeyResolution resolveOptionKeyForCommand(const std::string& cmd, const std::s
     bare.exactOnly = true;
     return bare;
   }
+  // gstats: gstats.ado parses its own options first and hands the rest to the sub-command's
+  // syntax, so a spelling means what the sub-command's syntax line says (gtools 1.x; the bank's
+  // generated gstats rows were measured under winsor and summarize only, and `gstats tabstat
+  // price, s(mean sd)` is statistics(), not winsor's suffix()). A spelling neither line knows is
+  // passed on as typed, for the handler to refuse.
+  if (cmd == "gstats" && (form == 1 || form == 2)) {
+    if (const auto full = handlers::gstatsOptionSpelling(sub, key, form == 2)) {
+      OptKeyResolution r;
+      r.resolved = *full;
+      r.exactOnly = true;
+      r.stage = "gstats";
+      return r;
+    }
+  }
   if (form == 1 || form == 2) {
     static const std::set<std::string> kBankSubcommandKeyed = {
         "bcal", "duplicates", "estat", "estpost", "export", "graph", "import", "reshape", "twoway"};
@@ -1629,6 +1661,14 @@ OptKeyResolution resolveOptionKeyForCommand(const std::string& cmd, const std::s
       {"proportion", {{"nolegend", 3}}},
       // teffects ra / nnmatch `l:evel(#)` (teffects_ra.sthlp, teffects_nnmatch.sthlp).
       {"teffects", {{"level", 1}}},
+      // margins `Level(cilevel)` (_marg_work.class's parse syntax line; the replay's
+      // `Level(passthru)` in _marg_report.ado): `margins, l(90)` is the 90% table. The
+      // generated table holds margins complete without it, from before PIET took
+      // level() there (BUG-1997).
+      {"margins", {{"level", 1}}},
+      // stcox `Level(cilevel)` (stcox.ado's syntax line): `stcox ..., l(90)` is the 90%
+      // table, which the engine builds once the option reaches it (BUG-1998).
+      {"stcox", {{"level", 1}}},
       // estadd: the capitals of its sub-verbs' syntax lines (summ / ysumm `MEan SUm MIn MAx
       // RAnge sd Var cv SEMean SKewness Kurtosis MEDian ...`, every sub-verb's `Prefix()
       // Replace`): `me` is mean beside MEDian, `v` var, `k` kurtosis, `r` replace and `p()`

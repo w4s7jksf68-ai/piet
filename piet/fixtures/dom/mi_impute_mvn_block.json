@@ -1,0 +1,44 @@
+{
+ "type": "mi",
+ "subcommand": "impute",
+ "title": "Multivariate imputation",
+ "title2": "Multivariate normal regression",
+ "imputations": 2,
+ "added": 2,
+ "updated": 0,
+ "first_m": 1,
+ "last_m": 2,
+ "header2": [
+  {
+   "left": "Prior: uniform",
+   "label": "Iterations",
+   "value": 200.0
+  },
+  {
+   "left": "",
+   "label": "burn-in",
+   "value": 100.0
+  },
+  {
+   "left": "",
+   "label": "between",
+   "value": 100.0
+  }
+ ],
+ "rows": [
+  {
+   "variable": "price",
+   "complete": 68,
+   "incomplete": 6,
+   "imputed": 6,
+   "total": 74
+  },
+  {
+   "variable": "mpg",
+   "complete": 69,
+   "incomplete": 5,
+   "imputed": 5,
+   "total": 74
+  }
+ ]
+}

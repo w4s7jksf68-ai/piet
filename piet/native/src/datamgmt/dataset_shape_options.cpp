@@ -107,8 +107,8 @@ const piet::eval::OptVocab& kVocabSample =
 
 const piet::eval::OptVocab& kVocabSplitsample = piet::eval::registerOptVocab(
     {"splitsample"}, {{"generate", "nsplit", "rseed", "show", "split", "values", "cluster",
-                       "strok", "percent"},
-                      {"strata", "balance", "rround"},
+                       "strok", "percent", "balance", "rround"},
+                      {"strata"},
                       {{"value", "values"}, {"cl", "cluster"}}});
 
 // `double` asks for double storage, which is what this build's frame already
@@ -155,7 +155,9 @@ const piet::eval::OptVocab& kVocabPctile = piet::eval::registerOptVocab(
                  {{"n", "nquantiles"}, {"g", "genp"}}});
 
 const piet::eval::OptVocab& kVocabPctileR = piet::eval::registerOptVocab(
-    {"_pctile"}, {{"nquantiles", "nq", "percentiles", "p", "altdef"}, {}});
+    {"_pctile"}, {{"nquantiles", "nq", "percentiles", "p", "altdef"}, {},
+                  // Nquantiles(): `n(10)` is nquantiles(10) (bank 46c5f25a8a3d7ca7).
+                  {{"n", "nquantiles"}}});
 
 namespace {
 

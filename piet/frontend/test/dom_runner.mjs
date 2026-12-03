@@ -617,6 +617,90 @@ suite('vs-stata s4_lin_b: oaxaca draws its header, definitions, equation section
   check(ctx, noHead[0].startsWith('──') && !noHead.includes('hc: grade ttl_exp'), 'noheader starts on the rule; nolegend drops the legend');
 });
 
+suite('m15 S2d: ivprobit first draws every equation; twostep first draws the first-stage regressions above the table', (ctx) => {
+  // the blocks runIvMl produced for `ivprobit foreign mpg (weight = length displacement), first` (bank
+  // 58e5a2c8) and `..., twostep first` (bank aca74361) on auto.dta
+  const ml = {"type": "estimation", "estimator": "ivprobit", "depvar": "", "n_obs": 74, "coeftable": [{"b": -0.0027059959695587637, "ci_hi": -0.0016063195527659746, "ci_lo": -0.0038056723863515527, "name": "weight", "p": 1.4146962027063774e-06, "se": 0.0005610697061103655, "t": -4.822922963205715}, {"b": -0.13350801064638565, "ci_hi": -0.0362743179484181, "ci_lo": -0.2307417033443532, "name": "mpg", "p": 0.007120520402211773, "se": 0.049609938480979505, "t": -2.6911545294008525}, {"b": 9.973874379135667, "ci_hi": 14.833211863780884, "ci_lo": 5.11453689449045, "name": "_cons", "p": 5.7495667018888715e-05, "se": 2.4792993764043887, "t": 4.022860036209225}], "converged": true, "iters": 3, "chi2": 25.38923951653316, "p_chi2": 3.0675855908697674e-06, "ll": -520.2275059267761, "df_chi2": 2, "outcomes": [{"depvar": "foreign", "coeftable": [{"name": "weight", "b": -0.0027059959695587637, "se": 0.0005610697061103655, "t": -4.822922963205715, "p": 1.4146962027063812e-06, "ci_lo": -0.0038056723863515527, "ci_hi": -0.0016063195527659746}, {"name": "mpg", "b": -0.13350801064638565, "se": 0.049609938480979505, "t": -2.6911545294008525, "p": 0.007120520402211779, "ci_lo": -0.23074170334435318, "ci_hi": -0.03627431794841811}, {"name": "_cons", "b": 9.973874379135667, "se": 2.4792993764043887, "t": 4.022860036209225, "p": 5.7495667018888715e-05, "ci_lo": 5.11453689449045, "ci_hi": 14.833211863780885}], "r2": null, "r2_within": null, "dof_resid": null}, {"depvar": "weight", "coeftable": [{"name": "mpg", "b": -15.54308282672444, "se": 6.631534846816807, "t": -2.3438137905865415, "p": 0.01908769840665984, "ci_lo": -28.540652288707726, "ci_hi": -2.5455133647411543}, {"name": "length", "b": 19.24047287216925, "se": 2.255893284864598, "t": 8.528981845577013, "p": 1.4764135293262277e-17, "ci_lo": 14.81900328086888, "ci_hi": 23.661942463469618}, {"name": "displacement", "b": 3.0319426254233957, "se": 0.45748700751609417, "t": 6.627385205724631, "p": 3.416851602097351e-11, "ci_lo": 2.1352845672968463, "ci_hi": 3.928600683549945}, {"name": "_cons", "b": -863.6178382498351, "se": 475.83190111973016, "t": -1.8149641422056089, "p": 0.06952942017526344, "ci_lo": -1796.2312271397304, "ci_hi": 68.99555064006017}], "r2": null, "r2_within": null, "dof_resid": null}, {"depvar": "/athrho2_1 /lnsigma2", "coeftable": [{"name": "/athrho2_1", "b": 0.4658406889568917, "se": 0.2305332872804573, "t": 2.020709002384411, "p": 0.04330989738069184, "ci_lo": 0.014003748649569603, "ci_hi": 0.9176776292642137}, {"name": "/lnsigma2", "b": 5.278502356751111, "se": 0.08252082661818569, "t": 63.9656990007399, "p": 0.0, "ci_lo": 5.116764508604993, "ci_hi": 5.440240204897229}, {"name": "corr(e.weight,e.foreign)", "b": 0.43483255216628264, "se": 0.18694420353155405, "t": null, "p": null, "ci_lo": 0.014002833319771094, "ci_hi": 0.7247969108357127}, {"name": "sd(e.weight)", "b": 196.0760034462582, "se": 16.180353884375453, "t": null, "p": null, "ci_lo": 166.79483239593176, "ci_hi": 230.49754345024164}], "r2": null, "r2_within": null, "dof_resid": null}]};
+  const ts = {"type": "estimation", "estimator": "ivprobit", "depvar": "", "n_obs": 74, "coeftable": [{"b": -0.0018054991426698045, "ci_hi": 0.00014151739263358213, "ci_lo": -0.003752515677973191, "name": "weight", "p": 0.06913974438476685, "se": 0.0009933940371666034, "t": -1.8175055165617042}, {"b": -0.09155591343264304, "ci_hi": 0.04672803050425979, "ci_lo": -0.22983985736954587, "name": "mpg", "p": 0.1944023294836638, "se": 0.07055432907322223, "t": -1.2976654251452817}, {"b": 6.891799806550028, "ci_hi": 14.664668015515291, "ci_lo": -0.8810684024152345, "name": "_cons", "p": 0.08224630931518231, "se": 3.9658219591159103, "t": 1.7377985894471164}], "chi2": 3.3914643116010583, "p_chi2": 0.18346485498458287, "method": "twostep", "df_m": 2, "df_chi2": 2, "preamble": ["first-stage regression", "      Source |       SS           df       MS      Number of obs   =        74\n-------------+----------------------------------   F(3, 70)        =    339.70\n       Model |  41260092.1         3    13753364   Prob > F        =    0.0000\n    Residual |  2834086.24        70  40486.9462   R-squared       =    0.9357\n-------------+----------------------------------   Adj R-squared   =    0.9330\n       Total |  44094178.4        73  604029.841   Root MSE        =    201.21\n\n------------------------------------------------------------------------------\n      weight | Coefficient  Std. err.      t    P>|t|     [95% conf. interval]\n-------------+----------------------------------------------------------------\n      length |   20.27092   2.267172     8.94   0.000     15.74919    24.79265\ndisplacement |    2.80516   .4697959     5.97   0.000     1.868181    3.742138\n         mpg |  -14.92739   6.773339    -2.20   0.031    -28.43639   -1.418388\n       _cons |  -1025.641   479.1056    -2.14   0.036    -1981.187   -70.09531\n------------------------------------------------------------------------------"]};
+  const t = formatEstimation(ml);
+  check(ctx, t.includes('── foreign') && t.includes('── weight') && t.includes('/athrho2_1 /lnsigma2'),
+    'first: one section per equation (structural, reduced form, ancillary)');
+  check(ctx, /length │\s+19\.24047/.test(t) && t.includes('/athrho2_1') && t.includes('sd(e.weight)'),
+    'first: the reduced-form rows, the ancillary parameters and their transforms');
+  const plain = formatEstimation({ ...ml, outcomes: undefined });
+  check(ctx, !plain.includes('length') && !plain.includes('/athrho2_1'), 'without first: the structural equation alone');
+  document.body.innerHTML =
+    '<div id="console-wrap"><div id="console-body"></div></div><div id="console-empty"></div>';
+  initConsole(document.getElementById('console-body'), document.getElementById('console-empty'), null);
+  clearConsole();
+  appendBlock(ts);
+  const pre = document.querySelector('#console-body .est-preamble');
+  const lines = pre ? pre.textContent.split('\n') : [];
+  check(ctx, lines[0] === 'first-stage regression' &&
+    lines.includes('       Model |  41260092.1         3    13753364   Prob > F        =    0.0000') &&
+    lines.includes('      length |   20.27092   2.267172     8.94   0.000     15.74919    24.79265'),
+    'twostep first: the first-stage regression as Stata prints it, above the two-step table');
+  const body = document.querySelector('#console-body .block-estimation').textContent;
+  check(ctx, body.indexOf('first-stage regression') < body.indexOf('-.0018055'), 'the preamble precedes the two-step coefficients');
+  clearConsole();
+});
+
+suite('m15 S2d r2: an ivprobit fit that ends non-concave prints . for the parameters its generalized inverse dropped', (ctx) => {
+  // the block runIvMl produced for `ivprobit foreign mpg (weight = length displacement) if rep78==5, first`
+  // (vs-stata bank 2eb95e73, group rep78 == 5: `weight | .0084858  .  .  .  .  .`, `corr(...) | -.9998783  .  .  .`)
+  const g5 = {"type": "estimation", "estimator": "ivprobit", "depvar": "", "n_obs": 11, "coeftable": [{"b": 0.008488082241537132, "ci_hi": null, "ci_lo": null, "name": "weight", "p": null, "se": null, "t": null, "se_missing": true}, {"b": 0.21359274682205703, "ci_hi": null, "ci_lo": null, "name": "mpg", "p": null, "se": null, "t": null, "se_missing": true}, {"b": -23.980273812198796, "ci_hi": null, "ci_lo": null, "name": "_cons", "p": null, "se": null, "t": null, "se_missing": true}], "converged": false, "iters": 300, "chi2": null, "p_chi2": null, "ll": -63.313358165618865, "df_chi2": 0, "outcomes": [{"depvar": "foreign", "coeftable": [{"name": "weight", "b": 0.008488082241537132, "se": null, "t": null, "p": null, "ci_lo": null, "ci_hi": null, "se_missing": true}, {"name": "mpg", "b": 0.21359274682205703, "se": null, "t": null, "p": null, "ci_lo": null, "ci_hi": null, "se_missing": true}, {"name": "_cons", "b": -23.980273812198796, "se": null, "t": null, "p": null, "ci_lo": null, "ci_hi": null, "se_missing": true}], "r2": null, "r2_within": null, "dof_resid": null}, {"depvar": "weight", "coeftable": [{"name": "mpg", "b": 12.119567974750648, "se": 6.977098446405517, "t": 1.7370498736468947, "p": 0.08237836803712657, "ci_lo": -1.5552936967945286, "ci_hi": 25.794429646295825}, {"name": "length", "b": 19.992267733182302, "se": 5.0738940333772335, "t": 3.9402217708270215, "p": 8.140631728937536e-05, "ci_lo": 10.047618166390254, "ci_hi": 29.93691729997435}, {"name": "displacement", "b": 10.518157020981892, "se": 2.622275570232998, "t": 4.011079972059275, "p": 6.044163090347959e-05, "ci_lo": 5.378591345785983, "ci_hi": 15.657722696177801}, {"name": "_cons", "b": -2579.700273184239, "se": 883.3757779066426, "t": -2.9202750830427098, "p": 0.0034972253742468545, "ci_lo": -4311.084982696312, "ci_hi": -848.3155636721658}], "r2": null, "r2_within": null, "dof_resid": null}, {"depvar": "/athrho2_1 /lnsigma2", "coeftable": [{"name": "/athrho2_1", "b": -4.883449020676622, "se": null, "t": null, "p": null, "ci_lo": null, "ci_hi": null, "se_missing": true}, {"name": "/lnsigma2", "b": 4.336821302353323, "se": 0.2132007034834005, "t": 20.341496212234507, "p": 5.521987476192421e-92, "ci_lo": 3.918955602047255, "ci_hi": 4.7546870026593915}, {"name": "corr(e.weight,e.foreign)", "b": -0.9998853708218011, "se": null, "t": null, "p": null, "ci_lo": null, "ci_hi": null, "se_missing": true, "no_test": true}, {"name": "sd(e.weight)", "b": 76.46409638427247, "se": 16.30219914034943, "t": null, "p": null, "ci_lo": 50.3478341347281, "ci_hi": 116.12729993941146}], "r2": null, "r2_within": null, "dof_resid": null}]};
+  const plain = formatEstimation({ ...g5, outcomes: undefined });
+  check(ctx, /weight │\s+\.00848808\s+\.\s+\.\s+\.\s+\.\s+\.\s*$/m.test(plain) &&
+    /_cons │\s+-23\.98027\s+\.\s+\.\s+\.\s+\.\s+\.\s*$/m.test(plain),
+    'a dropped coefficient: its estimate, then . for se, z, p and both limits');
+  const all = formatEstimation(g5);
+  check(ctx, /corr\(e\.weight,e\.foreign\) │\s+-\.9998854\s+\.\s{20,}\.\s+\.\s*$/m.test(all),
+    'a dropped transform: . for se and both limits, the test cells blank');
+  check(ctx, /length │\s+19\.99227\s+5\.073894\s+3\.94/.test(all) && /sd\(e\.weight\) │\s+76\.4641\s+16\.3022/.test(all),
+    'the parameters the fit kept print as before');
+});
+
+suite('m15 S2d r3: an unconverged ml fit prints "convergence not achieved" above its table and, at rc 0, the warning under it', (ctx) => {
+  // piet/fixtures/dom/ivml_unconverged_blocks.json: the reply PIET gave on auto.dta for
+  // `ivprobit foreign mpg (weight = length displacement), iterate(2)` (rc 0; bank 7156a9c5),
+  // the same `if rep78==5` (r(430); bank 2eb95e73 group 5), `logit foreign mpg weight,
+  // iterate(2)`, `sureg (price mpg weight) (trunk length weight), isure iterate(2)` (bank
+  // 130a868d: the first line only) and the converged ivprobit.
+  const est = loadFix('dom/ivml_unconverged_blocks.json').blocks.filter(b => b.type === 'estimation');
+  const [iter2, cap430, logit2, sureg2, conv] = est;
+  check(ctx, iter2.converged === false && cap430.converged === false && cap430.rc === 430 &&
+    conv.converged === true && sureg2.estimator === 'reg3', 'the fixture holds the five fits');
+  document.body.innerHTML =
+    '<div id="console-wrap"><div id="console-body"></div></div><div id="console-empty"></div>';
+  initConsole(document.getElementById('console-body'), document.getElementById('console-empty'), null);
+  const drawn = (block) => {
+    clearConsole();
+    appendBlock(block);
+    const div = document.querySelector('#console-body .block-estimation');
+    const pres = div ? [...div.querySelectorAll('pre')] : [];
+    const table = pres.findIndex(p => p.className === 'coeftable');
+    return {
+      before: pres.slice(0, table).filter(p => p.classList.contains('est-convergence')).map(p => p.textContent),
+      after: pres.slice(table + 1).filter(p => p.classList.contains('est-convergence')).map(p => p.textContent),
+    };
+  };
+  const a = drawn(iter2);
+  check(ctx, a.before.join('|') === 'convergence not achieved' && a.after.join('|') === 'Warning: Convergence not achieved.',
+    'iterate(2): "convergence not achieved" above the table, the warning under it');
+  const b = drawn(cap430);
+  check(ctx, b.before.join('|') === 'convergence not achieved' && b.after.length === 0,
+    'r(430): the line above the table, no warning (the error follows)');
+  const c = drawn(logit2);
+  check(ctx, c.before.length === 1 && c.after.join('|') === 'Warning: Convergence not achieved.',
+    'logit, iterate(2): the same lines');
+  const d = drawn(sureg2);
+  check(ctx, d.before.join('|') === 'convergence not achieved' && d.after.length === 0,
+    'sureg, isure: the line above the table only');
+  const e = drawn(conv);
+  check(ctx, e.before.length === 0 && e.after.length === 0, 'a converged fit: neither line');
+  clearConsole();
+});
+
 suite('vs-stata s4_lin_b: teffects ra prints the effect and POmean rows; aequations adds the outcome models', (ctx) => {
   // the block runTeffects produced for `teffects ra (wage age grade ttl_exp) (union)` (nlsw88)
   const te = {"type": "estimation", "estimator": "teffects", "subcmd": "ra", "depvar": "wage", "n_obs": 1876.0, "vcov_type": "robust", "level": 95.0, "coeftable": [{"name": "ATE:r1vs0.union", "b": 1.0299423902248313, "se": 0.19492599409684408, "t": 5.283761126867104, "z": 5.283761126867104, "p": 1.2655825216008113e-07, "ci_lo": 0.6478944621443498, "ci_hi": 1.4119903183053129}, {"name": "POmean:0.union", "b": 7.330324523889565, "se": 0.10870582768752181, "t": 67.43267292863824, "z": 67.43267292863824, "p": 0.0, "ci_lo": 7.1172650167124045, "ci_hi": 7.543384031066725}, {"name": "OME0:age", "b": -0.05890985765182149, "se": 0.029729385335809072, "t": -1.981536348175504, "z": -1.981536348175504, "p": 0.0475311573228837, "ci_lo": -0.11717838219252048, "ci_hi": -0.0006413331111224936}, {"name": "OME0:grade", "b": 0.6478756910580391, "se": 0.04642721080487657, "t": 13.95465460505304, "z": 13.95465460505304, "p": 2.947260552612576e-44, "ci_lo": 0.5568800299778321, "ci_hi": 0.7388713521382461}, {"name": "OME0:ttl_exp", "b": 0.2720020561259013, "se": 0.019052766023107678, "t": 14.276250272323205, "z": 14.276250272323205, "p": 3.0771903213928783e-46, "ci_lo": 0.23465932091474181, "ci_hi": 0.3093447913370608}, {"name": "OME0:_cons", "b": -2.3741377256516616, "se": 1.266130061397185, "t": -1.8751136222386038, "z": -1.8751136222386038, "p": 0.060777093894208344, "ci_lo": -4.855707045733632, "ci_hi": 0.1074315944303083}, {"name": "OME1:age", "b": 0.06691641246756547, "se": 0.056392041042380735, "t": 1.1866286665750452, "z": 1.1866286665750452, "p": 0.23537412335960903, "ci_lo": -0.043609956990205326, "ci_hi": 0.17744278192533627}, {"name": "OME1:grade", "b": 0.5086369866395174, "se": 0.05864196636426815, "t": 8.673600463531544, "z": 8.673600463531544, "p": 4.186674381490232e-18, "ci_lo": 0.3937008445829426, "ci_hi": 0.6235731286960922}, {"name": "OME1:ttl_exp", "b": 0.24092379316780624, "se": 0.034106884439355105, "t": 7.063787769773839, "z": 7.063787769773839, "p": 1.6202414684048841e-12, "ci_lo": 0.17407552804180065, "ci_hi": 0.3077720582938118}, {"name": "OME1:_cons", "b": -4.048338782174956, "se": 2.364386676125182, "t": -1.7122151901183431, "z": -1.7122151901183431, "p": 0.08685701911858926, "ci_lo": -8.682451512906681, "ci_hi": 0.5857739485567697}], "aequations": false};
@@ -719,6 +803,16 @@ suite('tabulate: one-way plot draws frequencies and asterisk bars (bank a5db8a76
   check(ctx, bars.length === 5 && bars[2] === widest && bars[0] === Math.round(2000 * widest / 30000) &&
     bars[3] === Math.round(18000 * widest / 30000), 'larger frequencies are scaled so the largest fills the line');
   check(ctx, /Total │\s+69000$/.test(formatTabulate(scaled)), 'the Total line shows the frequency alone');
+});
+
+// m15 S12e: `missings table` heads its tabulation with the count's label wrapped into the stub,
+// right-aligned, the column titles on the last line (bank fc0610a04e72abb3, f52a2dec49fd787d). The
+// block is the handler's own answer for `missings table` on x = 1 . 3, y = . . 4.
+suite('missings table: the stub shows "# of" / "missing" / "values", not the working variable', (ctx) => {
+  const t = formatTabulate(loadFix('dom/missings_table_oneway.json')).split('\n');
+  check(ctx, t[0] === '   # of │' && t[1] === 'missing │' && /^ values │\s+Freq\.\s+Percent\s+Cum\.$/.test(t[2]),
+    'three heading lines, right-aligned, the last with Freq. Percent Cum.');
+  check(ctx, !t.join('\n').includes('__scratch'), 'no scratch variable name is drawn');
 });
 
 suite('tabulate: two-way summarize() draws its cells and the line options (bank bf9a5a5d-like aw, 82d7a614)', (ctx) => {
@@ -2723,6 +2817,52 @@ suite('BS-026: tabstat by() renders the total table + an honest engine-pending n
         `tabstat by(): DOM still contains the real total value ${expected} for ${v}/${s}`);
     }
   }
+});
+
+suite('vs-stata m15 S12c: native tabstat by() keeps its own drawing (the gtools layout is keyed on the block\'s gtools field)', (ctx) => {
+  // the block `tabstat price mpg, by(foreign) nototal` produced (auto.dta). Native tabstat's
+  // drawing is main 5ac9f50d's; only a block carrying `gtools` takes gtools' layout.
+  const block = {"type": "estimation", "estimator": "tabstat", "depvar": "", "n_obs": 74, "by": "foreign", "stats": ["mean"], "vars": ["price", "mpg"], "groups": [{"stats": {"mpg": {"mean": 19.826923076923077}, "price": {"mean": 6072.423076923077}}, "value": 0.0}, {"stats": {"mpg": {"mean": 24.772727272727273}, "price": {"mean": 6384.681818181818}}, "value": 1.0}]};
+  const lines = formatEstimation(block).split('\n');
+  check(ctx, !lines.some(l => /\bvariable\s*[|│]/.test(l) || /^\s*0\s+price/.test(l)),
+    `native tabstat is not drawn in gtools' layout (got ${JSON.stringify(lines.slice(0, 3))})`);
+  check(ctx, formatSummarize({ ...block, type: 'summarize', stats: undefined }) === '(no summary)',
+    'a summarize block without a gtools field does not take the gtools layout');
+});
+
+suite('vs-stata m15 S12c: gstats sum with weights draws gtools\' weighted detail panel (real block, bank 26c680b8d972df2e)', (ctx) => {
+  // the block `gstats sum price mpg [aweight=weight]` produced (auto.dta); the expected lines are
+  // Stata's log of the bank cell (its rule is the console's ─).
+  const block = {"type": "summarize", "stats": {}, "gtools": {"layout": "detail", "weighted": true, "panels": [{"title": "Price", "pct": ["     3291", "     3798", "     3955", "     4424", "     5189", "     7827", "    11995", "    13594", "    15906"], "smallest": ["     3291", "     3291", "     3291", "     3291"], "largest": ["    15906", "    15906", "    15906", "    15906"], "obs": "74", "sum_w": "223,440", "mean": " 6568.637", "sd": " 3225.219", "var": " 1.04e+07", "skewness": " 1.370777", "kurtosis": " 3.729731"}, {"title": "Mileage (mpg)", "pct": ["       12", "       14", "       14", "       16", "       19", "       23", "       28", "       30", "       35"], "smallest": ["       12", "       12", "       12", "       12"], "largest": ["       41", "       41", "       41", "       41"], "obs": "74", "sum_w": "223,440", "mean": " 20.11153", "sd": " 5.400251", "var": " 29.16271", "skewness": " 1.121803", "kurtosis": " 4.694955"}]}};
+  const got = formatSummarize(block).split('\n').map(l => l.replace(/─/g, '-'));
+  const want = ["                            Price                            ", "-------------------------------------------------------------", "      Percentiles      Smallest                              ", "                     (weighted)                              ", "  1%         3291          3291                              ", "  5%         3798          3291                              ", " 10%         3955          3291      Obs                   74", " 25%         4424          3291      Sum of Wgt.      223,440", "                                                             ", " 50%         5189                    Mean            6568.637", "                        Largest      Std. Dev.       3225.219", "                     (weighted)                              ", " 75%         7827         15906                              ", " 90%        11995         15906      Variance        1.04e+07", " 95%        13594         15906      Skewness        1.370777", " 99%        15906         15906      Kurtosis        3.729731"];
+  want.forEach((w, i) => check(ctx, got[i] === w, `line ${i}: ${JSON.stringify(got[i])} is Stata's ${JSON.stringify(w)}`));
+  check(ctx, got.length === 2 * want.length + 1 && got[want.length] === '', `two panels, a blank line between (got ${got.length} lines)`);
+});
+
+suite('vs-stata m15 S12c: gstats sum, by() draws gtools\' one wide table of 25 statistics (real block, bank 928d089a9811ed74)', (ctx) => {
+  const block = {"type": "summarize", "stats": {}, "gtools": {"layout": "table", "kby": 1, "show_stub": true, "per": 2, "nosep": false, "head": ["foreign", "variable", "n", "sum_w", "sum", "mean", "min", "max", "sd", "variance", "p1", "p5", "p10", "p25", "median", "p75", "p90", "p95", "p99", "skewness", "kurtosis", "select2", "select3", "select4", "select-4", "select-3", "select-2"], "rows": [["Domestic", "price", "52", "52", "   315766", " 6072.423", "     3291", "    15906", " 3097.104", "  9592055", "     3291", "     3667", "     3955", "     4184", "   4782.5", "     6234", "    11385", "    13594", "    15906", " 1.777939", " 5.090316", "     3299", "     3667", "     3799", "    13466", "    13594", "    14500"], [" ", "mpg", "52", "52", "     1031", " 19.82692", "       12", "       34", " 4.743297", " 22.49887", "       12", "       14", "       14", "     16.5", "       19", "       22", "       26", "       29", "       34", " .7712432", " 3.441459", "       12", "       14", "       14", "       28", "       29", "       30"], ["Foreign", "price", "22", "22", "   140463", " 6384.682", "     3748", "    12990", " 2621.915", "  6874439", "     3748", "     3798", "     3895", "     4499", "     5759", "     7140", "     9735", "    11995", "    12990", " 1.215236", " 3.555178", "     3798", "     3895", "     3995", "     9690", "     9735", "    11995"], [" ", "mpg", "22", "22", "      545", " 24.77273", "       14", "       41", " 6.611187", " 43.70779", "       14", "       17", "       17", "       21", "     24.5", "       28", "       35", "       35", "       41", "  .657329", "  3.10734", "       17", "       17", "       18", "       31", "       35", "       35"]], "extrasep": [false, false, false, false, false]}};
+  const lines = formatSummarize(block).split('\n');
+  check(ctx, /^  foreign   variable \|    n  sum_w        sum       mean        min        max         sd   variance         p1 /.test(lines[0] || ''),
+    `header as Stata's (got ${JSON.stringify((lines[0] || '').slice(0, 90))})`);
+  check(ctx, /select-4   select-3   select-2$/.test(lines[0] || ''), 'header ends with the order statistics');
+  check(ctx, lines[1] === '{hline 287}', `the rule wider than 255 prints as Stata printed it (got ${JSON.stringify(lines[1])})`);
+  check(ctx, /^ Domestic      price \|   52     52     315766   6072.423       3291      15906   3097.104    9592055 /.test(lines[2] || ''),
+    `Domestic price row (got ${JSON.stringify((lines[2] || '').slice(0, 100))})`);
+  check(ctx, /^                 mpg \|   52     52       1031   19.82692 /.test(lines[3] || ''), 'mpg row, group label blank');
+  check(ctx, lines.length === 8 && lines[4] === lines[1] && lines[7] === lines[1], 'a rule after each group');
+});
+
+suite('vs-stata m15 S12c: gstats tabstat and gstats sum, nodetail draw gtools\' tables (real blocks, bank 1b66187bb94bf186)', (ctx) => {
+  const tab = {"type": "summarize", "stats": {}, "gtools": {"layout": "table", "kby": 1, "show_stub": true, "per": 2, "nosep": false, "head": ["foreign", "variable", "mean", "sd"], "rows": [["Domestic", "price", " 6072.423", " 3097.104"], [" ", "mpg", " 19.82692", " 4.743297"], ["Foreign", "price", " 6384.682", " 2621.915"], [" ", "mpg", " 24.77273", " 6.611187"]], "extrasep": [false, false, false, false, false]}};
+  const got = formatSummarize(tab).split('\n').map(l => l.replace(/─/g, '-'));
+  const want = ["  foreign   variable |        mean         sd", "---------------------------------------------", " Domestic      price |    6072.423   3097.104", "                 mpg |    19.82692   4.743297", "---------------------------------------------", "  Foreign      price |    6384.682   2621.915", "                 mpg |    24.77273   6.611187", "---------------------------------------------"];
+  want.forEach((w, i) => check(ctx, got[i] === w, `tabstat line ${i}: ${JSON.stringify(got[i])} is Stata's ${JSON.stringify(w)}`));
+  const normal = {"type": "summarize", "stats": {}, "gtools": {"layout": "normal", "separator": 5, "rows": [{"name": "price", "obs": "          74", "mean": " 6165.257", "sd": " 2949.496", "min": "     3291", "max": "    15906"}, {"name": "mpg", "obs": "          74", "mean": "  21.2973", "sd": " 5.785503", "min": "       12", "max": "       41"}]}};
+  const n = formatSummarize(normal).split('\n');
+  check(ctx, n[0] === '    Variable |          Obs        Mean  Std. Dev.        Min        Max', `nodetail header (got ${JSON.stringify(n[0])})`);
+  check(ctx, n[1] === '─'.repeat(13) + '+' + '─'.repeat(58), 'nodetail rule');
+  check(ctx, n[2] === '       price |           74    6165.257   2949.496       3291      15906', `nodetail price row (got ${JSON.stringify(n[2])})`);
 });
 
 // BS-028 companion (BETA C2+C3, frontend lane): dispatcher.cpp:2863-2886 records
@@ -6331,6 +6471,8 @@ suite('vs-stata s4_lin_a: regress depname(), noheader and notable', (ctx) => {
   // the block runRegress produced for `regress price mpg weight, depname(cost)` (auto.dta;
   // bank c329367f: the table's first column reads "cost")
   const dn = {"type": "estimation", "estimator": "feols", "depvar": "cost", "n_obs": 74, "coeftable": [{"b": 1946.0686679648365, "ci_hi": 9118.381859220288, "ci_lo": -5226.244523290616, "name": "(intercept)", "p": 0.5901886282312114, "se": 3597.049598758079, "t": 0.5410180245045101}, {"b": -49.51222066635501, "ci_hi": 122.27804163271796, "ci_lo": -221.302482965428, "name": "mpg", "p": 0.5673237265003643, "se": 86.1560388671846, "t": -0.5746807921692114}, {"b": 1.746559158345757, "ci_hi": 3.0253822932223495, "ci_lo": 0.46773602346916415, "name": "weight", "p": 0.008129813475429758, "se": 0.6413537894299911, "t": 2.7232382300228193}], "r2": 0.2933891231947526, "adj_r2": 0.2734845914537596, "F": 14.739815385384052, "p_F": 4.424877952974906e-06, "rmse": 2514.0285732971524, "mss": 186321279.73945072, "rss": 448744116.3821706, "df_m": 2, "df_r": 71, "vcov_type": "iid"};
+  check(ctx, formatEstimation({ ...dn, level: 99 }).includes('[99% conf. interval]'),
+    'regress after set level 99 labels the coefficient interval at 99%');
   const t = formatEstimation(dn).split('\n');
   check(ctx, t.some(l => /^\s*cost \u2502\s+Coefficient/.test(l)), 'depname(cost) heads the table');
   const noh = formatEstimation({ ...dn, noheader: true }).split('\n');
@@ -6369,6 +6511,153 @@ suite('display _continue: an echo closes the open line; a loop body joins its pi
 // constraints fix (vs-stata bank eae58c67 `ologit rep78 mpg weight, const(1)`
 // with mpg = -.1; 908e6dce `mlogit race age grade wage, c(1)` with [2]age = 0).
 // Fixtures are the handlers' real blocks.
+// m15 S12a: `mi impute`'s accounting table. The block is the one the native handler
+// (estimation/multiple_imputation.cpp runImpute) really produced for vs-stata bank cell
+// 0b7660f3 (`replace price=. in 1/6`, `mi set wide`, `mi register imputed price`,
+// `mi impute regress price = mpg weight, add(2) rseed(1)`); StataBE 19.5 printed
+// Imputations 2 / added 2 / updated 0, "Imputed: m=1 through m=2" and the row
+// `price | 68 6 6 | 74`.
+suite('mi impute: the accounting table draws titles, counts and the legend', (ctx) => {
+  document.body.innerHTML =
+    '<div id="console-wrap"><div id="console-body"></div></div><div id="console-empty"></div>';
+  initConsole(document.getElementById('console-body'), document.getElementById('console-empty'), null);
+  clearConsole();
+  appendBlock({ type: 'mi', subcommand: 'impute', title: 'Univariate imputation', title2: 'Linear regression',
+    imputations: 2, added: 2, updated: 0, first_m: 1, last_m: 2,
+    rows: [{ variable: 'price', complete: 68, incomplete: 6, imputed: 6, total: 74 }] });
+  const pre = document.querySelector('#console-body pre.coeftable');
+  check(ctx, pre !== null, 'the mi block renders as a table, not a JSON echo');
+  const t = pre ? pre.textContent : '';
+  const lines = t.split('\n');
+  check(ctx, lines.some(l => /^Univariate imputation\s+Imputations =\s+2$/.test(l)), 'title and Imputations = 2');
+  check(ctx, lines.some(l => /^Linear regression\s+added =\s+2$/.test(l)), 'method title and added = 2');
+  check(ctx, lines.some(l => /^Imputed: m=1 through m=2\s+updated =\s+0$/.test(l)), 'imputed range and updated = 0');
+  check(ctx, lines.some(l => /^\s+price │\s+68\s+6\s+6 │\s+74$/.test(l)), 'the price row 68 / 6 / 6 / 74');
+  check(ctx, t.includes('(Complete + Incomplete = Total; Imputed is the minimum across m'), 'the legend');
+  clearConsole();
+});
+
+// m15 S12a round 3: the method lines of the header and the method legend. The
+// fixtures are the blocks estimation/mi_impute_commands.cpp produced for vs-stata
+// bank cells beff5dd8 (`mi impute pmm price = mpg weight, add(2) rseed(1) knn(3)`),
+// c0153257 (`mi impute chained (regress) price = mpg weight, add(2) rseed(2)`) and
+// 344c75e2 (`mi impute mvn price mpg = weight, add(2) rseed(1)`); the expected lines
+// are StataBE 19.5's, verbatim from those cells' logs.
+suite('mi impute pmm / chained / mvn: Nearest neighbors, Initialization, Prior lines and the method legend', (ctx) => {
+  document.body.innerHTML =
+    '<div id="console-wrap"><div id="console-body"></div></div><div id="console-empty"></div>';
+  initConsole(document.getElementById('console-body'), document.getElementById('console-empty'), null);
+  const drawn = (fix) => {
+    clearConsole();
+    appendBlock(loadFix(fix));
+    const pre = document.querySelector('#console-body pre.coeftable');
+    return pre ? pre.textContent.split('\n') : [];
+  };
+  const pmm = drawn('dom/mi_impute_pmm_block.json');
+  const ch = drawn('dom/mi_impute_chained_block.json');
+  const mvn = drawn('dom/mi_impute_mvn_block.json');
+  clearConsole();
+  const has = (lines, want) => check(ctx, lines.includes(want), `line ${JSON.stringify(want)} (got: ${JSON.stringify(lines.slice(0, 12))})`);
+  has(pmm, 'Univariate imputation                       Imputations =        2');
+  has(pmm, 'Predictive mean matching                          added =        2');
+  has(pmm, 'Imputed: m=1 through m=2                        updated =        0');
+  has(pmm, '                                      Nearest neighbors =        3');
+  has(ch, 'Multivariate imputation                     Imputations =        2');
+  has(ch, 'Chained equations                                 added =        2');
+  has(ch, 'Initialization: monotone                     Iterations =        0');
+  has(ch, '                                                burn-in =        0');
+  has(ch, '             price: linear regression');
+  has(mvn, 'Multivariate normal regression                    added =        2');
+  has(mvn, 'Prior: uniform                               Iterations =      200');
+  has(mvn, '                                                burn-in =      100');
+  has(mvn, '                                                between =      100');
+  check(ctx, mvn.some(l => /^\s+mpg │\s+69\s+5\s+5 │\s+74$/.test(l)), 'the mpg row 69 / 5 / 5 / 74');
+  // m15 S12a round 4: the column header sits where c0153257's log has it --
+  // 19 blanks, the bar, 15 blanks, "Observations per m", 13 blanks.
+  has(ch, ' '.repeat(19) + '│' + ' '.repeat(15) + 'Observations per m' + ' '.repeat(13));
+  // a blank line separates the method lines from the legend and the table
+  const iL = ch.indexOf('             price: linear regression');
+  check(ctx, iL > 0 && ch[iL - 1] === '' && ch[iL + 1] === '', 'blank lines around the legend');
+});
+
+// m15 S12a round 2: `mi estimate`'s MI header and `mi test`. The fixtures are the
+// blocks estimation/mi_estimate.cpp produced on Stata's own imputed data (vs-stata
+// bank art/dc9e76eac9344bc6.after.dta). StataBE 19.5 printed for cell dc9e76ea
+// (`mi estimate: regress price mpg weight`) and 0879c8f7 (`mi test mpg weight`)
+// the header lines and test lines checked verbatim below.
+suite('mi estimate / mi test: the MI header, t columns at MI df, and the test lines', (ctx) => {
+  const rt = formatEstimation(loadFix('dom/mi_estimate_regress_estimation.json')).split('\n');
+  const want = [
+    'Multiple-imputation estimates                   Imputations       =          3',
+    'Linear regression                               Number of obs     =         74',
+    '                                                Average RVI       =     0.1315',
+    '                                                Largest FMI       =     0.0577',
+    '                                                Complete DF       =         71',
+    'DF adjustment:   Small sample                   DF:     min       =      59.90',
+    '                                                        avg       =      65.18',
+    '                                                        max       =      68.43',
+    'Model F test:       Equal FMI                   F(   2,   76.8)   =      14.39',
+    'Within VCE type:          OLS                   Prob > F          =     0.0000',
+  ];
+  want.forEach((w, i) => check(ctx, rt[i] === w, `header line ${i + 1} is Stata's (got: ${JSON.stringify(rt[i])})`));
+  check(ctx, rt.some(l => /│ Coefficient\s+Std\. err\.\s+t\s+P>\|t\|/.test(l)), 'small-sample MI df: t / P>|t| columns');
+  check(ctx, rt.some(l => /^\s*mpg │\s+-57\.08404\s+88\.68722\s+-0\.64\s+0\.522\s+-234\.0364\s+119\.8683$/.test(l)),
+    'the mpg row at its own df (Stata: -57.08404 88.68722 -0.64 0.522 -234.0364 119.8683)');
+  // large-sample df (logit, nosmall): no Complete DF line, DF min/avg/max with commas, OIM, still t
+  const lt = formatEstimation(loadFix('dom/mi_estimate_logit_nosmall_estimation.json')).split('\n');
+  check(ctx, !lt.some(l => l.includes('Complete DF')), 'large sample: no Complete DF line');
+  check(ctx, lt.some(l => /^DF adjustment:   Large sample\s+DF:     min\s+=\s+[\d,.]+$/.test(l)), 'large sample: DF adjustment beside DF: min');
+  check(ctx, lt.some(l => /^\s+avg\s+=\s+\d{1,3}(,\d{3})+\.\d\d$/.test(l)), 'large sample: DF avg in %10.2fc (thousands commas)');
+  check(ctx, lt.some(l => /^Within VCE type:          OIM\s+Prob > F/.test(l)), 'within VCE type is upper-cased OIM');
+  check(ctx, lt.some(l => /│ Coefficient\s+Std\. err\.\s+t\s+P>\|t\|/.test(l)), 'large-sample MI df are still t');
+  check(ctx, !lt.some(l => /^foreign\s+│$/.test(l)), 'a single equation is not named above its rows');
+  // every df missing (no between-imputation variance): z, df shown as `.`
+  const zt = formatEstimation(loadFix('dom/mi_estimate_zero_between_estimation.json')).split('\n');
+  check(ctx, zt.some(l => /│ Coefficient\s+Std\. err\.\s+z\s+P>\|z\|/.test(l)), 'all df missing: z / P>|z| columns');
+  check(ctx, zt.some(l => /DF:     min\s+=\s+\.$/.test(l)), 'all df missing: DF min is .');
+  const tt = formatEstimation(loadFix('dom/mi_test_estimation.json')).split('\n');
+  check(ctx, tt[0] === 'note: assuming equal fractions of missing information.', 'mi test: the equal-FMI note');
+  check(ctx, tt.includes(' ( 1)  mpg = 0') && tt.includes(' ( 2)  weight = 0'), 'mi test: the constraint lines');
+  check(ctx, tt.includes('       F(  2,  76.8) =   14.39'), `mi test: Stata's F line (got: ${JSON.stringify(tt)})`);
+  check(ctx, tt.includes('            Prob > F =    0.0000'), 'mi test: Stata\'s Prob > F line');
+  check(ctx, !/\bundefined\b|NaN/.test(rt.join('\n') + lt.join('\n') + zt.join('\n') + tt.join('\n')), 'no undefined / NaN');
+});
+
+suite('m15 S2a: ivregress draws a collinear regressor it omitted as `0  (omitted)`', (ctx) => {
+  // the block runIvRegress produced for `gen x = weight+1` then `ivregress 2sls price
+  // weight (x=length)` on auto.dta (bank 18eb9e3d: `weight |          0  (omitted)`)
+  const blk = {"type": "estimation", "estimator": "ivregress 2sls", "depvar": "price", "n_obs": 74, "coeftable": [{"b": 932.7407423719603, "ci_hi": 3337.191140568297, "ci_lo": -1471.7096558243766, "name": "(intercept)", "p": 0.44706667632848296, "se": 1226.7829496676138, "t": 0.7603144000531458}, {"b": 1.73235763784137, "ci_hi": 2.5061196131334955, "ci_lo": 0.9585956625492447, "name": "x", "p": 1.1433592599342185e-05, "se": 0.394783772250644, "t": 4.388117647200338}, {"b": 0.0, "ci_hi": 0.0, "ci_lo": 0.0, "name": "weight", "p": 1.0, "se": 0.0, "t": 0.0, "omitted": true}], "n_clusters": 0, "cluster_dof_k": 0, "dof_resid": 72, "first_stage_F": {"x": 613.2727965692569}, "kp_wald_F": null, "chi2": 19.255576485671035, "rmse": 2479.9619887265085, "chi2_df": 1, "vcov_type": "iid"};
+  const lines = formatEstimation(blk).split('\n');
+  const wt = lines.find(l => /^\s*weight │/.test(l)) || '';
+  check(ctx, /│\s+0  \(omitted\)$/.test(wt), `weight row reads 0  (omitted) (got: ${JSON.stringify(wt)})`);
+  const x = lines.find(l => /^\s*x │/.test(l)) || '';
+  check(ctx, /1\.732358/.test(x) && /4\.39/.test(x), `the fitted row keeps its numbers (got: ${JSON.stringify(x)})`);
+});
+
+suite('m15 S2a: ivregress gmm names its weight matrix as the header\'s last line', (ctx) => {
+  // the block runIvRegress produced for `ivregress gmm price weight (mpg = length turn),
+  // wmatrix(cluster rep78)` on auto.dta (bank 7683a729: "GMM weight matrix: Cluster (rep78)")
+  const blk = {"type": "estimation", "estimator": "ivregress gmm", "depvar": "price", "n_obs": 69, "coeftable": [{"b": -38932.313520194315, "ci_hi": -6408.673569302588, "ci_lo": -71455.95347108605, "name": "(intercept)", "p": 0.01896754173483233, "se": 16593.99877111725, "t": -2.346168277893217}, {"b": 1034.3727407346064, "ci_hi": 1915.8895896012432, "ci_lo": 152.8558918679696, "name": "mpg", "p": 0.021458211631521302, "se": 449.7617587975745, "t": 2.2998236744270413}, {"b": 7.63814460864524, "ci_hi": 12.284461394045895, "ci_lo": 2.9918278232445847, "name": "weight", "p": 0.0012729381293118526, "se": 2.3706133490463137, "t": 3.222011979185905}], "n_clusters": 5, "cluster_dof_k": 3, "dof_resid": 66, "first_stage_F": {"mpg": 1.7745957952163174}, "kp_wald_F": 5.906307293727856, "hansen_j": 0.34888083218184257, "hansen_j_p": 0.5547473485129429, "chi2": 19.668574947799556, "rmse": 4392.439411977201, "chi2_df": 2, "vcov_type": "gmm_cluster", "gmm_wmatrix_label": "Cluster (rep78)"};
+  const lines = formatEstimation(blk).split('\n');
+  const at = lines.findIndex(l => l === 'GMM weight matrix: Cluster (rep78)');
+  check(ctx, at >= 0, `the weight matrix line is drawn (got: ${JSON.stringify(lines.slice(0, 7))})`);
+  check(ctx, at >= 0 && lines.slice(0, at).some(l => l.includes('Root MSE')) && lines[at + 1] === '',
+        'it follows the header statistics, a blank line under it (as Stata prints)');
+  const plain = formatEstimation({ ...blk, gmm_wmatrix_label: undefined });
+  check(ctx, !plain.includes('GMM weight matrix'), 'a block without the label draws no such line');
+});
+
+suite('m15 S2a: ivregress vce(hac ...) draws HAC above std. err.', (ctx) => {
+  // the block runIvRegress produced for `gen t = _n`, `tsset t`, `ivregress 2sls price
+  // weight (mpg = length turn), vce(hac nwest 2)` on auto.dta (bank 27a82094)
+  const blk = {"type": "estimation", "estimator": "ivregress 2sls", "depvar": "price", "n_obs": 74, "coeftable": [{"b": -56212.09472188444, "ci_hi": 47550.250216213746, "ci_lo": -159974.43965998263, "name": "(intercept)", "p": 0.2883316391918566, "se": 52940.94470947544, "t": -1.0617886596161084}, {"b": 1425.0756418815843, "ci_hi": 4051.2656424428683, "ci_lo": -1201.1143586796998, "name": "mpg", "p": 0.2875304359052765, "se": 1339.9174787273316, "t": 1.0635547819221949}, {"b": 10.606895801171753, "ci_hi": 26.605424572627555, "ci_lo": -5.391632970284051, "name": "weight", "p": 0.19379285328156312, "se": 8.162664670193003, "t": 1.2994403457371178}], "n_clusters": 0, "cluster_dof_k": 0, "dof_resid": 71, "first_stage_F": {"mpg": 1.0713976654613917}, "kp_wald_F": null, "chi2": 10.427909539115621, "rmse": 5575.267344199378, "chi2_df": 2, "vcov_type": "hac", "vcetype": "HAC"};
+  const lines = formatEstimation(blk).split('\n');
+  const hdr = lines.findIndex(l => /^ price │ Coefficient\s+std\. err\./.test(l));
+  check(ctx, hdr > 0 && /│\s+HAC$/.test(lines[hdr - 1]), `HAC sits above the lowercased std. err. (got: ${JSON.stringify(lines.slice(2, 6))})`);
+  const plain = formatEstimation({ ...blk, vcetype: undefined, vcov_type: 'iid' });
+  check(ctx, !plain.includes('HAC') && plain.includes('Std. err.'), 'without it the default header');
+});
+
 suite('constraints(): ologit/mlogit draw the constraint lines and (constrained)/(omitted) rows', (ctx) => {
   const ob = loadFix('dom/ologit_constraints_estimation.json');
   const ot = formatEstimation(ob);
@@ -6396,6 +6685,340 @@ suite('constraints(): ologit/mlogit draw the constraint lines and (constrained)/
     /│\s+\.01  \(constrained\)$/.test(wageRows[1]),
     `mlogit: Other's wage shows .01 (constrained), Black's keeps its numbers (got: ${JSON.stringify(wageRows)})`);
   check(ctx, !/\bundefined\b|NaN/.test(ot + mt + nt), 'no undefined / NaN in either table');
+});
+
+suite('vs-stata qreg: "note: alternate solutions exist." drawn once above the table, not under nolog', (ctx) => {
+  // the blocks runQregNative produced for `qreg price i.rep78 mpg` and `qreg price i.rep78 mpg, nolog`
+  // (auto.dta; bank f862c65a: Stata's log stops on a flat line search and prints the note, nolog prints none)
+  const coeftable = [{"name": "1b.rep78", "b": 0.0, "se": 0.0, "t": null, "p": null, "ci_lo": null, "ci_hi": null}, {"name": "2.rep78", "b": 231.57142857142858, "se": 2545.336909307307, "t": 0.09097869430355641, "p": 0.9277981742158903, "ci_lo": -4854.878511671803, "ci_hi": 5318.02136881466}, {"name": "3.rep78", "b": 64.85714285714286, "se": 2350.6119885344046, "t": 0.027591598772360972, "p": 0.9780750994039289, "ci_lo": -4632.466093566458, "ci_hi": 4762.180379280744}, {"name": "4.rep78", "b": 923.7142857142857, "se": 2396.5417072654027, "t": 0.38543634893310447, "p": 0.7012125258350403, "ci_lo": -3865.392169756043, "ci_hi": 5712.820741184614}, {"name": "5.rep78", "b": 1786.4285714285713, "se": 2517.906039578095, "t": 0.7094897678262485, "p": 0.48063826489761197, "ci_lo": -3245.20514971817, "ci_hi": 6818.062292575313}, {"name": "mpg", "b": -182.42857142857142, "se": 75.96302975714205, "t": -2.401544172366551, "p": 0.01928815679068079, "ci_lo": -334.2285735249779, "ci_hi": -30.62856933216494}, {"name": "_cons", "b": 8573.285714285714, "se": 2776.9589841910524, "t": 3.0872928851641546, "p": 0.003001770844898557, "ci_lo": 3023.975991259519, "ci_hi": 14122.59543731191}];
+  const logged = {"type": "estimation", "estimator": "qreg", "depvar": "price", "n_obs": 69.0, "coeftable": coeftable, "tau": 0.5, "sparsity": 6429.160309987836, "bwidth": 0.23687514545833102, "sum_adev": 55417.28571428573, "df_m": 5.0, "df_r": 63.0, "k_vars": 6.0, "warnings": ["alternate solutions exist."]};
+  const quiet = {"type": "estimation", "estimator": "qreg", "depvar": "price", "n_obs": 69.0, "coeftable": coeftable, "tau": 0.5, "sparsity": 6429.160309987836, "bwidth": 0.23687514545833102, "sum_adev": 55417.28571428573, "df_m": 5.0, "df_r": 63.0, "k_vars": 6.0};
+  const draw = (block) => {
+    document.body.innerHTML =
+      '<div id="console-wrap"><div id="console-body"></div></div><div id="console-empty"></div>';
+    initConsole(document.getElementById('console-body'), document.getElementById('console-empty'), null);
+    clearConsole();
+    appendBlock(block);
+    const el = document.querySelector('.block-estimation');
+    return { notes: el?.querySelector('pre.est-notes')?.textContent ?? null,
+             first: el?.firstElementChild?.className ?? '',
+             all: el?.textContent ?? '' };
+  };
+  const a = draw(logged);
+  check(ctx, a.notes === 'note: alternate solutions exist.', `the note reads exactly "note: alternate solutions exist." (got ${JSON.stringify(a.notes)})`);
+  check(ctx, (a.all.match(/alternate solutions exist/g) || []).length === 1 && !a.all.includes('note: note:'), 'the note is drawn once, with one "note: " prefix');
+  check(ctx, a.first.includes('est-notes'), `the note sits above the coefficient table (first child: ${JSON.stringify(a.first)})`);
+  const b = draw(quiet);
+  check(ctx, b.notes === null && !b.all.includes('alternate solutions'), 'nolog: no note');
+});
+
+suite('nl: t / P>|t| on e(df_r) and the VCE named above std. err.', (ctx) => {
+  // fixtures: runNlM4's blocks for `nl (mpg = {b0=40}*exp({b1=-0.0003}*weight))` on
+  // auto.dta, gnr / vce(hc3) / vce(cluster rep78) (vs-stata bank c8889a7a, 811cc8c8, 35dc503e)
+  const g = formatEstimation(loadFix('dom/nl_gnr_estimation.json')).split('\n');
+  const gh = g.find(l => /^\s*mpg │/.test(l)) || '';
+  check(ctx, /Std\. err\.\s+t\s+P>\|t\|/.test(gh), `gnr: header Std. err. / t / P>|t| (got: ${JSON.stringify(gh)})`);
+  check(ctx, !g.some(l => /Robust/.test(l)), 'gnr: no VCE line');
+  const h = formatEstimation(loadFix('dom/nl_hc3_estimation.json')).split('\n');
+  const hi = h.findIndex(l => /^\s*mpg │/.test(l));
+  check(ctx, hi > 0 && /│\s+Robust HC3$/.test(h[hi - 1]), `hc3: "Robust HC3" above the column (got: ${JSON.stringify(h[hi - 1])})`);
+  check(ctx, hi > 0 && /std\. err\.\s+t\s+P>\|t\|/.test(h[hi]), 'hc3: header std. err. / t / P>|t|');
+  const c = formatEstimation(loadFix('dom/nl_cluster_estimation.json'));
+  const cl = c.split('\n');
+  const ci = cl.findIndex(l => /^\s*mpg │/.test(l));
+  check(ctx, ci > 0 && /│\s+Robust$/.test(cl[ci - 1]), 'cluster: "Robust" above the column');
+  check(ctx, c.includes('(Std. err. adjusted for 5 clusters in rep78)'), 'cluster: the clusters note is drawn');
+  check(ctx, !/\bundefined\b|NaN/.test(c), 'no undefined / NaN');
+});
+
+suite('ivreg2: rf / first / sfirst tables, ivreg2 header and footers drawn from the native fit', (ctx) => {
+  // fixtures: runIvreg2's blocks (ivreg2_native.cpp) for, on auto.dta, `ivreg2 price
+  // weight (mpg = length turn), rf` / `, sfirst` / `ivreg2 price make (mpg = length
+  // turn)` (bank 45f5a010), and on the fatalities sample `ivreg2 frate unemp (beertax
+  // = spirits drinkage) [fw=w], first`, `xtivreg2 ..., fe cluster(sid year)` and
+  // `ivreg2 ..., bw(2) cluster(sid year) liml`
+  const rf = formatEstimation(loadFix('dom/ivreg2_rf_estimation.json'));
+  const rl = rf.split('\n');
+  const ri = rl.indexOf('Reduced-form regression: price');
+  check(ctx, ri >= 0 && rl.indexOf('IV (2SLS) estimation') > ri, 'rf: the reduced form is drawn above the IV output');
+  check(ctx, rl.some(l => /^length │\s+-66\.17856\s+39\.87361\s+-1\.66\s+0\.101/.test(l)),
+        'rf: the reduced-form row of length (b, se, t on its df)');
+  check(ctx, rl.some(l => /^\s+Sargan statistic|^Sargan statistic \(overidentification test of all instruments\):\s+0\.617$/.test(l)),
+        'rf: the Sargan line from e(j)');
+  const sf = formatEstimation(loadFix('dom/ivreg2_sfirst_estimation.json')).split('\n');
+  const si = sf.indexOf('System of first-stage/reduced-form regressions:');
+  check(ctx, si >= 0, 'sfirst: the system title is drawn');
+  check(ctx, sf.some(l => /^price\s+│$/.test(l)) && sf.some(l => /^mpg\s+│$/.test(l)),
+        'sfirst: one equation per dependent variable (price, mpg)');
+  check(ctx, sf.indexOf('Summary results for first-stage regressions') > si, 'sfirst: the first-stage summary follows');
+  const st = formatEstimation(loadFix('dom/ivreg2_strvar_collin_estimation.json'));
+  check(ctx, st.includes('Vars dropped:       mpg make length turn') && st.includes('Reclassified as exog: mpg'),
+        'string regressor: the collinearity warnings and footer lists (bank 45f5a010)');
+  check(ctx, st.includes('OLS estimation') && /Residual SS\s+=\s+635065396\.1/.test(st), 'string regressor: OLS title and rss');
+  const fw = formatEstimation(loadFix('dom/ivreg2_first_fw_estimation.json'));
+  check(ctx, fw.includes('First-stage regressions') && /F\(  2,   668\) =\s+1\.46/.test(fw),
+        'first under fweights: the weighted first stage (df_r 668 on N 672)');
+  check(ctx, /Number of obs =\s+672/.test(fw), 'first under fweights: N is the sum of the weights');
+  const xt = formatEstimation(loadFix('dom/xtivreg2_twoway_cluster_estimation.json'));
+  check(ctx, xt.includes('FIXED EFFECTS ESTIMATION') && xt.includes('Number of clusters (sid) =          48') &&
+             xt.includes('Number of clusters (year) =          7'), 'xtivreg2 two-way cluster: header and both cluster counts');
+  check(ctx, xt.includes('Statistics robust to heteroskedasticity and clustering on sid and year') &&
+             !xt.includes('adjusted for'), 'xtivreg2 two-way cluster: ivreg2\'s subtitle, no generic cluster note');
+  check(ctx, /Hansen J statistic \(overidentification test of all instruments\):\s+0\.444/.test(xt), 'xtivreg2: Hansen J');
+  const hk = formatEstimation(loadFix('dom/ivreg2_liml_cluster_kernel_estimation.json'));
+  check(ctx, hk.includes('LIML estimation') && hk.includes('  kernel=Bartlett; bandwidth=2') &&
+             hk.includes('and kernel-robust to common correlated disturbances (Driscoll-Kraay)'),
+        'cluster + kernel: the kernel lines and the second subtitle');
+  check(ctx, /Kleibergen-Paap rk Wald F statistic\):\s+1\.047/.test(hk), 'cluster + kernel: the KP Wald F');
+  for (const t of [rf, st, fw, xt, hk]) check(ctx, !/\bundefined\b|NaN/.test(t), 'no undefined / NaN');
+});
+
+suite('ivreg2: Stock-Yogo weak-identification critical values under the Cragg-Donald F', (ctx) => {
+  // fixtures: runIvreg2's blocks on auto.dta for `ivreg2 price weight (mpg = length
+  // turn), r` (layout as bank 4037be38 / 90ebbf32 record it), `..., liml fuller(1)` with
+  // three excluded instruments, `..., kclass(0.5)` (bank: `<not available>` for kc(0.5)),
+  // and `ivreg2 price (mpg weight = length turn displacement headroom)` (K1=2, L1=4)
+  const r = formatEstimation(loadFix('dom/ivreg2_stock_yogo_robust_estimation.json'));
+  check(ctx, r.includes('Stock-Yogo weak ID test critical values: 10% maximal IV size             19.93\n' +
+                        '                                         15% maximal IV size             11.59\n' +
+                        '                                         20% maximal IV size              8.75\n' +
+                        '                                         25% maximal IV size              7.25\n' +
+                        'Source: Stock-Yogo (2005).  Reproduced by permission.\n' +
+                        'NB: Critical values are for Cragg-Donald F statistic and i.i.d. errors.'),
+        'iv, robust: the four size rows, the source and the i.i.d. note');
+  const f = formatEstimation(loadFix('dom/ivreg2_stock_yogo_fuller_estimation.json'));
+  check(ctx, f.includes('Stock-Yogo weak ID test critical values:  5% maximal Fuller rel. bias     9.61') &&
+             f.includes('                                         30% Fuller maximum bias          5.11\n' +
+                        'NB: Critical values based on Fuller parameter=1\nSource: Stock-Yogo (2005).'),
+        'liml fuller: the Fuller rows and the Fuller note');
+  const k = formatEstimation(loadFix('dom/ivreg2_stock_yogo_kclass_estimation.json'));
+  check(ctx, k.includes('Stock-Yogo weak ID test critical values:                       <not available>') &&
+             !k.includes('Source: Stock-Yogo'), 'kclass: <not available>');
+  const k2 = formatEstimation(loadFix('dom/ivreg2_stock_yogo_k2_estimation.json'));
+  check(ctx, k2.includes('Stock-Yogo weak ID test critical values:  5% maximal IV relative bias    11.04') &&
+             k2.includes('                                         25% maximal IV size              6.28'),
+        'K1=2, L1=4: relative bias and size rows');
+});
+
+suite('ivreg2: the first-stage summary after the first-stage table (first / ffirst)', (ctx) => {
+  // fixtures: runIvreg2's blocks for `ivreg2 price weight (mpg = length turn), ffirst`
+  // (auto; bank 90ebbf32 records Stata's display), `ivreg2 wage ttl_exp (tenure = age
+  // hours), first robust` (nlsw88; bank 6341f892), and `ivreg2 price gear_ratio (mpg
+  // weight = length turn displacement headroom), ffirst cluster(rep78) partial(gear_ratio)`
+  // (auto; K1=2, L1=4: the single-regressor and the (K1, L1) Stock-Yogo values differ)
+  const a = formatEstimation(loadFix('dom/ivreg2_ffirst_summary_estimation.json'));
+  check(ctx, a.includes('mpg          |       1.07    0.3481 |        2.27   0.3222 |        1.07\n\n' +
+    'Stock-Yogo weak ID F test critical values for single endogenous regressor:\n' +
+    '                                   10% maximal IV size             19.93\n' +
+    '                                   15% maximal IV size             11.59\n' +
+    '                                   20% maximal IV size              8.75\n' +
+    '                                   25% maximal IV size              7.25\n' +
+    'Source: Stock-Yogo (2005).  Reproduced by permission.\n' +
+    'NB: Critical values are for Sanderson-Windmeijer F statistic.\n\n' +
+    'Underidentification test\n' +
+    'Ho: matrix of reduced form coefficients has rank=K1-1 (underidentified)\n' +
+    'Ha: matrix has rank=K1 (identified)\n' +
+    'Anderson canon. corr. LM statistic       Chi-sq(2)=2.20     P-val=0.3332\n\n' +
+    'Weak identification test\n' +
+    'Ho: equation is weakly identified\n' +
+    'Cragg-Donald Wald F statistic                                       1.07\n\n' +
+    'Stock-Yogo weak ID test critical values for K1=1 and L1=2:\n' +
+    '                                   10% maximal IV size             19.93\n' +
+    '                                   15% maximal IV size             11.59\n' +
+    '                                   20% maximal IV size              8.75\n' +
+    '                                   25% maximal IV size              7.25\n' +
+    'Source: Stock-Yogo (2005).  Reproduced by permission.\n\n' +
+    'Weak-instrument-robust inference\n' +
+    'Tests of joint significance of endogenous regressors B1 in main equation\n' +
+    'Ho: B1=0 and orthogonality conditions are valid\n' +
+    'Anderson-Rubin Wald test           F(2,70)=        6.49     P-val=0.0026\n' +
+    'Anderson-Rubin Wald test           Chi-sq(2)=     13.72     P-val=0.0010\n' +
+    'Stock-Wright LM S statistic        Chi-sq(2)=     11.58     P-val=0.0031\n\n' +
+    'Number of observations               N  =         74\n' +
+    'Number of regressors                 K  =          3\n' +
+    'Number of endogenous regressors      K1 =          1\n' +
+    'Number of instruments                L  =          4\n' +
+    'Number of excluded instruments       L1 =          2\n\nIV (2SLS) estimation'),
+    'ffirst, iid: the summary as bank 90ebbf32 records it, then the main output');
+  const r = formatEstimation(loadFix('dom/ivreg2_first_summary_robust_estimation.json'));
+  check(ctx, r.indexOf('First-stage regressions') < r.indexOf('Summary results for first-stage regressions') &&
+             r.includes('NB: Critical values are for i.i.d. errors only.\n') &&
+             r.includes('Kleibergen-Paap rk LM statistic          Chi-sq(2)=3.40     P-val=0.1824\n') &&
+             r.includes('Kleibergen-Paap Wald rk F statistic                                 1.71\n') &&
+             r.includes('NB: Underidentification, weak identification and weak-identification-robust\n' +
+                        '    test statistics heteroskedasticity-robust\n\nNumber of observations               N  =       2227'),
+        'first robust: the KP statistics and the robust notes (bank 6341f892)');
+  const k = formatEstimation(loadFix('dom/ivreg2_ffirst_summary_k2_cluster_partial_estimation.json'));
+  check(ctx, /single endogenous regressor:\n {35} 5% maximal IV relative bias    16\.85\n/.test(k) &&
+             /K1=2 and L1=4:\n {35} 5% maximal IV relative bias    11\.04\n/.test(k),
+        'K1=2: one-regressor values (L1=4) differ from the (K1, L1) values');
+  check(ctx, k.includes('Number of clusters             N_clust  =          5\nNumber of observations') &&
+             k.includes('Number of partialled-out regressors/IVs =          2\n' +
+                        'NB: K & L do not included partialled-out variables'),
+        'cluster and partial(): the cluster count and the partialled-out lines');
+  for (const t of [a, r, k]) check(ctx, !/\bundefined\b|NaN/.test(t), 'no undefined / NaN');
+});
+
+suite('ivreghdfe: ivreg2\'s display on the absorbed fit, then the absorbed degrees of freedom', (ctx) => {
+  // fixtures: runIvreg2's blocks (ivreghdfe on ivreg2_native.cpp + ivreghdfe_native.cpp)
+  // on auto.dta for `ivreghdfe price weight (mpg = length turn) [aweight=w],
+  // absorb(rep78)` with w = 1 + mod(_n,3) (bank c72095db records Stata's display),
+  // `..., absorb(rep78) cluster(rep78)` (bank 6e1240e2) and `..., absorb(rep78 foreign)`
+  // (bank ab2d02d8)
+  const aw = formatEstimation(loadFix('dom/ivreghdfe_aweight_estimation.json'));
+  check(ctx, aw.startsWith('(sum of wgt is     1.4200e+02)\n(MWFE estimator converged in 1 iterations)\n\n' +
+                           'IV (2SLS) estimation\n'),
+        'aweight: the sum-of-weights and MWFE notes, then ivreg2\'s title');
+  check(ctx, aw.includes('Residual SS             =   1420501350                Root MSE      =     4787'),
+        'Root MSE in ivreg2\'s %8.4g');
+  check(ctx, aw.includes('Partialled-out:       _cons\n' +
+                         '                      nb: total SS, model F and R2s are after partialling-out;'),
+        'the absorbed constant listed as partialled out');
+  check(ctx, aw.includes('\n\nAbsorbed degrees of freedom:\n' +
+                         '-----------------------------------------------------+\n' +
+                         ' Absorbed FE | Categories  - Redundant  = Num. Coefs |\n' +
+                         '-------------+---------------------------------------|\n' +
+                         '       rep78 |         5           0           5     |\n' +
+                         '-----------------------------------------------------+'),
+        'aweight: the absorbed degrees-of-freedom table after the closing rule');
+  const nc = formatEstimation(loadFix('dom/ivreghdfe_nested_cluster_estimation.json'));
+  check(ctx, nc.includes('       rep78 |         5           5           0    *|\n' +
+                         '-----------------------------------------------------+\n' +
+                         '* = FE nested within cluster; treated as redundant for DoF computation'),
+        'nested in the cluster: the * mark and its footnote');
+  check(ctx, /│\s+Robust\n/.test(nc) && nc.includes('std. err.'),
+        'cluster: "Robust" above the std. err. column');
+  check(ctx, !nc.startsWith('(sum of wgt'), 'unweighted: no sum-of-weights note');
+  const two = formatEstimation(loadFix('dom/ivreghdfe_two_fe_estimation.json'));
+  check(ctx, two.includes('       rep78 |         5           0           5     |\n' +
+                          '     foreign |         2           1           1     |\n' +
+                          '-----------------------------------------------------+') &&
+             !two.includes('MWFE estimator'),
+        'two absorbed variables: both rows; no iteration count (reghdfe\'s accelerated count is not computed)');
+  for (const t of [aw, nc, two]) check(ctx, !/\bundefined\b|NaN/.test(t), 'no undefined / NaN');
+});
+
+suite('ivreghdfe: its display options (title, subtitle, eform, plus, noheader, nofooter, nooutput, nopartialsmall) and an inexact absorbed count', (ctx) => {
+  // fixtures: runIvreg2's blocks on auto.dta (lp = ln(price)) for `ivreghdfe lp weight
+  // (mpg = length turn), absorb(rep78) title(My title) subtitle(My subtitle)
+  // eform(Ratio) plus`, `ivreghdfe price weight (mpg = length turn), absorb(rep78)
+  // noheader nofooter`, `..., absorb(rep78) nooutput`, `ivreghdfe price weight (mpg =
+  // length turn) foreign, partial(foreign) nopartialsmall small` and, with f =
+  // mod(_n,6)+1, `..., absorb(f rep78#foreign) dof(none)`
+  const te = formatEstimation(loadFix('dom/ivreghdfe_title_eform_plus_estimation.json'));
+  check(ctx, te.includes('\nMy title\n────────\nMy subtitle\n'), 'title() with its rule, then subtitle()');
+  check(ctx, /lp │\s+Ratio\s+Std\. err\./.test(te), 'eform(Ratio) heads the coefficient column');
+  check(ctx, /mpg │\s+1\.110042\s+\.0843268\s+1\.37\s+0\.174\s+\.9536504\s+1\.292081/.test(te),
+        'eform: exp(b) 1.110042, exp(b)*se .0843268, t and p unchanged, exponentiated interval');
+  check(ctx, /weight │.*\n───────┼─+\nUnderidentification/.test(te), 'plus: the table ends on a ┼ rule');
+  const nh = formatEstimation(loadFix('dom/ivreghdfe_noheader_nofooter_estimation.json'));
+  check(ctx, nh.startsWith('(MWFE estimator converged in 1 iterations)\n───────┬') &&
+             !nh.includes('IV (2SLS) estimation') && !nh.includes('Number of obs'),
+        'noheader: the table follows the MWFE note directly');
+  check(ctx, /weight │[^\n]*\n───────┴─+$/.test(nh) && !nh.includes('Underidentification') &&
+             !nh.includes('Instrumented') && !nh.includes('Absorbed degrees of freedom'),
+        'nofooter: nothing after the table (no tests, no variable lists, no absorbed table)');
+  const no = formatEstimation(loadFix('dom/ivreghdfe_nooutput_estimation.json'));
+  check(ctx, no === '(MWFE estimator converged in 1 iterations)', 'nooutput: only the note printed as the fit runs');
+  const np = formatEstimation(loadFix('dom/ivreghdfe_nopartialsmall_estimation.json'));
+  check(ctx, np.includes('Partialled-out:       foreign _cons\n' +
+                         '                      nb: total SS, model F and R2s are after partialling-out;\n' +
+                         '                          any small-sample adjustments do not include\n' +
+                         '                          partialled-out variables in regressor count K'),
+        'nopartialsmall: the partialled-out note says K leaves them out');
+  check(ctx, np.includes('F(  2,    72) =    10.63'), 'nopartialsmall: F on 72 residual degrees of freedom');
+  const dn = formatEstimation(loadFix('dom/ivreghdfe_dofnone_interaction_estimation.json'));
+  check(ctx, dn.includes(' rep78#foreign |         8           1           7    ?|\n' +
+                         '-------------------------------------------------------+\n' +
+                         '? = number of redundant parameters may be higher'),
+        'dof(none) and an absorbed interaction: the second row inexact (?), named rep78#foreign');
+  for (const t of [te, nh, no, np, dn]) check(ctx, !/\bundefined\b|NaN/.test(t), 'no undefined / NaN');
+  // `..., absorb(rep78) keepsingletons` (bank 38eed47a records the warning) and the same
+  // with reghdfe's nowarn
+  const ks = formatEstimation(loadFix('dom/ivreghdfe_keepsingletons_estimation.json'));
+  check(ctx, ks.startsWith('WARNING: Singleton observations not dropped; statistical significance is biased (link)\n' +
+                           '(MWFE estimator converged in 1 iterations)'),
+        'keepsingletons: reghdfe\'s warning first');
+  const kn = formatEstimation(loadFix('dom/ivreghdfe_keepsingletons_nowarn_estimation.json'));
+  check(ctx, kn.startsWith('(MWFE estimator converged in 1 iterations)') && !kn.includes('WARNING'),
+        'keepsingletons nowarn: no warning');
+});
+
+suite('xtivreg (official): the display options _get_diopts takes, drawn', (ctx) => {
+  // fixtures: runXtivreg's blocks on the fatalities sample for `xtivreg frate unemp
+  // (beertax = spirits drinkage)` with `, fe vsquish cformat(%9.2f) pformat(%5.2f)
+  // sformat(%6.1f)`, `, fe noci`, `, re nopvalues`, the replays `xtivreg, coeflegend` /
+  // `xtivreg, selegend`, and `xtivreg frate unemp i.year (...), fe baselevels`
+  // (review 2 L-2: these were r(198)); legend layout as bank a143d48a / d9ece554 draw it
+  const cf = formatEstimation(loadFix('dom/xtivreg_fe_cformat_estimation.json'));
+  check(ctx, /^beertax │ {7}11\.98 {8}7\.53 {6}1\.6 {4}0\.11 {9}-2\.77 {7}26\.74$/m.test(cf),
+        'cformat(%9.2f) sformat(%6.1f) pformat(%5.2f): every column in its format');
+  const nc = formatEstimation(loadFix('dom/xtivreg_fe_noci_estimation.json'));
+  check(ctx, /^ {2}frate │ Coefficient   Std\. err\. {8}z   P>\|z\|$/m.test(nc) && !nc.includes('conf. interval') &&
+             /^beertax │ {4}11\.98496 {4}7\.529592 {5}1\.59 {3}0\.111$/m.test(nc), 'noci: no interval columns');
+  const np = formatEstimation(loadFix('dom/xtivreg_re_nopvalues_estimation.json'));
+  check(ctx, /^ {2}frate │ Coefficient   Std\. err\. {5}\[95% conf\. interval\] ?$/m.test(np) && !np.includes('P>|z|'),
+        'nopvalues: no test statistic or p-value column');
+  const cl = formatEstimation(loadFix('dom/xtivreg_replay_coeflegend_estimation.json'));
+  check(ctx, /^ {2}frate │  Coefficient  Legend$/m.test(cl) && /^beertax │ {4}\.6860895  _b\[beertax\]$/m.test(cl) &&
+             /^ {2}_cons │ {4}1\.710924  _b\[_cons\]$/m.test(cl) && !cl.includes('First-stage'),
+        'coeflegend (replay): the legend column, no first stage redrawn');
+  const sl = formatEstimation(loadFix('dom/xtivreg_replay_selegend_estimation.json'));
+  check(ctx, /^ {2}frate │   Std\. err\.   Legend$/m.test(sl) && /^beertax │ {4}\.8086629  _se\[beertax\]$/m.test(sl),
+        'selegend (replay): standard errors and _se[] names');
+  const bl = formatEstimation(loadFix('dom/xtivreg_fe_baselevels_estimation.json'));
+  check(ctx, /^1982b\.year │ {11}0  \(base\)$/m.test(bl) && /^ 1983\.year │/m.test(bl), 'baselevels: the base level drawn');
+  for (const t of [cf, nc, np, cl, sl, bl]) check(ctx, !/\bundefined\b|NaN/.test(t), 'no undefined / NaN');
+});
+
+suite('xtivreg (official): fe / be / re / fd headers, sigma rows, F test, first stages, instrument lines', (ctx) => {
+  // fixtures: runXtivreg's blocks (estimation/xtivreg_official.cpp) on the fatalities
+  // sample (egen sid = group(state), xtset sid year, frate = fatal/pop*10000) for
+  // `xtivreg frate unemp (beertax = spirits drinkage)` with `, fe first lm`, `, first
+  // small vce(cluster sid)`, `, ec2sls first`, `, be small`, `, fd first`, and, with
+  // sid 3 cut after 1985, `xtivreg frate L.unemp i.year (beertax = L(0/1).spirits
+  // drinkage), re theta`; the layout is xtivreg's DispFE/DispBE/DispRE/DispFD/DispI
+  const fe = formatEstimation(loadFix('dom/xtivreg_fe_first_lm_estimation.json'));
+  check(ctx, fe.includes('First-stage within regression') &&
+             /^Fixed-effects \(within\) IV regression {12}Number of obs {5}= {8}336$/m.test(fe),
+        'fe: the first stage, then the title with Number of obs at column 49');
+  check(ctx, /^ {5}Within  = {6}\.\s+min = {10}7$/m.test(fe), 'fe: a missing within R2 prints as .');
+  check(ctx, /Wald chi2\(2\) {6}= {4}2587\.15$/m.test(fe) && /^corr\(u_i, Xb\) = -0\.9894 +Prob > chi2 +=     0\.0000$/m.test(fe),
+        'fe: the Wald test (constant included) labelled with e(df_b), corr(u_i, Xb)');
+  check(ctx, /^sigma_u │  5\.5850544$/m.test(fe) && /^ {4}rho │ {3}\.9829322 {3}\(fraction of variance due to u_i\)$/m.test(fe),
+        'fe: sigma_u / sigma_e / rho rows below the table');
+  check(ctx, fe.includes(' F test that all u_i=0: F(47,286) =     3.42              Prob > F    = 0.0000') &&
+             /^LM test that all u_i=0: chi2\(47\) +=   304\.86 +Prob > chi2 = 0\.0000$/m.test(fe),
+        'fe: the F and LM tests that all u_i = 0');
+  check(ctx, /^Endogenous: beertax$/m.test(fe) && /^Exogenous:  unemp spirits drinkage$/m.test(fe), 'fe: DispI lines');
+  const re = formatEstimation(loadFix('dom/xtivreg_re_first_cluster_small_estimation.json'));
+  check(ctx, re.includes('First-stage G2SLS regression') && /F\(3,332\) +=     127\.40$/m.test(re),
+        're first small: the G2SLS first stage F(df_m-1, N-df_m)');
+  check(ctx, /F\(   2,     48\) +=       0\.11$/m.test(re) && /^corr\(u_i, X\) = 0 \(assumed\) +Prob > F +=     0\.8945$/m.test(re),
+        're cluster small: F(%4.0f,%7.0f) and corr(u_i, X) = 0 (assumed)');
+  check(ctx, re.includes('(Std. err. adjusted for 48 clusters in sid)') && /│ +Robust$/m.test(re) && re.includes('std. err.'),
+        're cluster: the cluster note and Robust over std. err.');
+  const ec = formatEstimation(loadFix('dom/xtivreg_ec2sls_first_estimation.json'));
+  check(ctx, ec.includes('First-stage EC2SLS  regression') && /Wald chi\(6\) +=        5\.5$/m.test(ec) &&
+             /^ spirits_d │/m.test(ec) && ec.startsWith('\nFirst-stage') && ec.includes('EC2SLS random-effects IV regression'),
+        'ec2sls first: the _d/_m instrument names and the %8.2g Wald chi');
+  const be = formatEstimation(loadFix('dom/xtivreg_be_small_estimation.json'));
+  check(ctx, be.includes('Between-effects IV regression:') && /F\(2,45\) +=       2\.98$/m.test(be) &&
+             /^sd\(u_i \+ avg\(e_i\.\)\) = \.5040148 +Prob > F +=     0\.0612$/m.test(be) && !be.includes('sigma_u'),
+        'be small: F(df_m, df_rz), sd(u_i + avg(e_i.)), no sigma rows');
+  const fd = formatEstimation(loadFix('dom/xtivreg_fd_first_estimation.json'));
+  check(ctx, fd.includes('First-stage first-differenced regression') && /^First-differenced IV regression$/m.test(fd) &&
+             /^Time variable: year +Number of groups  = {9}48$/m.test(fd) && /^D\.beertax │/m.test(fd),
+        'fd: the first stage, its own header lines, D. names');
+  check(ctx, /^corr\(u_i, Xb\) = -0\.9909 /m.test(fd) && /^ {5}Overall = 0\.1227 /m.test(fd) &&
+             /^ {2}sigma_u │  5\.2297363$/m.test(fd) && /^ {6}rho │  \.99176571 /m.test(fd),
+        'fd: corr, R2 and sigma_u from the level fit X b + _cons (review 2 H-1)');
+  const th = formatEstimation(loadFix('dom/xtivreg_re_tsfv_theta_unbalanced_estimation.json'));
+  check(ctx, th.includes('─'.repeat(19) + ' theta ' + '─'.repeat(20)) && th.includes('  min      5%       median        95%      max') &&
+             /^0\.4749 +0\.6001/m.test(th), 're theta, unbalanced: the theta quantiles');
+  check(ctx, !/1983b\.year/.test(th.split('Endogenous')[0]) && /^1984\.year │/m.test(th) &&
+             /^ {12}L\.spirits drinkage$/m.test(th), 'factor base level not drawn; the Exogenous line wraps at 78');
+  for (const t of [fe, re, ec, be, fd, th]) check(ctx, !/\bundefined\b|NaN/.test(t), 'no undefined / NaN');
 });
 
 if (process.env.DOM_RUNNER_SELFTEST === '1') {

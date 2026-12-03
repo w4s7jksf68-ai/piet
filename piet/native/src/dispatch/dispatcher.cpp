@@ -184,7 +184,9 @@ nlohmann::ordered_json dispatchImpl(const std::string& rawCmdTyped, SessionState
   }
   if (route_data_names(cmd, cmdTyped, parsed, session, blocks)) return blocks;
   if (route_data_generate(cmd, cmdTyped, parsed, session, blocks, conditionMask)) return blocks;
+  const std::optional<double> declaredLevel = declareSessionLevel(cmd, parsed, session);
   if (route_estimation(cmd, cmdTyped, parsed, session, blocks, rawCmd, graphLineTyped)) {
+    stampDeclaredLevel(blocks, declaredLevel);
     stampStringVarlistRc(cmd, parsed, blocks);
     return blocks;
   }
@@ -196,10 +198,14 @@ nlohmann::ordered_json dispatchImpl(const std::string& rawCmdTyped, SessionState
   if (route_results(cmd, cmdTyped, parsed, session, blocks, rawCmd)) return blocks;
   if (route_extensions(cmd, cmdTyped, parsed, session, blocks)) return blocks;
   if (route_tabulation(cmd, cmdTyped, parsed, session, blocks)) {
+    stampDeclaredLevel(blocks, declaredLevel);  // ttest
     stampStringVarlistRc(cmd, parsed, blocks);  // mean, proportion
     return blocks;
   }
-  if (route_postestimation(cmd, cmdTyped, parsed, session, blocks)) return blocks;
+  if (route_postestimation(cmd, cmdTyped, parsed, session, blocks)) {
+    stampDeclaredLevel(blocks, declaredLevel);
+    return blocks;
+  }
   if (route_graphics(cmd, cmdTyped, parsed, session, blocks, graphLineTyped, conditionMask)) return blocks;
   if (route_table_family(cmd, parsed, session, blocks)) return blocks;
   // Everything else: explicit piet_gap, never a silent wrong answer. This is

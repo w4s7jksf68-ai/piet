@@ -21,9 +21,22 @@ bool foldCommandCondition(std::string& cmd,
     // BUG-1327 / BUG-1093: assert's `if` reads its constant string cells
     // (substituteStringCells) before it is routed: the row evaluator has no `[`,
     // so `assert m == "a" if m[1] == "b" & _n > 1` failed in the mask below.
-    if (cmd == "assert" && parsed.ifExpr.has_value())
+    // Under `by KEYS: assert` (SessionState::assertByKeys) the `if` is read within
+    // each group by runAssert itself: a constant cell would be the frame's, not the
+    // group's, and a mask made here would number `_n` over the whole data.
+    const bool byAssert = cmd == "assert" && !session.assertByKeys.empty();
+    if (byAssert && parsed.ifExpr.has_value() &&
+        substituteStringCells(*parsed.ifExpr, session) != *parsed.ifExpr) {
+      blocks.push_back(ojson(eval::errorBlock(
+          "unsupported_command",
+          "`by ...: assert` with a subscript (s[k]) of a string variable is not supported yet: "
+          "the subscript would count over the whole data, not the group.",
+          std::nullopt, std::nullopt, std::nullopt, "piet_gap")));
+      return true;
+    }
+    if (cmd == "assert" && !byAssert && parsed.ifExpr.has_value())
       parsed.ifExpr = substituteStringCells(*parsed.ifExpr, session);
-    if (parsed.ifExpr.has_value() && !kOwnRowCondition.count(cmd) && !graphFamily &&
+    if (parsed.ifExpr.has_value() && !kOwnRowCondition.count(cmd) && !graphFamily && !byAssert &&
         session.hasData() && strmutate::needsConditionMask(session, *parsed.ifExpr)) {
       strmutate::ConditionMaskInstall mi = strmutate::installConditionMask(session, *parsed.ifExpr);
       if (!mi.ok) {

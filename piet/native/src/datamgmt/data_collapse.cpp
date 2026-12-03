@@ -733,7 +733,10 @@ ojson runCollapse(const std::string& rawLine, const std::optional<std::string>& 
     smartNoop = optWords.count("fast") == 0;
   }
   // append reads the head as a file twice (the collapse, then the append).
+  // gcollapse reads it back too, for its group counts (r(J), r(minJ), r(maxJ)): a head left
+  // resident by a generate just before would not be on disk yet.
   if (fcAppend) session.ensureMaterializedHead("fcollapse-append");
+  else if (flavor == "gcollapse") session.ensureMaterializedHead("gcollapse-groups");
   std::string dataPath = *session.currentHbin();
 
   std::string byCsv;
@@ -953,6 +956,16 @@ ojson runCollapse(const std::string& rawLine, const std::optional<std::string>& 
     }
   std::vector<CollapseResultMeta> resultMeta = collapseResultMeta(
       clist.items, byVars, flavorRun, wkind, optWords.count("clabel") != 0, session, labelFormat);
+  // gcollapse's `double`: every result that does not keep its source's type and is not a
+  // group count is stored as double (vs-stata bank 646c48dbe7b9289d).
+  if (flavorRun == "gcollapse" && optWords.count("double") != 0) {
+    static const std::regex reKeeps(R"(^(first|last|firstnm|lastnm|min|max|range|freq|nunique|(raw)?select-?[0-9]+)$)");
+    for (CollapseResultMeta& m : resultMeta)
+      for (const CollapseItem& it : clist.items)
+        if (it.target == m.target && !std::regex_match(it.stat, reKeeps) && m.type.has_value() &&
+            *m.type != "double" && !(m.type->rfind("str", 0) == 0))
+          m.type = std::string("double");
+  }
   // smart without fast: collapse's checks have run, and the data stay.
   if (smartNoop) return mutationResult(session, "collapse");
 

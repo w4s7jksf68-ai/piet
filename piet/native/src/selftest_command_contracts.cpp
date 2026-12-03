@@ -3,6 +3,7 @@
 #include "selftest_support.h"
 #include "selftest_cases.h"
 
+#include <cmath>
 #include <set>
 
 
@@ -1382,7 +1383,10 @@ void testBS096QualifierPolicyTable() {
         "split", "splitsample", "stack", "strdist", "tostring", "tset", "tsfill", "tsfilter",
         "tsset", "tssmooth", "unique", "winsor", "winsor2", "xi", "xtile",
         "compress", "datasignature", "format", "label", "labelbook", "notes", "recast",
-        "renvarlab", "renvars", "splitvallabels", "labmask"};
+        "renvarlab", "renvars", "splitvallabels", "labmask",
+        // m15 S12c: fasterxtile.ado declares no byable, so by: is Stata's r(190), as for
+        // gquantiles, the command it wraps.
+        "fasterxtile"};
     std::set<std::string> got;
     for (const auto& spec : piet::registry::commandRegistry()) {
       if (spec.byIllegalInStata) got.insert(spec.canonical);
@@ -1719,13 +1723,10 @@ void testBS046To048SetRegistry() {
     return nlohmann::json();
   };
 
-  // --- set level 90 (a) updates session.level, (b) reaches c(level), and
-  // (c) genuinely narrows a `ttest`'s CI — the ONE PIET-wired command whose
-  // cobra CLI actually reads --level (verified: cmd_ttest, cmds_summary.cpp
-  // reads opt(a,"--level") and applies it to alpha/t_critical throughout;
-  // cmd_feols/cmd_xtreg/cmd_logit/cmd_probit do NOT — see estimation/estimation_support.cpp/
-  // estimation/linear_estimation.cpp's own comments on why the session.level fallback was
-  // deliberately NOT extended to those).
+  // --- set level 90 (a) updates session.level, (b) reaches c(level), (c) narrows
+  // a `ttest`'s CI, and (d) is the default of every fit's level(): regress, the
+  // fits that read level() from their options alone, and the tables that state
+  // no level of their own.
   {
     std::string wd = base + "/level";
     fs::create_directories(wd, ec);
@@ -1778,18 +1779,170 @@ void testBS046To048SetRegistry() {
                 ") for the identical one-sample test, with NEITHER command passing an explicit "
                 "level() — the session default genuinely reaches ttest's own --level flow");
 
-      // Regression-safety: `set level 90` must NOT break an ordinary plain
-      // regress afterward (cobra's feols CLI never reads --level at all —
-      // see the comment in estimation/linear_estimation.cpp::runRegress on why that fallback
-      // was deliberately NOT wired there).
-      auto jReg = runCmd(session, "regress fatal beertax");
-      bool regOk = true;
-      for (const auto& b : jReg.value("blocks", nlohmann::json::array())) {
-        if (b.value("type", std::string()) == "error") regOk = false;
+      const auto fit = firstBlockOfType(runCmd(session, "regress fatal beertax"), "estimation");
+      check(fit.value("level", 0.0) == 90.0,
+            "regress labels its intervals with the session confidence level");
+      const auto overrideFit = firstBlockOfType(
+          runCmd(session, "regress fatal beertax, level(99.5)"), "estimation");
+      check(overrideFit.value("level", 0.0) == 99.5 && session.level == 90,
+            "regression's explicit fractional confidence level overrides the session for one fit");
+
+      // The interval limits of a block's coefficient table, in row order.
+      const auto limits = [](const nlohmann::json& block) {
+        std::vector<double> out;
+        for (const auto& row : block.value("coeftable", nlohmann::json::array())) {
+          if (!row.is_object() || !row.contains("ci_lo") || !row.contains("ci_hi")) continue;
+          if (!row["ci_lo"].is_number() || !row["ci_hi"].is_number()) continue;
+          out.push_back(row["ci_lo"].get<double>());
+          out.push_back(row["ci_hi"].get<double>());
+        }
+        return out;
+      };
+      // [R] level: the session's level is each fit's level() default. These four
+      // read level() from their options and used to keep 95% under `set level 90`.
+      for (const char* fit : {"nbreg fatal beertax", "tobit fatal beertax, ll(100)",
+                              "glm fatal beertax", "poisson fatal beertax"}) {
+        const std::string typed =
+            std::string(fit) + (std::string(fit).find(',') == std::string::npos ? ", " : " ") +
+            "level(90)";
+        const auto atSession = firstBlockOfType(runCmd(session, fit), "estimation");
+        const auto atTyped = firstBlockOfType(runCmd(session, typed), "estimation");
+        const auto at95 = firstBlockOfType(runCmd(session95, fit), "estimation");
+        const auto s90 = limits(atSession), t90 = limits(atTyped), d95 = limits(at95);
+        check(s90.size() >= 2 && s90 == t90 && s90.size() == d95.size() &&
+                  s90[1] - s90[0] < d95[1] - d95[0] && atSession.value("level", 0.0) == 90.0 &&
+                  atTyped.value("level", 0.0) == 90.0 && at95.value("level", 95.0) == 95.0,
+              std::string("set level 90: `") + fit +
+                  "` builds the intervals level(90) builds, narrower than the 95% fit's, and "
+                  "its table states 90");
       }
-      check(regOk,
-            "BS-048 regression guard: `regress` after `set level 90` still succeeds (the fallback "
-            "is scoped to ttest only, not extended to feols/xtreg/logit/probit)");
+      // A table that states no level of its own is headed with the one in force.
+      check(firstBlockOfType(runCmd(session, "qreg fatal beertax"), "estimation")
+                    .value("level", 0.0) == 90.0 &&
+                !firstBlockOfType(runCmd(session95, "qreg fatal beertax"), "estimation")
+                     .contains("level"),
+            "set level 90: qreg's table states the 90 its intervals are built at");
+
+      // A prefix's level() is that run's alone: the session keeps its own, and
+      // the table is headed with the level it was built at.
+      {
+        const auto run = runCmd(
+            session95, "permute beertax b=_b[beertax], reps(5) seed(1) level(90): regress fatal beertax");
+        bool headed90 = false;
+        for (const auto& b : run.value("blocks", nlohmann::json::array()))
+          if (b.value("type", std::string()) == "display" &&
+              b.value("text", std::string()).find("[90% CI(p)]") != std::string::npos)
+            headed90 = true;
+        check(session95.level == 95 && headed90 &&
+                  firstBlockOfType(run, "resample").value("level", 0) == 90,
+              "permute ..., level(90): heads its table 90 and leaves the session's level at 95");
+      }
+
+      // poisson and ppmlhdfe report z: each P>|z| and each limit is the normal's
+      // (bank 7e0e14c8 `poisson rep78 mpg weight`: _cons 0.094, [-.2173069,
+      // 2.764468]). The engine's own are t(N - k) ones (0.099, [-.2451478, 2.792309]).
+      for (const char* fit : {"poisson fatal beertax", "ppmlhdfe fatal beertax, absorb(year)"}) {
+        const auto block = firstBlockOfType(runCmd(session95, fit), "estimation");
+        size_t rows = 0;
+        bool normal = true;
+        for (const auto& row : block.value("coeftable", nlohmann::json::array())) {
+          if (!row.is_object() || !row.contains("se") || !row["se"].is_number()) continue;
+          const double b = row.value("b", 0.0), se = row["se"].get<double>();
+          if (!(se > 0)) continue;
+          ++rows;
+          const double p = std::erfc(std::fabs(b / se) / std::sqrt(2.0));
+          const double half = 1.959963984540054 * se;
+          normal = normal && std::fabs(row.value("p", -1.0) - p) <= 1e-12 + 1e-9 * p &&
+                   std::fabs(row.value("ci_lo", 0.0) - (b - half)) <= 1e-9 * (std::fabs(b) + half) &&
+                   std::fabs(row.value("ci_hi", 0.0) - (b + half)) <= 1e-9 * (std::fabs(b) + half);
+        }
+        check(rows > 0 && normal, std::string("`") + fit +
+                                      "`: every P>|z| and 95% limit of the table is the normal's");
+      }
+
+      // BUG-1997/1998/1999: margins (after a least-squares and an ML fit), stcox, prais,
+      // reg3, xtlogit, fe and ppmlhdfe build their intervals at level(#), default `set
+      // level`. level(90) is typed in the 95% session, so an option accepted and dropped
+      // cannot pass on the session's level.
+      for (piet::SessionState* s : {&session, &session95})
+        for (const char* setup : {"egen sid = group(state)", "generate hi = fatal > 900",
+                                  "generate t = _n", "xtset sid year", "stset t, failure(hi)"})
+          runCmd(*s, setup);
+      const auto allLimits = [&limits](const nlohmann::json& block) {
+        std::vector<double> out = limits(block);
+        for (const auto& eq : block.value("outcomes", nlohmann::json::array())) {
+          const auto more = limits(eq);
+          out.insert(out.end(), more.begin(), more.end());
+        }
+        return out;
+      };
+      // `fit` (when not empty) is run before `cmd`, in the same session.
+      const auto runAfter = [&](piet::SessionState& s, const std::string& fit, const std::string& cmd) {
+        if (!fit.empty()) runCmd(s, fit);
+        return runCmd(s, cmd);
+      };
+      const auto typed90 = [](const std::string& cmd) {
+        return cmd + (cmd.find(',') == std::string::npos ? ", " : " ") + "level(90)";
+      };
+      // The same limits by two routes. After `set level 90` a dydx() after regress copies
+      // the fit's 90% rows (the engine's t_critical); typed in the 95% session it rebuilds
+      // them in PIET: the two critical values can differ in the last ulp (3e-16 measured).
+      const auto sameLimits = [](const std::vector<double>& a, const std::vector<double>& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i)
+          if (std::fabs(a[i] - b[i]) > 1e-12 * std::max(1.0, std::fabs(a[i]))) return false;
+        return true;
+      };
+      for (const auto& [fit, cmd] : std::vector<std::pair<std::string, std::string>>{
+               {"regress fatal beertax", "margins"},
+               {"regress fatal beertax", "margins, dydx(beertax)"},
+               {"logit hi beertax", "margins, dydx(beertax)"},
+               {"", "stcox beertax"},
+               {"", "prais fatal beertax"},
+               {"", "reg3 (fatal beertax) (unemp beertax)"},
+               {"", "xtlogit hi beertax, fe"},
+               {"", "ppmlhdfe fatal beertax, absorb(year)"}}) {
+        const auto atSession = firstBlockOfType(runAfter(session, fit, cmd), "estimation");
+        const auto atTyped = firstBlockOfType(runAfter(session95, fit, typed90(cmd)), "estimation");
+        const auto at95 = firstBlockOfType(runAfter(session95, fit, cmd), "estimation");
+        const auto s90 = allLimits(atSession), t90 = allLimits(atTyped), d95 = allLimits(at95);
+        check(s90.size() >= 2 && sameLimits(s90, t90) && s90.size() == d95.size() &&
+                  s90[1] - s90[0] < d95[1] - d95[0] && atSession.value("level", 0.0) == 90.0 &&
+                  atTyped.value("level", 0.0) == 90.0 && at95.value("level", 95.0) == 95.0,
+              std::string("`") + (fit.empty() ? "" : fit + "` then `") + cmd +
+                  "`: `set level 90` and level(90) build the same intervals, narrower than the "
+                  "95% run's, and the table states 90");
+      }
+      {
+        runCmd(session95, "regress fatal beertax");
+        const auto refused = firstBlockOfType(runCmd(session95, "margins, level(5)"), "error");
+        check(refused.value("reason", std::string()) == "r(198)" &&
+                  refused.value("message", std::string()) ==
+                      "level() must be between 10 and 99.99 inclusive",
+              "margins, level(5): r(198), level() must be between 10 and 99.99 inclusive");
+      }
+      // xtivreg2 and qreg2 print their table at c(level) and nothing else: xtivreg2.ado's
+      // estimation syntax has no Level() (level() goes to the fit through `*`, and the
+      // table is ivreg2's replay, Level() default $S_level; banks 1be28616 and 7d7de3e0
+      // `fe level(90)` print [95% conf. interval]); qreg2.ado has no level() at all
+      // (r(198) "option level() not allowed") and prints with `ereturn display`.
+      for (const char* cmd : {"xtivreg2 fatal unemp (beertax = spirits drinkage), fe",
+                              "qreg2 fatal beertax"}) {
+        const bool qreg2 = std::string(cmd).rfind("qreg2", 0) == 0;
+        const auto atSession = firstBlockOfType(runCmd(session, cmd), "estimation");
+        const auto typedRun = runCmd(session95, typed90(cmd));
+        const auto at95 = firstBlockOfType(runCmd(session95, cmd), "estimation");
+        const auto s90 = limits(atSession), d95 = limits(at95);
+        const bool typedAsStata =
+            qreg2 ? firstBlockOfType(typedRun, "error").value("message", std::string()) ==
+                        "option level() not allowed"
+                  : limits(firstBlockOfType(typedRun, "estimation")) == d95;
+        check(s90.size() >= 2 && s90.size() == d95.size() && s90[1] - s90[0] < d95[1] - d95[0] &&
+                  atSession.value("level", 0.0) == 90.0 && !at95.contains("level") && typedAsStata,
+              std::string("`") + cmd +
+                  "`: the table is at `set level` (90 narrows it and is stated); a typed "
+                  "level(90) " + (qreg2 ? "is refused" : "leaves the 95% table") + ", as in Stata");
+      }
     }
   }
 

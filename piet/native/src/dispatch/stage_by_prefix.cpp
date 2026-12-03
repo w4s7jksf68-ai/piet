@@ -20,6 +20,7 @@
 #include "piet/handlers/descriptive.h"
 #include "piet/handlers/gtools_aliases.h"
 #include "piet/handlers/observations.h"
+#include "piet/handlers/results.h"  // clearEResults: a by-loop whose last group ended r(2000)
 #include "piet/handlers/variables.h"
 #include "piet/program.h"
 namespace piet::dispatch_detail {
@@ -480,9 +481,11 @@ bool executeByPrefix(std::string& cmd,
                                               std::nullopt, std::nullopt, "r(190)")));
       return true;
     }
+    // sample is byable(onecall) the same way: its by() option is the prefix
+    // (vs-stata bank 317fec5ba90dc130 `bysort foreign: sample 50`).
     if ((subCmdLower == "carryforward" || subCmdLower == "cumul" ||
          subCmdLower == "ipolate" || subCmdLower == "ipol" || subCmdLower == "ipo" ||
-         subCmdLower == "fillmissing" || subCmdLower == "astile") &&
+         subCmdLower == "fillmissing" || subCmdLower == "astile" || subCmdLower == "sample") &&
         !bp.byVars.empty()) {
       if (subCmdLower.rfind("ipo", 0) == 0) {
         auto [ihead, iopts] = splitTopLevelComma(bp.subRaw);
@@ -523,6 +526,13 @@ bool executeByPrefix(std::string& cmd,
             d["text"] = line;
             blocks.push_back(d);
           }
+          return true;
+        }
+        // sample.ado: "by varlist: and by() option may not be combined" r(190)
+        if (subCmdLower == "sample") {
+          blocks.push_back(ojson(eval::errorBlock(
+              "syntax_error", "by varlist: and by() option may not be combined", std::nullopt,
+              std::nullopt, std::nullopt, "r(190)")));
           return true;
         }
         inner = bp.subRaw;  // explicit by() wins, same rule as egen
@@ -928,9 +938,140 @@ bool executeByPrefix(std::string& cmd,
     // within-group in Stata and frame-relative under `in`: those keep the
     // refusal below, as do a line that already carries `in` and one whose text
     // would be macro-expanded a second time by the re-dispatch.
+    // m15 S12e: centile, distinct, mdesc and missings (report/list/table/
+    // breakdown) are byable(recall) ados that only read the data (vs-stata bank
+    // 2a8f6ed9f3ffd22d, 3f82fb32df61b0f7, d04e8dfc2d3afce9, 2ace6b11d656f088); their
+    // only expression is the `if`, guarded below. missings' tag / dropvars / dropobs
+    // refuse a by prefix, r(190).
+    // `by KEYS: assert EXP [if]` is a byable built-in: EXP and the `if` are read
+    // once over the whole data with `_n`, `_N` and x[k] counted within each group
+    // (`bysort id: assert _N == 1` holds on unique ids; `by g: assert x == x[1]`
+    // compares with the group's first row), every group's contradictions summed,
+    // no group headers (bank 9536fce416bcdafc; 0311bef8d30cd2e3 "1 contradiction
+    // in 74 observations"). The line runs through the ordinary assert arm with
+    // SessionState::assertByKeys set, so its options and claim handling are the
+    // unprefixed command's. `in` is refused, r(190), as for every built-in.
+    if (subCmdLower == "assert" && !bp.byVars.empty()) {
+      eval::ParsedCommand subParsed;
+      try {
+        subParsed = eval::tokenize(bp.subRaw);
+      } catch (const eval::TokenizerError& te) {
+        blocks.push_back(ojson(te.block));
+        return true;
+      }
+      if (subParsed.inRange.has_value()) {
+        blocks.push_back(ojson(eval::errorBlock("syntax_error", "in may not be combined with by",
+                                                std::nullopt, std::nullopt, std::nullopt,
+                                                "r(190)")));
+        return true;
+      }
+      Datastore* ads = session.datastore();
+      if (ads == nullptr) {
+        blocks.push_back(ojson(eval::noDataLoaded()));
+        return true;
+      }
+      std::vector<std::string> keys = bp.byVars;
+      keys.insert(keys.end(), bp.sortVars.begin(), bp.sortVars.end());
+      for (const auto& k : keys) {
+        if (!ads->has(k)) {
+          blocks.push_back(ojson(eval::engineError("variable " + k + " not found")));
+          return true;
+        }
+      }
+      // The engine's by() groups every missing kind of a numeric key as one value,
+      // where Stata keeps . and .a-.z apart: a claim that counts rows within the
+      // group could be answered over the wrong group, so it is refused by name.
+      if (std::regex_search(bp.subRaw, std::regex(R"(\b_[nN]\b|\[)"))) {
+        for (const auto& k : bp.byVars) {
+          if (ads->dtype(k) != "f64") continue;
+          const double* v = ads->col(k).f64();
+          for (int64_t r = 0; r < ads->nRows(); ++r) {
+            if (cecon::missing_kind(v[r]) > 0) {
+              blocks.push_back(ojson(eval::errorBlock(
+                  "unsupported_command",
+                  "`by ...: assert` with `_n`, `_N` or a subscript is not supported yet when a "
+                  "key variable holds extended missing values (.a-.z): `" + k +
+                      "` does, and this engine would group every missing kind as one value.",
+                  std::nullopt, std::nullopt, std::nullopt, "piet_gap")));
+              return true;
+            }
+          }
+        }
+      }
+      if (bp.sortFirst) {
+        if (std::optional<ojson> sortErr = handlers::sortInStataOrder(session, keys)) {
+          blocks.push_back(*sortErr);
+          return true;
+        }
+      } else {
+        const std::vector<std::string> claim = engineSortClaim(*ads);
+        const bool inOrder = claim.empty() ? (keysAlreadyGrouped(*ads, keys, true) ||
+                                              keysAlreadyGrouped(*ads, keys, false))
+                                           : keysLeadClaim(keys, claim);
+        if (!inOrder) {
+          blocks.push_back(ojson(eval::errorBlock("not_sorted", "not sorted", std::nullopt,
+                                                  std::nullopt, std::nullopt, "r(5)")));
+          return true;
+        }
+      }
+      const std::vector<std::string> prevKeys = session.assertByKeys;
+      session.assertByKeys = bp.byVars;
+      ojson out;
+      try {
+        out = dispatch(bp.subRaw, session);
+      } catch (...) {
+        session.assertByKeys = prevKeys;
+        throw;
+      }
+      session.assertByKeys = prevKeys;
+      for (const auto& b : out) {
+        if (b.is_object() && b.value("type", std::string()) == "echo") continue;
+        blocks.push_back(b);
+      }
+      return true;
+    }
+    if (subCmdLower == "missings" && !bp.byVars.empty()) {
+      std::istringstream mw(bp.subRaw);
+      std::string w0, w1;
+      mw >> w0 >> w1;
+      const std::string sub = lower(w1.substr(0, w1.find(',')));
+      if (sub == "tag" || sub == "dropvars" || sub == "dropobs") {
+        blocks.push_back(ojson(eval::errorBlock("by_not_allowed", "request may not be combined with by",
+                                                std::nullopt, std::nullopt, std::nullopt, "r(190)")));
+        return true;
+      }
+    }
+    // nl: a resampling vce() under by is r(190) before any group runs.
+    if (subCmdLower == "nl")
+      if (auto refusal = handlers::nlByVceRefusal(bp.subRaw)) {
+        blocks.push_back(std::move(*refusal));
+        return true;
+      }
     const bool byIsGeneric = [&] {
       static const char* const kGenericBy[] = {"corr", "pwcorr", "ttest", "sdtest",
-                                               "signrank", "spearman", "pca"};
+                                               "signrank", "spearman", "pca", "centile",
+                                               "distinct", "mdesc", "missings",
+                                               // m15 S2c: ivreghdfe is byable(onecall) and
+                                               // hands by: to its byable(recall) fit: each
+                                               // group fitted, the last group's e() (bank
+                                               // dce9482f)
+                                               "ivreghdfe",
+                                               "gmm",   // m15 S6c: bank c97ea4406ea2a0cf
+                                               "qreg",  // m15 S6a: bank 0ba52338
+                                               // nl.ado is byable(onecall): each group fitted,
+                                               // the last group's e() (bank 5525646b)
+                                               "nl",
+                                               // ivprobit.ado / ivtobit.ado are byable(onecall)
+                                               // (bank 2820461c `bysort south: ivprobit`,
+                                               // 5ca1f476 `bysort foreign: ivtobit`)
+                                               "ivprobit", "ivtobit",
+                                               // m15 S2b: ivreg2 is byable(onecall), xtivreg2
+                                               // byable(recall): the last group's e() (bank
+                                               // 4b4e9ee7, 1ca50d92)
+                                               "ivreg2", "xtivreg2",
+                                               // m15 S2a: ivregress / ivreg are byable: the
+                                               // last group's fit (banks 431f04ed, 34954fa0)
+                                               "ivregress", "ivreg"};
       if (std::find(std::begin(kGenericBy), std::end(kGenericBy), subCmdLower) ==
           std::end(kGenericBy))
         return false;
@@ -1335,6 +1476,12 @@ bool executeByPrefix(std::string& cmd,
             "not_sorted", "not sorted", std::nullopt, std::nullopt, std::nullopt, "r(5)")));
         return true;
       }
+      // gmm: a resampling vce() under by is r(190) before any group runs.
+      if (subCmdLower == "gmm")
+        if (auto refusal = handlers::gmmByVceRefusal(subParsed)) {
+          blocks.push_back(std::move(*refusal));
+          return true;
+        }
 
       std::string sortedPath;
       std::optional<Datastore> sortedOwned;
@@ -1529,6 +1676,7 @@ bool executeByPrefix(std::string& cmd,
           groupHeaders.push_back("-> " + formatGroupHeader(a));
           a = b;
         }
+        bool lastGroupEnded2000 = false;  // the last group run ended r(2000): it fitted nothing
         for (size_t gi = 0; gi < groupRanges.size(); ++gi) {
           const int64_t g0 = groupRanges[gi].first, g1 = groupRanges[gi].second;
           ojson header;
@@ -1563,14 +1711,116 @@ bool executeByPrefix(std::string& cmd,
           const std::string line = head + " in " + std::to_string(g0 + 1) + "/" +
                                    std::to_string(g1) + (cut < raw.size() ? " " : "") +
                                    raw.substr(cut);
-          const ojson groupBlocks = dispatch(line, session);
+          // The `in` is this group's rows, not a range the user typed (distinct
+          // reads the difference; see SessionState::byGroupRange).
+          const bool prevByGroupRange = session.byGroupRange;
+          session.byGroupRange = true;
+          ojson groupBlocks;
+          try {
+            groupBlocks = dispatch(line, session);
+          } catch (...) {
+            session.byGroupRange = prevByGroupRange;
+            throw;
+          }
+          session.byGroupRange = prevByGroupRange;
           bool failed = false;
+          lastGroupEnded2000 = false;
           for (const auto& b : groupBlocks) {
             if (b.is_object() && b.value("type", std::string()) == "echo") continue;
+            const bool isError = b.is_object() && b.value("type", std::string()) == "error";
+            // A group that ends r(2000) (no observations, an outcome that does not vary
+            // or is predicted perfectly) prints its message and the loop goes on to the
+            // next group; every other code stops it (vs-stata bank 2eb95e73 `bysort
+            // rep78: ivprobit`, 808b5d9c `cloglog`: groups 1 and 2 r(2000), the loop
+            // goes on; 57ce38f7 `probit`: a last group r(2000) ends the line rc 0).
+            if (isError && eval::coarseRc(b) == "2000") {
+              ojson note;
+              note["type"] = "display";
+              note["text"] = b.value("message", std::string());
+              blocks.push_back(note);
+              lastGroupEnded2000 = true;
+              continue;
+            }
             blocks.push_back(b);
-            if (b.is_object() && b.value("type", std::string()) == "error") failed = true;
+            if (isError) failed = true;
           }
-          if (failed) return true;  // Stata's by stops at the first group that fails
+          if (failed) {
+            // gmm posts e(cmdline) and the hidden e(scorevers) only after the
+            // whole loop: an earlier group's fit stays without them (and without
+            // this driver's group range).
+            if (subCmdLower == "gmm" && gi > 0 && session.eval.eStrings.get("cmd", std::string()) == "gmm") {
+              session.eval.setEString("cmdline", "");
+              session.eval.setEString("scorevers", "");
+            }
+            return true;  // Stata's by stops at the first group that fails
+          }
+        }
+        // A loop whose last group ended r(2000) fitted nothing there and leaves no
+        // earlier group's fit behind: e() is empty but for e(cmdline), the command as
+        // typed (vs-stata bank 57ce38f7 `bysort rep78: probit foreign mpg weight` and
+        // ec4f8dfb `logit`: the last group, rep78 == ., ends r(2000) and `ereturn list`
+        // shows e(cmdline) alone). The bank shows it for probit and logit; gmm, ivprobit
+        // and ivtobit are taken to end the same way.
+        const bool byTailCmd = subCmdLower == "gmm" || subCmdLower == "ivprobit" || subCmdLower == "ivtobit";
+        if (byTailCmd && lastGroupEnded2000) handlers::clearEResults(session);
+        const bool lastGroupFitted =
+            !lastGroupEnded2000 && session.eval.eStrings.get("cmd", std::string()) == subCmdLower;
+        // gmm (byable onecall) leaves the last group's fit with e(cmdline) the
+        // command as typed, without this driver's group range, and the hidden
+        // e(scoreby) naming the prefix (vs-stata bank c97ea4406ea2a0cf `bysort
+        // foreign: gmm ...`: e(cmdline) "gmm (price - ...", e(scoreby) "by foreign:").
+        if (subCmdLower == "gmm" && (lastGroupFitted || lastGroupEnded2000)) {
+          const std::string& raw = bp.subRaw;
+          size_t a = raw.find_first_not_of(" \t");
+          a = a == std::string::npos ? a : raw.find_first_of(" \t,(", a);
+          a = a == std::string::npos ? a : raw.find_first_not_of(" \t", a);
+          std::string keys;
+          for (const auto& k : bp.byVars) keys += (keys.empty() ? "" : " ") + k;
+          session.eval.setEString("cmdline", "gmm" + (a == std::string::npos ? std::string() : " " + raw.substr(a)));
+          session.noteEOnFit("cmdline");
+          if (lastGroupFitted) {
+            session.eval.setEString("scoreby", "by " + keys + ":");
+            session.noteEOnFit("scoreby");
+            session.eval.markEHidden("scoreby", session.eval.eStrings.generationOf("scoreby"));
+          }
+        }
+        // ivprobit / ivtobit post e(cmdline) as typed, its words retokenized, without
+        // this driver's group range (vs-stata bank 2820461c `bysort south: ivprobit union
+        // age (grade = collgrad)`: e(cmdline) "ivprobit union age (grade = collgrad)").
+        if ((subCmdLower == "ivprobit" || subCmdLower == "ivtobit") &&
+            (lastGroupFitted || lastGroupEnded2000)) {
+          std::istringstream words(bp.subRaw);
+          std::string w, line;
+          words >> w;  // the command word as typed: e(cmdline) spells it out
+          line = subCmdLower;
+          while (words >> w) line += " " + w;
+          session.eval.setEString("cmdline", line);
+          session.noteEOnFit("cmdline");
+        }
+        // ivregress (byable onecall) leaves e(cmdline) as typed, without this driver's
+        // group range, and no e(scoreby) (bank 431f04ed `by foreign, sort: ivregress 2sls
+        // price weight (mpg = length turn)`).
+        if (subCmdLower == "ivregress" &&
+            session.eval.eStrings.get("cmd", std::string()) == "ivregress") {
+          std::string line = bp.subRaw;
+          line.erase(0, line.find_first_not_of(" \t"));
+          while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.pop_back();
+          session.eval.setEString("cmdline", line);
+          session.noteEOnFit("cmdline");
+        }
+        // ivreghdfe posts e(cmdline) from its own arguments, which by: does not carry and
+        // which hold no group range (bank dce9482f `by foreign, sort: ivreghdfe price weight
+        // (mpg = length turn), absorb(rep78)`: e(cmdline) "ivreghdfe price weight (mpg =
+        // length turn), absorb(rep78)").
+        if (subCmdLower == "ivreghdfe" &&
+            session.eval.eStrings.get("cmd", std::string()) == "ivreghdfe") {
+          const std::string& raw = bp.subRaw;
+          size_t a = raw.find_first_not_of(" \t");
+          a = a == std::string::npos ? a : raw.find_first_of(" \t,(", a);
+          a = a == std::string::npos ? a : raw.find_first_not_of(" \t", a);
+          session.eval.setEString(
+              "cmdline", "ivreghdfe" + (a == std::string::npos ? std::string() : " " + raw.substr(a)));
+          session.noteEOnFit("cmdline");
         }
         return true;
       }

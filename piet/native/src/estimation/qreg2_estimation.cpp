@@ -35,9 +35,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -45,11 +47,15 @@
 
 #include "core/distributions.h"
 #include "estimator_command_support.h"
+#include "piet/cclass.h"  // kSetMarkerPrefix: `set iterlog`
 #include "piet/datastore.h"
 #include "piet/eval/errors.h"
 #include "piet/handlers/estimation.h"
+#include "piet/handlers/observations.h"  // runSort / runDrop (the sort the ado leaves)
 #include "piet/handlers/postestimation.h"
+#include "piet/inrange_filter.h"
 #include "piet/session_state.h"
+#include "piet/strmutate.h"
 #include "piet/strutil.h"
 
 namespace piet {
@@ -61,7 +67,6 @@ using e3::rcError;
 namespace {
 
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
-const char* const kTouse = "__qreg2_touse";
 const char* const kOrder = "__qreg2_order";
 
 std::string lowerQ(std::string s) {
@@ -277,21 +282,31 @@ bool parseTermToken(Datastore& ds, SessionState& session, const std::string& tok
   return true;
 }
 
-// The value of one design column in row r.
-double colValue(const DesignCol& c, const std::vector<FvTerm>& terms,
-                const std::map<std::string, std::vector<double>>& data, size_t r) {
-  const FvTerm& t = terms[c.term];
-  double v = 1.0;
-  for (size_t a = 0; a < t.atoms.size(); ++a) {
-    const double x = data.at(t.atoms[a].var)[r];
-    if (t.atoms[a].factor) {
-      if (x != c.lev[a]) return 0.0;
-    } else {
-      v *= x;
-    }
+// The value of one design column in row r: a factor atom is 1 at its level and 0
+// elsewhere, a continuous atom its value, the term their product. Each atom's data
+// is looked up by name once, not per row.
+struct ColReader {
+  const DesignCol* c = nullptr;
+  const FvTerm* t = nullptr;
+  std::vector<const std::vector<double>*> src;
+  ColReader(const DesignCol& col, const std::vector<FvTerm>& terms,
+            const std::map<std::string, std::vector<double>>& data)
+      : c(&col), t(&terms[col.term]) {
+    for (const auto& a : t->atoms) src.push_back(&data.at(a.var));
   }
-  return v;
-}
+  double operator()(size_t r) const {
+    double v = 1.0;
+    for (size_t a = 0; a < src.size(); ++a) {
+      const double x = (*src[a])[r];
+      if (t->atoms[a].factor) {
+        if (x != c->lev[a]) return 0.0;
+      } else {
+        v *= x;
+      }
+    }
+    return v;
+  }
+};
 
 // ---------------------------------------------------------------------------
 // Small dense linear algebra (row-major).
@@ -404,6 +419,9 @@ struct LpResult {
   std::vector<size_t> basis;
   bool ok = false;
   bool unique = true;
+  // pivots whose line search stopped at the near end of a flat stretch (the slope
+  // reached zero): where qreg's iteration log prints "alternate solutions exist."
+  size_t flatSteps = 0;
   std::string why;
 };
 
@@ -413,34 +431,16 @@ LpResult solveQuantileLp(const std::vector<double>& Xr, size_t n, size_t p,
   double ymax = 0;
   for (double v : y) ymax = std::max(ymax, std::fabs(v));
   const double tolR = 1e-11 * (1.0 + ymax);
-  // ---- starting basis: weighted OLS residuals, smallest first, independent rows
+  // ---- starting basis: the first p linearly independent rows in the order given.
+  // The caller hands the rows over in qreg's order (qregStartOrder): Stata's qreg
+  // starts its simplex there, and the vertex it ends on when the optimum is not
+  // unique depends on that start and on the tie rules below.
   std::vector<double> b(p, 0.0);
-  {
-    std::vector<double> XtX(p * p, 0.0), Xty(p, 0.0);
-    for (size_t i = 0; i < n; ++i) {
-      const double* xi = &Xr[i * p];
-      for (size_t a = 0; a < p; ++a) {
-        if (xi[a] == 0.0) continue;
-        Xty[a] += w[i] * xi[a] * y[i];
-        for (size_t c = 0; c < p; ++c) XtX[a * p + c] += w[i] * xi[a] * xi[c];
-      }
-    }
-    if (!solveLU(XtX, p, Xty, b)) b.assign(p, 0.0);
-  }
-  std::vector<double> r(n);
-  for (size_t i = 0; i < n; ++i) {
-    double s = 0;
-    for (size_t a = 0; a < p; ++a) s += Xr[i * p + a] * b[a];
-    r[i] = y[i] - s;
-  }
-  std::vector<size_t> order(n);
-  std::iota(order.begin(), order.end(), 0);
-  std::stable_sort(order.begin(), order.end(),
-                   [&r](size_t a, size_t c) { return std::fabs(r[a]) < std::fabs(r[c]); });
+  std::vector<double> r(n, 0.0);
   std::vector<size_t> basis;
   {
     std::vector<std::vector<double>> Q;
-    for (size_t i : order) {
+    for (size_t i = 0; i < n; ++i) {
       if (basis.size() == p) break;
       std::vector<double> v(Xr.begin() + static_cast<std::ptrdiff_t>(i * p),
                             Xr.begin() + static_cast<std::ptrdiff_t>(i * p + p));
@@ -484,6 +484,7 @@ LpResult solveQuantileLp(const std::vector<double>& Xr, size_t n, size_t p,
   const size_t maxIter = 50 * (n + p) + 1000;
   size_t sinceRefactor = 0;
   std::vector<double> col(p), g(p), S(p), Zp(p), Zm(p), m(p), z(n, 0.0);
+  std::vector<std::pair<double, size_t>> bp;  // the line search's breakpoints (t, row)
   // A degenerate vertex (non-basic rows at zero residual too) has more edges than
   // the basis's 2p: any p-1 of its zero-residual rows fix a direction d along which
   // their residuals stay 0. When none of the basis's own edges descends, the
@@ -625,22 +626,21 @@ LpResult solveQuantileLp(const std::vector<double>& Xr, size_t n, size_t p,
       for (size_t j = 0; j < p; ++j) s += Binv[a * p + j] * y[basis[j]];
       b[a] = s;
     }
-    for (size_t i = 0; i < n; ++i) {
-      if (inB[i]) {
-        r[i] = 0;
-        continue;
-      }
-      double s = 0;
-      for (size_t a = 0; a < p; ++a) s += Xr[i * p + a] * b[a];
-      r[i] = y[i] - s;
-    }
-    // directional derivatives of the 2p edges
+    // and, in the same pass over the rows, the directional derivatives of the 2p edges
     std::fill(g.begin(), g.end(), 0.0);
     std::fill(Zp.begin(), Zp.end(), 0.0);
     std::fill(Zm.begin(), Zm.end(), 0.0);
-    for (size_t i = 0; i < n; ++i) {
-      if (inB[i]) continue;
+    // xb_i = x_i'b is summed over a = 0..p-1 for each row on its own; four rows go
+    // through the loop together (four independent sums, each in that same order, so
+    // every residual is the number the one-row loop gives) and are then taken in
+    // row order.
+    auto residualRow = [&](size_t i, double xb) {
+      if (inB[i]) {
+        r[i] = 0;
+        return;
+      }
       const double* xi = &Xr[i * p];
+      r[i] = y[i] - xb;
       if (std::fabs(r[i]) > tolR) {
         const double psi = w[i] * (r[i] > 0 ? tau : tau - 1.0);
         for (size_t a = 0; a < p; ++a) g[a] += psi * xi[a];
@@ -656,12 +656,41 @@ LpResult solveQuantileLp(const std::vector<double>& Xr, size_t n, size_t p,
           Zm[j] += w[i] * (m[j] < 0 ? tau : 1.0 - tau) * am;
         }
       }
+    };
+    {
+      size_t i = 0;
+      for (; i + 4 <= n; i += 4) {
+        const double* x0 = &Xr[i * p];
+        const double *x1 = x0 + p, *x2 = x1 + p, *x3 = x2 + p;
+        double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        for (size_t a = 0; a < p; ++a) {
+          s0 += x0[a] * b[a];
+          s1 += x1[a] * b[a];
+          s2 += x2[a] * b[a];
+          s3 += x3[a] * b[a];
+        }
+        residualRow(i, s0);
+        residualRow(i + 1, s1);
+        residualRow(i + 2, s2);
+        residualRow(i + 3, s3);
+      }
+      for (; i < n; ++i) {
+        const double* xi = &Xr[i * p];
+        double s = 0;
+        for (size_t a = 0; a < p; ++a) s += xi[a] * b[a];
+        residualRow(i, s);
+      }
     }
     for (size_t j = 0; j < p; ++j) {
       double s = 0;
       for (size_t a = 0; a < p; ++a) s += g[a] * Binv[a * p + j];
       S[j] = s;
     }
+    // The pivot: the edge with the most negative directional derivative. Edges
+    // whose derivatives are equal (up to rounding) go to the LAST basis position
+    // among them, as qreg's solver does (bank f862c65a `qreg price i.rep78 mpg`:
+    // two edges at -10.5 on the start vertex; Stata's iteration log and its
+    // e(basis) 61 24 36 65 22 40 follow the later one).
     size_t jBest = p;
     double sigma = 0, dBest = 0;
     bool flatEdge = false;
@@ -671,16 +700,27 @@ LpResult solveQuantileLp(const std::vector<double>& Xr, size_t n, size_t p,
       const double dm = -S[j] + Zm[j] + wj * (1.0 - tau);
       const double tol = 1e-10 * (std::fabs(S[j]) + Zp[j] + Zm[j] + wj);
       if (std::fabs(dp) <= tol || std::fabs(dm) <= tol) flatEdge = true;
-      if (dp < -tol && dp < dBest) {
-        dBest = dp;
-        jBest = j;
-        sigma = 1.0;
+      if (dp < -tol) dBest = std::min(dBest, dp);
+      if (dm < -tol) dBest = std::min(dBest, dm);
+    }
+    if (dBest < 0) {
+      const double tieTol = 1e-9 * std::fabs(dBest);
+      double dChosen = dBest;
+      for (size_t j = 0; j < p; ++j) {
+        const double wj = w[basis[j]];
+        const double dp = S[j] + Zp[j] + wj * tau;
+        const double dm = -S[j] + Zm[j] + wj * (1.0 - tau);
+        if (dp <= dBest + tieTol) {
+          jBest = j;
+          sigma = 1.0;
+          dChosen = dp;
+        } else if (dm <= dBest + tieTol) {
+          jBest = j;
+          sigma = -1.0;
+          dChosen = dm;
+        }
       }
-      if (dm < -tol && dm < dBest) {
-        dBest = dm;
-        jBest = j;
-        sigma = -1.0;
-      }
+      dBest = dChosen;  // the line search starts from the chosen edge's own slope
     }
     if (jBest == p) {
       if (sinceRefactor == 0) {
@@ -706,23 +746,63 @@ LpResult solveQuantileLp(const std::vector<double>& Xr, size_t n, size_t p,
     }
     // the edge: residual changes z_i = sigma * x_i' Binv e_j
     for (size_t a = 0; a < p; ++a) col[a] = Binv[a * p + jBest];
-    std::vector<std::pair<double, size_t>> bp;
-    for (size_t i = 0; i < n; ++i) {
-      if (inB[i]) continue;
-      double s = 0;
-      for (size_t a = 0; a < p; ++a) s += Xr[i * p + a] * col[a];
+    bp.clear();
+    auto edgeRow = [&](size_t i, double s) {  // four rows at a time, as the residuals
+      if (inB[i]) return;
       z[i] = sigma * s;
       if (std::fabs(r[i]) > tolR && r[i] * z[i] < 0) bp.emplace_back(-r[i] / z[i], i);
-    }
-    std::sort(bp.begin(), bp.end());
-    double slope = dBest;
-    size_t enter = n;
-    for (const auto& [t, i] : bp) {
-      slope += w[i] * std::fabs(z[i]);
-      if (slope >= 0) {
-        enter = i;
-        break;
+    };
+    {
+      size_t i = 0;
+      for (; i + 4 <= n; i += 4) {
+        const double* x0 = &Xr[i * p];
+        const double *x1 = x0 + p, *x2 = x1 + p, *x3 = x2 + p;
+        double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        for (size_t a = 0; a < p; ++a) {
+          s0 += x0[a] * col[a];
+          s1 += x1[a] * col[a];
+          s2 += x2[a] * col[a];
+          s3 += x3[a] * col[a];
+        }
+        edgeRow(i, s0);
+        edgeRow(i + 1, s1);
+        edgeRow(i + 2, s2);
+        edgeRow(i + 3, s3);
       }
+      for (; i < n; ++i) {
+        double s = 0;
+        for (size_t a = 0; a < p; ++a) s += Xr[i * p + a] * col[a];
+        edgeRow(i, s);
+      }
+    }
+    // Walk the breakpoints in (t, row) order until the slope turns nonnegative. A
+    // slope that reaches zero exactly (up to rounding) is a flat stretch of equally
+    // good points -- qreg's "note: alternate solutions exist." -- and the walk stops
+    // at its near end, as qreg's solver does (bank 16d5ee8b, 944b8e8a, b64a7419:
+    // Stata's iteration logs and e(basis) follow the stop; Stata runs past the end
+    // of some flat stretches, as its own rounding decides: see 6eaac02b).
+    // The walk usually stops within the first few breakpoints, so they are put in
+    // order a batch at a time (the smallest of the rest, then sorted) instead of
+    // sorting all of them: the pairs are distinct, so the order walked, the sums and
+    // the row that enters are the same as after a full sort.
+    double slope = dBest;
+    const double slopeTol = 1e-9 * std::fabs(dBest);
+    size_t enter = n;
+    for (size_t done = 0, batch = 64; done < bp.size() && enter == n; batch *= 2) {
+      const auto first = bp.begin() + static_cast<std::ptrdiff_t>(done);
+      const size_t end = std::min(bp.size(), done + batch);
+      const auto last = bp.begin() + static_cast<std::ptrdiff_t>(end);
+      if (end < bp.size()) std::nth_element(first, last, bp.end());
+      std::sort(first, last);
+      for (auto it = first; it != last; ++it) {
+        const size_t i = it->second;
+        slope += w[i] * std::fabs(z[i]);
+        if (slope >= -slopeTol) {
+          enter = i;
+          break;
+        }
+      }
+      done = end;
     }
     if (enter == n) {
       if (sinceRefactor > 0 && refactor()) {
@@ -732,6 +812,7 @@ LpResult solveQuantileLp(const std::vector<double>& Xr, size_t n, size_t p,
       out.why = "the LP is unbounded along an edge";
       return out;
     }
+    if (slope <= slopeTol) ++out.flatSteps;
     // Sherman-Morrison: row jBest of X_B becomes x_enter.
     {
       std::vector<double> mk(p);
@@ -773,6 +854,138 @@ LpResult solveQuantileLp(const std::vector<double>& Xr, size_t n, size_t p,
   out.basis = basis;
   out.ok = true;
   return out;
+}
+
+// The row order qreg gives its linear program ([R] qreg: the start comes from
+// weighted least squares). qreg first fits `wlsiter` rounds of iteratively
+// reweighted least squares for the tau-th quantile, then sorts the sample by each
+// row's check loss at that fit, rho_tau(y - x'b), ties by the row's position, and
+// the simplex starts from the first linearly independent rows of that order. The
+// rounds: least squares (weighted as the fit is); then, with r the absolute
+// residuals, the rows with r > 1e-10 |y| are refitted on y + r (2 tau - 1) with
+// weight (fit weight)/r. When no row is left (a perfect least-squares fit) the
+// sort key is r itself. Measured: the start objective and every later iteration
+// of Stata's log match on the vs-stata bank's qreg fits (16d5ee8b: 2563.1285 then
+// 2556.4521 ... 2474.0163; f862c65a; 01b614cc; 944b8e8a; b64a7419).
+std::vector<size_t> qregStartOrder(const std::vector<double>& X, size_t n, size_t p,
+                                   const std::vector<double>& y, const std::vector<double>& w,
+                                   double tau, int wlsIterations) {
+  // weighted least squares over the rows with a positive weight; a collinear
+  // column of the reduced design gets coefficient 0, as regress omits it
+  auto leastSquares = [&](const std::vector<double>& yy, const std::vector<double>& ww) {
+    std::vector<std::vector<double>> XtX(p, std::vector<double>(p, 0.0));
+    std::vector<double> Xty(p, 0.0);
+    for (size_t i = 0; i < n; ++i) {
+      if (!(ww[i] > 0)) continue;
+      const double* xi = &X[i * p];
+      for (size_t a = 0; a < p; ++a) {
+        if (xi[a] == 0.0) continue;
+        Xty[a] += ww[i] * xi[a] * yy[i];
+        for (size_t c = 0; c < p; ++c) XtX[a][c] += ww[i] * xi[a] * xi[c];
+      }
+    }
+    const auto inv = e3::invsym(XtX);
+    std::vector<double> b(p, 0.0);
+    for (size_t a = 0; a < p; ++a)
+      for (size_t c = 0; c < p; ++c) b[a] += inv[a][c] * Xty[c];
+    return b;
+  };
+  auto residuals = [&](const std::vector<double>& b) {
+    std::vector<double> r(n);
+    for (size_t i = 0; i < n; ++i) {
+      double s = 0;
+      for (size_t a = 0; a < p; ++a) s += X[i * p + a] * b[a];
+      r[i] = y[i] - s;
+    }
+    return r;
+  };
+  const double eps = 1e-10;
+  std::vector<double> b = leastSquares(y, w);
+  std::vector<double> key;
+  double swt = static_cast<double>(n), swtPrev = 0;
+  for (int round = -1; round <= wlsIterations;) {
+    std::vector<double> r = residuals(b);
+    ++round;
+    if (round > 0) {
+      const bool settled = std::fabs(swt - swtPrev) / (std::fabs(swtPrev) + 1.0) < eps;
+      if (round >= wlsIterations || settled) {
+        key.resize(n);
+        for (size_t i = 0; i < n; ++i) key[i] = r[i] >= 0 ? tau * r[i] : (tau - 1.0) * r[i];
+        break;
+      }
+    }
+    std::vector<double> y1(y), wt(n, 0.0);
+    double sumInv = 0;
+    size_t kept = 0;
+    for (size_t i = 0; i < n; ++i) {
+      r[i] = std::fabs(r[i]);
+      if (!(r[i] > eps * std::fabs(y[i]))) continue;
+      ++kept;
+      y1[i] = y[i] + r[i] * (2.0 * tau - 1.0);
+      wt[i] = 1.0 / r[i];
+      sumInv += wt[i];
+    }
+    if (kept == 0) {  // "note: weighted least squares perfect fit"
+      key = r;
+      break;
+    }
+    swtPrev = swt;
+    swt = sumInv;
+    for (size_t i = 0; i < n; ++i) wt[i] *= w[i];
+    b = leastSquares(y1, wt);
+  }
+  std::vector<size_t> order(n);
+  std::iota(order.begin(), order.end(), 0);
+  std::stable_sort(order.begin(), order.end(), [&key](size_t a, size_t c) { return key[a] < key[c]; });
+  return order;
+}
+
+// The core budget this process was handed: $CECON_NUM_THREADS (> 0), which PIET
+// exports from the Settings panel's compute cores (applyComputeCores) and as each
+// `parallel` worker's share (parallel.cpp), and which the engine's own pools obey
+// (src/core/threads.h default_threads). Read at each call, since the setting can
+// change during a session; 0 = none declared.
+int computeCoreBudget() {
+  const char* v = std::getenv("CECON_NUM_THREADS");
+  if (v == nullptr || *v == '\0') return 0;
+  char* end = nullptr;
+  const long k = std::strtol(v, &end, 10);
+  return (end != nullptr && *end == '\0' && k > 0 && k < 1 << 20) ? static_cast<int>(k) : 0;
+}
+
+// The sample's rows in `order` (qregStartOrder): what solveQuantileLp starts from.
+// The fits at several quantiles of one qreg share one copy.
+struct OrderedRows {
+  std::vector<double> X, y, w;
+  std::vector<size_t> order;
+};
+
+OrderedRows orderRows(const std::vector<double>& X, size_t n, size_t p, const std::vector<double>& y,
+                      const std::vector<double>& w, const std::vector<size_t>& order) {
+  OrderedRows o{std::vector<double>(n * p), std::vector<double>(n), std::vector<double>(n), order};
+  for (size_t t = 0; t < n; ++t) {
+    const size_t i = order[t];
+    std::copy(X.begin() + static_cast<std::ptrdiff_t>(i * p),
+              X.begin() + static_cast<std::ptrdiff_t>(i * p + p),
+              o.X.begin() + static_cast<std::ptrdiff_t>(t * p));
+    o.y[t] = y[i];
+    o.w[t] = w[i];
+  }
+  return o;
+}
+
+// solveQuantileLp over the ordered rows; b is the vertex and basis lists the sample
+// rows (indices into the unordered X's rows) in basis-position order.
+LpResult solveQuantileLpOrdered(const OrderedRows& o, size_t n, size_t p, double tau) {
+  LpResult lp = solveQuantileLp(o.X, n, p, o.y, o.w, tau);
+  for (auto& bIdx : lp.basis) bIdx = o.order[bIdx];
+  return lp;
+}
+
+LpResult solveQuantileLpOrdered(const std::vector<double>& X, size_t n, size_t p,
+                                const std::vector<double>& y, const std::vector<double>& w,
+                                double tau, const std::vector<size_t>& order) {
+  return solveQuantileLpOrdered(orderRows(X, n, p, y, w, order), n, p, tau);
 }
 
 // ---------------------------------------------------------------------------
@@ -888,27 +1101,37 @@ bool qrSample(const eval::ParsedCommand& parsed, SessionState& session, const st
               QrData& d, ojson& err, bool frequencyWeights = true) {
   const bool weighted = !wvar.empty();
 
-  std::string qual;
-  if (parsed.ifExpr.has_value()) qual += " if " + *parsed.ifExpr;
-  if (parsed.inRange.has_value()) qual += " in " + *parsed.inRange;
-  if (!qual.empty() &&
-      !e3::runLine(std::string("quietly generate double ") + kTouse + " = 1" + qual, session, &err))
-    return false;
+  // The if/in sample, evaluated by the row evaluator `count if` uses, without
+  // dispatching a helper command: a nested command line would make this fit the
+  // inner line's container rather than the line's own command, which loses its
+  // e(cmdline) and r(table) (bank 191f5cef `qreg2 price mpg weight if foreign==0`,
+  // 57f451a6 `... in 1/50`, e7d7713a `qreg ... if foreign==0`).
   Datastore* ds = session.datastore();
   const size_t Nall = static_cast<size_t>(ds->nRows());
   d.Nall = Nall;
+  std::vector<char> touse(Nall, 1);
+  if (parsed.inRange.has_value()) {
+    const InRangeBounds rr = parseInRangeBounds(*parsed.inRange, static_cast<int64_t>(Nall));
+    if (!rr.ok)
+      return qrFail(err, rcError(rr.refusal.empty() ? "invalid in range" : rr.refusal, 198));
+    for (size_t i = 0; i < Nall; ++i) {
+      const long long oneBased = static_cast<long long>(i) + 1;
+      touse[i] = oneBased >= rr.a && oneBased <= rr.b;
+    }
+  }
+  if (parsed.ifExpr.has_value()) {
+    const strmutate::ConditionMaskInstall mask = strmutate::installConditionMask(session, *parsed.ifExpr);
+    if (!mask.ok) return qrFail(err, mask.error);
+    ds = session.datastore();
+    const double* m = ds->col(mask.column).f64();
+    for (size_t i = 0; i < Nall; ++i) touse[i] = touse[i] && m[i] != 0.0;
+    strmutate::removeConditionMask(session, mask.column);
+    ds = session.datastore();
+  }
   auto column = [&](const std::string& name) {
     const double* p = ds->col(name).f64();
     return std::vector<double>(p, p + Nall);
   };
-  std::vector<char> touse(Nall, 1);
-  if (!qual.empty()) {
-    const std::vector<double> t = column(kTouse);
-    for (size_t i = 0; i < Nall; ++i) touse[i] = t[i] == 1.0;
-    SessionState::TempDropScope td(session);
-    if (!e3::runLine(std::string("quietly drop ") + kTouse, session, &err)) return false;
-    ds = session.datastore();
-  }
   auto& data = d.data;
   data[depvar] = column(depvar);
   for (const auto& t : terms)
@@ -1039,7 +1262,9 @@ bool qrSample(const eval::ParsedCommand& parsed, SessionState& session, const st
           const FvAtom& at = t.atoms[a];
           if (a > 0) nm += "#";
           if (!at.factor) {
-            nm += (t.atoms.size() > 1 ? "c." : "") + at.var;
+            // a base cell's continuous part is marked omitted: `0b.foreign#co.mpg`
+            // (bank 65e3eb97 `qreg price i.foreign##c.mpg weight`)
+            nm += (t.atoms.size() > 1 ? (dc.kind != 0 ? "co." : "c.") : "") + at.var;
             continue;
           }
           const bool atBase = !std::isnan(baseOf[at.var]) && combo[a] == baseOf[at.var];
@@ -1059,8 +1284,9 @@ bool qrSample(const eval::ParsedCommand& parsed, SessionState& session, const st
       if (c.kind != 0) continue;
       std::vector<double> v(n);
       double n0 = 0;
+      const ColReader read(c, terms, data);
       for (size_t t = 0; t < n; ++t) {
-        v[t] = colValue(c, terms, data, rows[t]);
+        v[t] = read(rows[t]);
         n0 += v[t] * v[t];
       }
       if (!(n0 > 0)) {
@@ -1121,12 +1347,15 @@ bool qrSample(const eval::ParsedCommand& parsed, SessionState& session, const st
   X.assign(n * p, 0.0);
   Y.assign(n, 0.0);
   W.assign(n, 0.0);
+  std::vector<ColReader> readers;
+  for (const auto& c : cols) readers.emplace_back(c, terms, data);
+  const std::vector<double>& yData = data[depvar];
   for (size_t t = 0; t < n; ++t) {
     const size_t r = rows[t];
-    Y[t] = data[depvar][r];
+    Y[t] = yData[r];
     W[t] = fw[r];
     for (size_t c = 0; c < cols.size(); ++c)
-      if (estIdx[c] >= 0) X[t * p + static_cast<size_t>(estIdx[c])] = colValue(cols[c], terms, data, r);
+      if (estIdx[c] >= 0) X[t * p + static_cast<size_t>(estIdx[c])] = readers[c](r);
     X[t * p + p - 1] = 1.0;
   }
   d.N = 0;
@@ -1217,13 +1446,22 @@ QregOldVce qregOldVce(const QrData& d, const std::vector<double>& resid, double 
 
 // qreg's hidden e(tolerance): the simplex tolerance of its LP, 1e-10 (every qreg and
 // qreg2 fit in the vs-stata bank, 113 of 113). Hidden from `ereturn list`, as qreg
-// posts it. qreg's other hidden result, e(basis), is not posted: it lists the basis
-// observations in the order of Stata's simplex pivots (bank be828335 `qreg price mpg
-// weight, quantile(75)`: 41 57 56, which is not their order under qreg's WLS-start
-// sort, 57 56 41), and PIET's LP does not follow those pivots.
+// posts it.
 void postQregTolerance(SessionState& session) {
   e3::setEScalarOnFit(session, "tolerance", 1e-10);
   session.eval.markEHidden("tolerance", session.eval.eScalars.generationOf("tolerance"));
+}
+
+// qreg's hidden e(basis): the observation numbers of the final basis rows, in the
+// simplex's basis positions (a row that enters takes the leaving row's position).
+// The LP follows qreg's start and pivot rules, so this is Stata's list (bank
+// be828335 `qreg price mpg weight, quantile(75)`: 41 57 56; f862c65a: 61 24 36 65
+// 22 40).
+void postQregBasis(SessionState& session, const LpResult& lp, const QrData& d) {
+  std::string list;
+  for (size_t bRow : lp.basis) list += (list.empty() ? "" : " ") + std::to_string(d.rows[bRow] + 1);
+  e3::setEStringOnFit(session, "basis", list);
+  session.eval.markEHidden("basis", session.eval.eStrings.generationOf("basis"));
 }
 
 }  // namespace
@@ -1255,6 +1493,7 @@ ojson runQreg2(const eval::ParsedCommand& parsed, SessionState& session) {
   double q = 0.5, epsilon = 1e-7;
   std::string qText = ".5";
   bool notest = false, silverman = false;
+  int wlsIterations = 1;  // handed to qreg's wls()
   for (const auto& [k, v] : parsed.opts) {
     const int idx = e3::matchOpt(kSpecs, k);
     if (idx < 0) {
@@ -1282,6 +1521,7 @@ ojson runQreg2(const eval::ParsedCommand& parsed, SessionState& session) {
       if (arg.empty() || end == nullptr || *end != '\0')
         return fail(rcError("option wlsiter() incorrectly specified", 198));
       if (wl < 1) return fail(rcError("wlsiter(" + arg + ") must be a positive integer", 198));
+      wlsIterations = static_cast<int>(wl);
     } else if (s.full == "notest") {
       notest = true;
     } else if (s.full == "silverman") {
@@ -1373,7 +1613,8 @@ ojson runQreg2(const eval::ParsedCommand& parsed, SessionState& session) {
   const double N = d.N;
 
   // ---- qreg (version 11): the LP vertex -------------------------------------------
-  const LpResult lp = solveQuantileLp(X, n, p, Y, W, tau);
+  const LpResult lp =
+      solveQuantileLpOrdered(X, n, p, Y, W, tau, qregStartOrder(X, n, p, Y, W, tau, wlsIterations));
   if (!lp.ok)
     return fail(rcError("qreg2: the quantile regression did not reach its optimum (" + lp.why +
                             "); nothing was estimated",
@@ -1475,6 +1716,7 @@ ojson runQreg2(const eval::ParsedCommand& parsed, SessionState& session) {
     e3::setEStringOnFit(session, "properties", "b V");
     e3::setEStringOnFit(session, "marginsnotok", "stdp stddp residuals");
     postQregTolerance(session);
+    postQregBasis(session, lp, d);
     // qreg2 calls qreg under version 11, whose standard errors come from a regress of
     // the fitted values on the regressors; that regress leaves its standardized
     // coefficients in e(beta) (1 x regressors, row r1): b_j sd(x_j) / sd(xb), the sds
@@ -1570,6 +1812,9 @@ ojson runQreg2(const eval::ParsedCommand& parsed, SessionState& session) {
     block["depvar"] = depvar;
     block["n_obs"] = N;
     block["coeftable"] = e3::coeftableFromPosting(names, bPost, toMat(Vold), dfR);
+    // BUG-1999: `ereturn display` prints at c(level) (qreg2.ado takes no level())
+    est_detail::limitsAtLevelM4(block["coeftable"], static_cast<double>(session.level),
+                                std::isfinite(dfR) && dfR > 0, dfR);
     postQregE(lm, block);
     e3::postBV(session, names, bPost, toMat(Vold));
     blocks.push_back(e3::displayText("Cannot compute bandwidth; too few observations?"));
@@ -1790,10 +2035,13 @@ ojson runQreg2(const eval::ParsedCommand& parsed, SessionState& session) {
     std::vector<char> inS(Nall, 0);
     for (size_t r : rows) inS[r] = 1;
     for (size_t i = 0; i < Nall; ++i) key[i] = inS[i] ? ++k1 : ++k2;
+    // The sort and the drop are called directly, not dispatched as command lines:
+    // a nested line would make this fit lose its e(cmdline) and r(table) (bank
+    // 191f5cef, 57f451a6).
     if (!e3::writeColumn(session, kOrder, key, &err)) return fail(err);
-    if (!e3::runLine(std::string("quietly sort ") + kOrder, session, &err)) return fail(err);
+    if (auto e = e3::firstError(handlers::runSort({kOrder}, session))) return fail(*e);
     SessionState::TempDropScope td(session);
-    if (!e3::runLine(std::string("quietly drop ") + kOrder, session, &err)) return fail(err);
+    if (auto e = e3::firstError(handlers::runDrop({kOrder}, session))) return fail(*e);
     for (size_t t = 0; t < n; ++t) rows[t] = t;
   }
 
@@ -1816,6 +2064,10 @@ ojson runQreg2(const eval::ParsedCommand& parsed, SessionState& session) {
   block["depvar"] = depvar;
   block["n_obs"] = N;
   block["coeftable"] = e3::coeftableFromPosting(names, bPost, toMat(Vm), dfR);
+  // BUG-1999: qreg2.ado's `syntax` has no level() (refused above, as Stata does), and its
+  // table is `ereturn display`'s, at c(level): `set level` sets the interval.
+  est_detail::limitsAtLevelM4(block["coeftable"], static_cast<double>(session.level),
+                              std::isfinite(dfR) && dfR > 0, dfR);
   if (std::isfinite(r2)) block["r2"] = r2;
   if (nonUnique)
     block["warnings"] = ojson::array(
@@ -1897,33 +2149,228 @@ ojson runQreg2(const eval::ParsedCommand& parsed, SessionState& session) {
   return blocks;
 }
 
-// Stata 19's `qreg` (the version-13-and-later path) for its default VCE,
-// vce(iid) with the `fitted` density and the `hsheather` bandwidth, fitted here
-// with the exact LP vertex Stata's qreg returns. Method:
-// h = N^(-1/3) z^(2/3) [1.5 phi(z_tau)^2/(2 z_tau^2+1)]^(1/3)
-// with z = invnormal(1 - alpha/2), the fits at tau -/+ h, s = (mean xb_u - mean
-// xb_l)/(2h), V = tau(1-tau) s^2 invsym(X'X); e(f_r) = 1/s, e(rank) the
-// rank of V, e(df_r) = N - rank. Factor-variable designs carry their
-// base/omitted columns (w2j_e3_qreg2.log A01 `qreg|iid||201|.|196|4|5|`, F00 107
-// columns, rank 105). Weights (`[fw iw pw]`, the weighted LP): fweight N = sum
-// of the weights (`r(sum_w)`), so the bandwidth and e(N) are the replicated-data ones; iweight N = the row count
-// (`count`), and the iid Gram is X'W^2X (`weights2 = [iw=w*w]`).
-// Both take the tau-/+h means weighted (`sum ... [w], meanonly`) and
-// V = tau(1-tau) s^2 invsym(J). StataBE probe (w2p_estim_ev fixture, fw
-// and iw at q .25/.37/.5/.8): e(q_v) is the first sorted y whose cumulative weight
-// reaches q*sum(w). Returns null for every other form (vce(robust), pweights,
-// options this path does not read): runQreg's engine path answers those.
+namespace {
+
+// The bandwidth rules of qreg's vce() ([R] qreg, Methods and formulas), with
+// u = invnormal(tau), phi the normal density and z = invnormal(1 - alpha/2):
+//   hsheather   n^(-1/3) z^(2/3) [1.5 phi(u)^2 / (2u^2 + 1)]^(1/3)
+//   bofinger    n^(-1/5) [4.5 phi(u)^4 / (2u^2 + 1)^2]^(1/5)
+//   chamberlain z sqrt(tau (1 - tau) / n)
+double qregBandwidth(double n, double tau, const std::string& rule, double alpha) {
+  const double u = cecon::stata_invnormal(tau);
+  if (rule == "bofinger")
+    return std::pow(n, -0.2) * std::pow(4.5 * std::pow(normalden(u), 4) / std::pow(2 * u * u + 1, 2), 0.2);
+  const double z = cecon::stata_invnormal(1.0 - alpha / 2.0);
+  if (rule == "chamberlain") return z * std::sqrt(tau * (1.0 - tau) / n);
+  return std::pow(n, -1.0 / 3.0) * std::pow(z, 2.0 / 3.0) *
+         std::pow(1.5 * std::pow(normalden(u), 2) / (2 * u * u + 1), 1.0 / 3.0);
+}
+
+// The density kernels of qreg's vce(, kernel()) at u = residual / kernel bandwidth,
+// in the forms [R] qreg defines them (epanechnikov's support is |u| < sqrt 5).
+double qregKernel(const std::string& kernel, double u) {
+  const double a = std::fabs(u);
+  if (kernel == "biweight") return a < 1 ? (15.0 / 16.0) * (1 - u * u) * (1 - u * u) : 0.0;
+  if (kernel == "cosine") return a < 0.5 ? 1 + std::cos(2 * M_PI * u) : 0.0;
+  if (kernel == "epanechnikov") return a < std::sqrt(5.0) ? 0.75 * (1 - 0.2 * u * u) / std::sqrt(5.0) : 0.0;
+  if (kernel == "epan2") return a < 1 ? 0.75 * (1 - u * u) : 0.0;
+  if (kernel == "gaussian") return normalden(u);
+  if (kernel == "parzen") {
+    if (a <= 0.5) return 4.0 / 3.0 - 8 * u * u + 8 * a * a * a;
+    return a <= 1 ? (8.0 / 3.0) * (1 - a) * (1 - a) * (1 - a) : 0.0;
+  }
+  if (kernel == "rectangle") return a < 1 ? 0.5 : 0.0;
+  return a < 1 ? 1 - a : 0.0;  // triangle
+}
+
+// Weighted mean and summarize's standard deviation (divisor sum(w) - 1).
+void qregMeanSd(const std::vector<double>& x, const std::vector<double>& w, double& mean, double& sd) {
+  double W = 0, S = 0;
+  for (size_t i = 0; i < x.size(); ++i) {
+    W += w[i];
+    S += w[i] * x[i];
+  }
+  mean = S / W;
+  double ss = 0;
+  for (size_t i = 0; i < x.size(); ++i) ss += w[i] * (x[i] - mean) * (x[i] - mean);
+  sd = std::sqrt(ss / (W - 1.0));
+}
+
+// A weighted percentile by summarize's / _pctile's definition (pctileW) of the
+// values with a positive weight.
+double qregPctile(const std::vector<double>& x, const std::vector<double>& w, double pct) {
+  std::vector<std::pair<double, double>> vw;
+  for (size_t i = 0; i < x.size(); ++i)
+    if (w[i] > 0) vw.emplace_back(x[i], w[i]);
+  std::stable_sort(vw.begin(), vw.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  return pctileW(vw, pct);
+}
+
+// vce() of qreg: `[iid | robust] [, fitted | residual | kernel[(name)]]
+// [hsheather | bofinger | chamberlain]`, checked in the order and with the messages
+// of qreg's parser (abbreviations as [R] qreg underlines them).
+struct QregVceSpec {
+  std::string type;                 // "", "iid" or "robust"
+  std::string method = "fitted";    // fitted, residual or kernel
+  std::string bwidth = "hsheather";
+  std::string kernel;               // with method kernel
+  bool excluster = false;           // the undocumented experimental cluster form
+};
+
+bool abbrevOf(const std::string& word, const char* full, size_t minLen) {
+  const std::string f(full);
+  return word.size() >= minLen && word.size() <= f.size() && f.compare(0, word.size(), word) == 0;
+}
+
+std::optional<ojson> parseQregVce(const std::string& text, QregVceSpec& spec) {
+  const size_t comma = text.find(',');
+  const std::vector<std::string> head = splitWsQ(lowerQ(text.substr(0, comma)));
+  std::string tail = comma == std::string::npos ? std::string() : text.substr(comma + 1);
+  auto invalid = [](const std::string& why) { return rcError("invalid vce() specification; " + why, 198); };
+  {
+    std::vector<std::string> types, rest;
+    for (const auto& w : head) {
+      if (w == "iid") types.push_back("iid");
+      else if (abbrevOf(w, "robust", 1)) types.push_back("robust");
+      else if (abbrevOf(w, "excluster", 4)) spec.excluster = true;
+      else rest.push_back(w);
+    }
+    if (spec.excluster) return std::nullopt;
+    if (!rest.empty()) {
+      std::string t = types.empty() ? std::string() : types.front();
+      for (const auto& r : rest) t += " " + r;
+      return rcError("option vce(" + strutil::trim(t) + ") is not allowed", 198);
+    }
+    if (types.size() > 1) return invalid("only one of iid or robust is allowed");
+    if (!types.empty()) spec.type = types.front();
+  }
+  // the suboptions: words, one of them possibly `kernel(...)`
+  std::vector<std::string> words;
+  std::string kernelArg;
+  bool kernelParen = false;
+  {
+    std::string cur;
+    for (size_t i = 0; i < tail.size(); ++i) {
+      const char c = tail[i];
+      if (c == '(') {
+        const size_t close = tail.find(')', i);
+        const std::string name = lowerQ(cur);
+        if (close == std::string::npos || !abbrevOf(name, "kernel", 3))
+          return invalid("suboption " + strutil::trim(tail) + " is not allowed");
+        kernelParen = true;
+        kernelArg = strutil::trim(tail.substr(i + 1, close - i - 1));
+        cur.clear();
+        i = close;
+        continue;
+      }
+      if (std::isspace(static_cast<unsigned char>(c))) {
+        if (!cur.empty()) words.push_back(lowerQ(cur));
+        cur.clear();
+      } else {
+        cur += c;
+      }
+    }
+    if (!cur.empty()) words.push_back(lowerQ(cur));
+  }
+  // An empty `kernel()` is a string option left unset in qreg.ado's VCEParse: it
+  // counts as not given (the default fitted method), not as kernel(epanechnikov).
+  if (kernelParen && kernelArg.empty()) kernelParen = false;
+  int fitted = 0, residual = 0;
+  std::vector<std::string> rest;
+  for (const auto& w : words) {
+    if (abbrevOf(w, "fitted", 3)) ++fitted;
+    else if (abbrevOf(w, "residual", 3) || w == "residuals") ++residual;
+    else rest.push_back(w);
+  }
+  if ((fitted > 0) + (residual > 0) + (kernelParen ? 1 : 0) > 1)
+    return invalid("only one of fitted, residual, or kernel() is allowed");
+  bool bareKernel = false;
+  if (fitted == 0 && residual == 0 && !kernelParen) {
+    std::vector<std::string> keep;
+    for (const auto& w : rest) {
+      if (abbrevOf(w, "kernel", 1)) bareKernel = true;
+      else keep.push_back(w);
+    }
+    rest = keep;
+  }
+  if (kernelParen || bareKernel) {
+    std::vector<std::string> names;
+    for (const auto& k : splitWsQ(lowerQ(kernelArg))) {
+      if (k == "epan2") names.push_back("epan2");
+      else if (abbrevOf(k, "epanechnikov", 2)) names.push_back("epanechnikov");
+      else if (abbrevOf(k, "biweight", 2)) names.push_back("biweight");
+      else if (abbrevOf(k, "cosine", 3)) names.push_back("cosine");
+      else if (abbrevOf(k, "gaussian", 3)) names.push_back("gaussian");
+      else if (abbrevOf(k, "parzen", 3)) names.push_back("parzen");
+      else if (abbrevOf(k, "rectangle", 3)) names.push_back("rectangle");
+      else if (abbrevOf(k, "triangle", 3)) names.push_back("triangle");
+      else return invalid("suboption kernel(" + kernelArg + ") is not allowed");
+    }
+    if (names.size() > 1)
+      return rcError("invalid vce(,kernel()) specification; only one of epanechnikov, epan2, "
+                     "biweight, cosine, gaussian, parzen, rectangle, or triangle is allowed",
+                     198);
+    spec.method = "kernel";
+    spec.kernel = names.empty() ? "epanechnikov" : names.front();
+  } else if (residual > 0) {
+    spec.method = "residual";
+  }
+  std::vector<std::string> bw;
+  for (const auto& w : rest) {
+    if (abbrevOf(w, "bofinger", 2)) bw.push_back("bofinger");
+    else if (abbrevOf(w, "hsheather", 2)) bw.push_back("hsheather");
+    else if (abbrevOf(w, "chamberlain", 2)) bw.push_back("chamberlain");
+    else {
+      std::string all;
+      for (const auto& r : rest) all += (all.empty() ? "" : " ") + r;
+      return invalid("suboption " + all + " is not allowed");
+    }
+  }
+  if (bw.size() > 1) return invalid("only one of bofinger, hsheather, or chamberlain is allowed");
+  if (!bw.empty()) spec.bwidth = bw.front();
+  return std::nullopt;
+}
+
+}  // namespace
+
+// Stata 19's `qreg` (the version-13-and-later path), fitted natively: the LP
+// vertex Stata's qreg ends on (qregStartOrder, solveQuantileLp's tie rules) and
+// every VCE [R] qreg documents (Methods and formulas), as qreg computes them:
+//   J = sum w2 x x' (w2 = 1, the fweight, or the iweight squared; a pweight is
+//   an iweight here and implies vce(robust)); N = the row count, or sum w for
+//   fweights; h = the bandwidth of the chosen rule at N (qregBandwidth).
+//   fitted:   the fits at tau -/+ h (the same start order); iid s = (mean xb_u -
+//             mean xb_l)/(2h) weighted; robust f_i = 2h/(xb_u - xb_l) (0 when the
+//             difference is at most sqrt(epsdouble)) and H = invsym(sum w f x x').
+//             tau -/+ h must lie strictly inside (0,1), else r(498).
+//   residual: (iid only, r(184) with robust) the residuals off the basis rows (an
+//             fweighted basis row counts w - 1 times); h at their count N_r;
+//             s = (F_u - F_l)/(2h) from their weighted percentiles at 100(tau -/+ h)
+//             (tau -/+ h may touch 0 and 1); s below epsdouble is r(498).
+//   kernel:   k = min(sd, iqr/1.34) of the residuals (weighted; summarize's sd),
+//             kband = k (invnormal(tau+h) - invnormal(tau-h)), r(498) when tau -/+ h
+//             leave (0,1); iid s = kband / mean K(r/kband) (weighted); robust
+//             H = invsym(sum w K(r/kband) x x' / kband).
+//   V = tau(1-tau) s^2 invsym(J) (iid) or tau(1-tau) H J H (robust, e(sparsity)
+//   missing); e(f_r) = 1/s; e(rank) the rank of V; e(df_r) = N - rank.
+// Factor-variable designs carry their base/omitted columns (w2j_e3_qreg2.log A01,
+// F00 107 columns, rank 105). e(q_v) with weights is the first sorted y whose
+// cumulative weight reaches q*sum(w) (StataBE probe, w2p_estim_ev fixture).
+// Returns null for options this path does not read (runQreg answers those).
 ojson runQregNative(const eval::ParsedCommand& parsed, SessionState& session) {
   const bool weighted = parsed.weightType.has_value() && parsed.weightVar.has_value() &&
                         !parsed.weightVar->empty();
   if (!session.hasData()) return ojson();
   std::string wvar, wexpText, wtype;
-  bool importanceWeights = false;
+  bool importanceWeights = false, pweights = false;
   if (weighted) {
     const std::string wt = lowerQ(*parsed.weightType);
-    if (wt != "fw" && wt != "fweight" && wt != "iw" && wt != "iweight") return ojson();
-    importanceWeights = wt == "iw" || wt == "iweight";
-    wtype = importanceWeights ? "iw" : "fw";
+    if (wt != "fw" && wt != "fweight" && wt != "iw" && wt != "iweight" && wt != "pw" &&
+        wt != "pweight")
+      return ojson();
+    pweights = wt == "pw" || wt == "pweight";
+    importanceWeights = pweights || wt == "iw" || wt == "iweight";
+    wtype = pweights ? "pw" : importanceWeights ? "iw" : "fw";
     wvar = strutil::trim(*parsed.weightVar);
     wexpText = parsed.weightExp.value_or(wvar);
     std::vector<std::string> wvars;
@@ -1937,6 +2384,9 @@ ojson runQregNative(const eval::ParsedCommand& parsed, SessionState& session) {
   double q = 0.5;
   std::string qText = "0.5";
   double level = static_cast<double>(session.level);
+  std::string wlsText;
+  std::optional<std::string> vceText;
+  bool sawLog = false, sawNolog = false;
   for (const auto& [k, v] : parsed.opts) {
     const std::string key = lowerQ(k);
     const std::string arg = strutil::trim(v.strValue);
@@ -1953,10 +2403,14 @@ ojson runQregNative(const eval::ParsedCommand& parsed, SessionState& session) {
       if (arg.empty() || end == nullptr || *end != '\0' || !(level >= 10 && level <= 99.99))
         return ojson();
     } else if (key.size() >= 3 && std::string("wlsiter").compare(0, key.size(), key) == 0) {
-      // the WLS start only seeds the LP; the vertex is the same
-    } else if (key == "nolog" || key == "nolo" || key == "log") {
+      if (v.isBool) return ojson();
+      wlsText = arg;
+    } else if (key == "nolog" || key == "nolo") {
+      sawNolog = true;
+    } else if (key == "log") {
+      sawLog = true;
     } else if (key == "vce") {
-      if (v.isBool || lowerQ(arg) != "iid") return ojson();
+      vceText = v.isBool ? std::string() : arg;
     } else {
       return ojson();
     }
@@ -1966,8 +2420,43 @@ ojson runQregNative(const eval::ParsedCommand& parsed, SessionState& session) {
     blocks.push_back(std::move(e));
     return blocks;
   };
+  // The iteration log ([R] set iter, _parse_iterlog): `log` and `nolog` exclude
+  // each other (r(198)); either one decides, and without them `set iterlog`
+  // does (on by default). Only the log carries the "alternate solutions" note.
+  if (sawLog && sawNolog) return fail(rcError("only one of options log or nolog is allowed", 198));
+  bool iterationLog = true;
+  if (sawLog || sawNolog) {
+    iterationLog = sawLog;
+  } else if (const std::string* il = session.eval.globals.find(std::string(kSetMarkerPrefix) + "iterlog")) {
+    iterationLog = *il != "off";
+  }
   const double tau = q >= 1 ? q / 100.0 : q;
   if (!(tau > 0 && tau < 1)) return fail(rcError("quantile(" + qText + ") is out of range", 198));
+  int wlsIterations = 1;
+  if (!wlsText.empty()) {
+    char* end = nullptr;
+    const long wl = std::strtol(wlsText.c_str(), &end, 10);
+    if (end == nullptr || *end != '\0') return fail(rcError("option wlsiter() incorrectly specified", 198));
+    if (wl < 1) return fail(rcError("wlsiter(" + wlsText + ") must be a positive integer", 198));
+    wlsIterations = static_cast<int>(wl);
+  }
+  QregVceSpec vce;
+  if (vceText.has_value()) {
+    if (auto bad = parseQregVce(*vceText, vce)) return fail(*bad);
+    if (vce.excluster) return ojson();  // not implemented: runQreg refuses it by name
+  }
+  if (vce.type == "robust" && vce.method == "residual")
+    return fail(rcError("option vce(robust, residual) is invalid; residual may not be specified as a "
+                        "suboption to vce(robust)",
+                        184));
+  if (vce.type == "iid" && pweights)
+    return fail(rcError("option vce(iid) is not possible with pweighted data; pweights imply robust", 404));
+  if (vce.type.empty()) {
+    if (pweights && vce.method == "residual")
+      return fail(rcError("option vce(,residual) is not possible with pweighted data", 404));
+    vce.type = pweights ? "robust" : "iid";
+  }
+  const bool robust = vce.type == "robust";
   ojson err;
   std::string depvar;
   std::vector<FvTerm> terms;
@@ -1977,64 +2466,177 @@ ojson runQregNative(const eval::ParsedCommand& parsed, SessionState& session) {
   const size_t p = d.p, K = d.K, n = d.n;
   const double sumW = d.N;
   const double N = importanceWeights ? static_cast<double>(n) : sumW;
-  const LpResult lp = solveQuantileLp(d.X, n, p, d.Y, d.W, tau);
+  const std::vector<size_t> startOrder = qregStartOrder(d.X, n, p, d.Y, d.W, tau, wlsIterations);
+  const double alpha = 1.0 - level / 100.0;
+  // The fitted density method needs the fits at tau -/+ h too. All three LPs start
+  // from the same row order and share nothing else, so the two side fits run on
+  // their own threads while this one solves tau, within the process's core budget
+  // (CECON_NUM_THREADS: the Settings panel's compute cores, a `parallel` worker's
+  // share). A side fit the budget leaves no core for runs on this thread when its
+  // result is read. Each is the same computation either way, so the vertices do
+  // not depend on the threading.
+  const OrderedRows rows = orderRows(d.X, n, p, d.Y, d.W, startOrder);
+  double hFitted = kNaN;
+  std::future<LpResult> sideL, sideU;
+  if (vce.method == "fitted") {
+    hFitted = qregBandwidth(N, tau, vce.bwidth, alpha);
+    if (tau - hFitted > 0 && tau + hFitted < 1) {
+      const int cores = computeCoreBudget();
+      const int extra = cores == 0 ? 2 : cores - 1;  // threads besides this one
+      auto side = [&rows, n, p](double t) { return solveQuantileLpOrdered(rows, n, p, t); };
+      sideL = std::async(extra >= 1 ? std::launch::async : std::launch::deferred, side, tau - hFitted);
+      sideU = std::async(extra >= 2 ? std::launch::async : std::launch::deferred, side, tau + hFitted);
+    }
+  }
+  const LpResult lp = solveQuantileLpOrdered(rows, n, p, tau);
   if (!lp.ok)
     return fail(rcError("qreg: the quantile regression did not reach its optimum (" + lp.why +
                             "); nothing was estimated",
                         430, "engine_error"));
-  // A non-unique optimum (all-dummy / all-factor median designs, w2j M10/F05) is
-  // still posted from this fit. Its iid e(V) is tau(1-tau) s^2 invsym(X'X) with s
-  // from the tau-/+h fits, and e(sum_adev) is the optimal objective, so neither
-  // depends on which optimal vertex the tau fit lands on. Measured: PIET's 1/s is
-  // bit-identical to Stata's e(f_r) on M10 (+1.bb66808e4ef86X-004) and F05
-  // (+1.1ca4865a82c82X+002). The coefficients are one optimal vertex. Stata's
-  // closed-source `_qreg` may pick another one, and the block's note says so.
-  // The engine path this replaces posted an arbitrary vertex too, but no e(V).
-  const bool nonUnique = !lp.unique;
-  // the bandwidth and the two neighbouring fits (VCE_fitted)
-  const double alpha = 1.0 - level / 100.0;
-  const double z = cecon::stata_invnormal(1.0 - alpha / 2.0);
-  const double invtau = cecon::stata_invnormal(tau);
-  const double h = std::pow(N, -1.0 / 3.0) * std::pow(z, 2.0 / 3.0) *
-                   std::pow(1.5 * std::pow(normalden(invtau), 2) / (2 * std::pow(invtau, 2) + 1), 1.0 / 3.0);
-  const double tauL = tau - h, tauU = tau + h;
-  if (tauL <= 0 || tauU >= 1)
-    return fail(rcError("VCE computation failed; try a different bandwidth or bsqreg", 498));
-  const LpResult lpL = solveQuantileLp(d.X, n, p, d.Y, d.W, tauL);
-  const LpResult lpU = solveQuantileLp(d.X, n, p, d.Y, d.W, tauU);
-  if (!lpL.ok || !lpU.ok)
-    return fail(rcError("VCE computation failed; try increasing the maximum number of iterations or "
-                        "try bsqreg",
-                        498));
-  double FL = 0, FU = 0;
+  // A non-unique optimum is posted from the vertex qreg's own simplex ends on
+  // (start order and tie rules as Stata's: bank 16d5ee8b, 01b614cc, f862c65a).
+  // Stata says "note: alternate solutions exist." inside its iteration log, once for
+  // each pivot whose line search stops on a flat stretch, and not at all under
+  // nolog (bank 16d5ee8b, f862c65a); whether the final vertex is flat does not
+  // matter. PIET draws no iteration log, so the block carries the note once when
+  // the fit at tau had such a pivot (the fits at tau -/+ h run quietly in Stata).
+  // Where Stata's rounding runs past a flat stretch that PIET stops at (6eaac02b,
+  // 02464d3e) PIET shows the note and Stata does not. The renderer adds "note: ".
+  const bool flatNote = iterationLog && lp.flatSteps > 0;
+  std::vector<double> resid(n), xbMain(n);
   for (size_t t = 0; t < n; ++t) {
-    double sl = 0, su = 0;
-    for (size_t a = 0; a < p; ++a) {
-      sl += d.X[t * p + a] * lpL.b[a];
-      su += d.X[t * p + a] * lpU.b[a];
-    }
-    FL += d.W[t] * sl;
-    FU += d.W[t] * su;
+    double s2 = 0;
+    for (size_t a = 0; a < p; ++a) s2 += d.X[t * p + a] * lp.b[a];
+    xbMain[t] = s2;
+    resid[t] = d.Y[t] - s2;
   }
-  FL /= sumW;
-  FU /= sumW;
-  const double s = (FU - FL) / (2 * h);
-  // V = tau(1-tau) s^2 invsym(X'X)
-  std::vector<std::vector<double>> J(p, std::vector<double>(p, 0.0));
-  for (size_t t = 0; t < n; ++t)
-    for (size_t a = 0; a < p; ++a) {
-      const double xa = d.X[t * p + a];
-      if (xa == 0.0) continue;
-      const double weight = importanceWeights ? d.W[t] * d.W[t] : d.W[t];
-      for (size_t c = 0; c < p; ++c) J[a][c] += weight * xa * d.X[t * p + c];
+  // J = sum w2 x x'
+  using Matrix = std::vector<std::vector<double>>;
+  auto accum = [&](const std::vector<double>& wt) {
+    Matrix A(p, std::vector<double>(p, 0.0));
+    for (size_t t = 0; t < n; ++t) {
+      if (wt[t] == 0.0) continue;
+      for (size_t a = 0; a < p; ++a) {
+        const double xa = d.X[t * p + a];
+        if (xa == 0.0) continue;
+        for (size_t c = 0; c < p; ++c) A[a][c] += wt[t] * xa * d.X[t * p + c];
+      }
     }
-  const auto Ji = e3::invsym(J);
+    return A;
+  };
+  std::vector<double> w2(n);
+  for (size_t t = 0; t < n; ++t) w2[t] = importanceWeights ? d.W[t] * d.W[t] : d.W[t];
+  const Matrix J = accum(w2);
+  const char* const kFailBandwidth = "VCE computation failed; try a different bandwidth or bsqreg";
+  double s = kNaN, h = kNaN, kband = kNaN;
+  Matrix H;  // robust: the inverse density-weighted Gram
+  if (vce.method == "fitted") {
+    h = hFitted;
+    if (!sideL.valid()) return fail(rcError(kFailBandwidth, 498));
+    const LpResult lpL = sideL.get();
+    const LpResult lpU = sideU.get();
+    if (!lpL.ok || !lpU.ok)
+      return fail(rcError("VCE computation failed; try increasing the maximum number of iterations or "
+                          "try bsqreg",
+                          498));
+    std::vector<double> xbL(n), xbU(n);
+    for (size_t t = 0; t < n; ++t) {
+      double sl = 0, su = 0;
+      for (size_t a = 0; a < p; ++a) {
+        sl += d.X[t * p + a] * lpL.b[a];
+        su += d.X[t * p + a] * lpU.b[a];
+      }
+      xbL[t] = sl;
+      xbU[t] = su;
+    }
+    if (robust) {
+      std::vector<double> wf(n);
+      const double floorDiff = std::sqrt(std::numeric_limits<double>::epsilon());
+      for (size_t t = 0; t < n; ++t) {
+        const double diff = xbU[t] - xbL[t];
+        wf[t] = d.W[t] * (diff > floorDiff ? 2 * h / diff : 0.0);
+      }
+      H = e3::invsym(accum(wf));
+    } else {
+      double FL = 0, FU = 0;
+      for (size_t t = 0; t < n; ++t) {
+        FL += d.W[t] * xbL[t];
+        FU += d.W[t] * xbU[t];
+      }
+      s = (FU / sumW - FL / sumW) / (2 * h);
+    }
+  } else if (vce.method == "residual") {
+    std::vector<double> wr(d.W);
+    std::vector<char> basisRow(n, 0);
+    for (size_t bRow : lp.basis) basisRow[bRow] = 1;
+    double Nr = 0;
+    for (size_t t = 0; t < n; ++t) {
+      if (basisRow[t]) wr[t] = importanceWeights || !weighted ? 0.0 : wr[t] - 1.0;
+      if (wr[t] > 0) Nr += importanceWeights ? 1.0 : wr[t];
+    }
+    if (!(Nr > 0))
+      return fail(rcError("no observations remain after dropping residuals associated with the linear "
+                          "programming basis",
+                          2000));
+    h = qregBandwidth(Nr, tau, vce.bwidth, alpha);
+    const double tauL = tau - h, tauU = tau + h;
+    if (tauL < 0 || tauU > 1) return fail(rcError(kFailBandwidth, 498));
+    const double FL = qregPctile(resid, wr, 100 * tauL), FU = qregPctile(resid, wr, 100 * tauU);
+    s = (FU - FL) / (2 * h);
+    if (!(s >= std::numeric_limits<double>::epsilon())) {
+      char num[64];
+      std::snprintf(num, sizeof(num), "%10.0g", s);
+      return fail(rcError(std::string("sparsity estimate of ") + num +
+                              " is too small; computation of coefficient standard errors cannot be "
+                              "completed",
+                          498));
+    }
+  } else {  // kernel
+    const double irq = qregPctile(resid, d.W, 75) - qregPctile(resid, d.W, 25);
+    double mean = 0, sd = 0;
+    qregMeanSd(resid, d.W, mean, sd);
+    h = qregBandwidth(N, tau, vce.bwidth, alpha);
+    const double sr = irq / 1.34, k = sd < sr ? sd : sr;
+    if (tau - h <= 0 || tau + h >= 1) return fail(rcError(kFailBandwidth, 498));
+    kband = k * (cecon::stata_invnormal(tau + h) - cecon::stata_invnormal(tau - h));
+    std::vector<double> kv(n);
+    for (size_t t = 0; t < n; ++t) kv[t] = qregKernel(vce.kernel, resid[t] / kband);
+    if (robust) {
+      std::vector<double> wk(n);
+      for (size_t t = 0; t < n; ++t) wk[t] = d.W[t] * kv[t] / kband;
+      H = e3::invsym(accum(wk));
+    } else {
+      double S = 0, Wt = 0;
+      for (size_t t = 0; t < n; ++t) {
+        S += d.W[t] * kv[t];
+        Wt += d.W[t];
+      }
+      s = kband / (S / Wt);
+    }
+  }
+  Matrix Vest(p, std::vector<double>(p, 0.0));
+  if (robust) {
+    Matrix JH(p, std::vector<double>(p, 0.0));
+    for (size_t a = 0; a < p; ++a)
+      for (size_t c = 0; c < p; ++c)
+        for (size_t e = 0; e < p; ++e) JH[a][c] += J[a][e] * H[e][c];
+    for (size_t a = 0; a < p; ++a)
+      for (size_t c = 0; c < p; ++c) {
+        double v = 0;
+        for (size_t e = 0; e < p; ++e) v += H[a][e] * JH[e][c];
+        Vest[a][c] = tau * (1 - tau) * v;
+      }
+  } else {
+    const auto Ji = e3::invsym(J);
+    const double f = tau * (1 - tau) * s * s;
+    for (size_t a = 0; a < p; ++a)
+      for (size_t c = 0; c < p; ++c) Vest[a][c] = f * Ji[a][c];
+  }
   std::vector<double> V(K * K, 0.0);
-  const double f = tau * (1 - tau) * s * s;
   for (size_t i = 0; i < K; ++i)
     for (size_t j = 0; j < K; ++j)
       if (d.estIdx[i] >= 0 && d.estIdx[j] >= 0)
-        V[i * K + j] = f * Ji[static_cast<size_t>(d.estIdx[i])][static_cast<size_t>(d.estIdx[j])];
+        V[i * K + j] = Vest[static_cast<size_t>(d.estIdx[i])][static_cast<size_t>(d.estIdx[j])];
   for (size_t i = 0; i < K; ++i)
     for (size_t j = i + 1; j < K; ++j) V[i * K + j] = V[j * K + i];
   const double rank = static_cast<double>(glmVceRank(V, K));
@@ -2122,29 +2724,43 @@ ojson runQregNative(const eval::ParsedCommand& parsed, SessionState& session) {
   block["df_m"] = dfM;
   block["df_r"] = dfR;
   block["k_vars"] = rank;
-  if (nonUnique)
-    block["warnings"] = ojson::array(
-        {"the quantile regression has more than one optimal solution; the coefficients are one of "
-         "them and may differ from Stata's (e(V), e(f_r) and e(sum_adev) do not depend on the choice)"});
+  if (robust) block["vcov_type"] = "robust";  // the renderer's lower-case "std. err."
+  if (flatNote) block["warnings"] = ojson::array({"alternate solutions exist."});
+  // margins after qreg reads its dy/dx columns from the posted copy, as after qreg2
+  // (runQreg2Margins); the block drawn keeps its keys (freeze qreg.json).
+  ojson posted = block;
+  {
+    ojson fv = ojson::array();
+    for (const auto& c : d.cols) {
+      const FvTerm& t = terms[c.term];
+      if (t.atoms.size() != 1) {
+        fv.push_back(ojson{{"name", c.name}, {"var", ""}, {"factor", false}});
+        continue;
+      }
+      fv.push_back(ojson{{"name", c.name}, {"var", t.atoms[0].var}, {"factor", t.atoms[0].factor}});
+    }
+    posted["qreg2_cols"] = fv;
+  }
   LastModel lm;
   lm.cobraCmd = "qreg";
   lm.stataCmd = "qreg";
   lm.y = depvar;
   lm.depvar = depvar;
   lm.x.assign(parsed.varlist.begin() + 1, parsed.varlist.end());
-  lm.vcov = "iid";
+  // setLastModel publishes "hc1" as e(vce) robust / e(vcetype) Robust
+  lm.vcov = robust ? "hc1" : "iid";
   lm.fitWeight = wvar;
   lm.fitWtype = wtype;
   lm.fitWexp = wexpText;
   if (parsed.ifExpr.has_value()) lm.fitKeepif = *parsed.ifExpr;
-  lm.result = block;
+  lm.result = posted;
   {
     std::vector<char> mask(static_cast<size_t>(session.datastore()->nRows()), 0);
     for (size_t r : d.rows) mask[r] = 1;
     (void)e3::installEsampleMask(session, lm, mask);
   }
   session.setLastModel(lm);
-  session.lastEstBlock = block;
+  session.lastEstBlock = posted;
   std::vector<std::vector<double>> Vm(K, std::vector<double>(K));
   for (size_t i = 0; i < K; ++i)
     for (size_t j = 0; j < K; ++j) Vm[i][j] = V[i * K + j];
@@ -2153,9 +2769,11 @@ ojson runQregNative(const eval::ParsedCommand& parsed, SessionState& session) {
   e3::setEScalarOnFit(session, "df_r", dfR);
   e3::setEScalarOnFit(session, "df_m", dfM);
   e3::setEScalarOnFit(session, "rank", rank);
-  e3::setEScalarOnFit(session, "f_r", 1.0 / s);
+  // 1/s, missing where s is (vce(robust)) or zero, as Stata's 1/0
+  e3::setEScalarOnFit(session, "f_r", std::isfinite(s) && s != 0.0 ? 1.0 / s : kNaN);
   e3::setEScalarOnFit(session, "sparsity", s);
   e3::setEScalarOnFit(session, "bwidth", h);
+  if (vce.method == "kernel") e3::setEScalarOnFit(session, "kbwidth", kband);
   e3::setEScalarOnFit(session, "sum_w", sumW);
   e3::setEScalarOnFit(session, "q_v", qv);
   e3::setEScalarOnFit(session, "q", tau);
@@ -2164,8 +2782,26 @@ ojson runQregNative(const eval::ParsedCommand& parsed, SessionState& session) {
   e3::setEScalarOnFit(session, "convcode", 0.0);
   e3::setEScalarOnFit(session, "r2_p", 1.0 - sumAdev / sumRdev);
   postQregTolerance(session);
-  e3::setEStringOnFit(session, "bwmethod", "hsheather");
-  e3::setEStringOnFit(session, "denmethod", "fitted");
+  postQregBasis(session, lp, d);
+  e3::setEStringOnFit(session, "bwmethod", vce.bwidth);
+  e3::setEStringOnFit(session, "denmethod", vce.method);
+  if (vce.method == "kernel") e3::setEStringOnFit(session, "kernel", vce.kernel);
+  // Under `by KEYS:` each group runs as `qreg ... in FIRST/LAST`; that range is the
+  // group's rows, not a qualifier the user typed, and e(cmdline) is the line as
+  // typed (bank 0ba52338 `by foreign, sort: qreg price mpg weight`: e(cmdline)
+  // "qreg price mpg weight").
+  if (session.byGroupRange && parsed.inRange.has_value()) {
+    std::string line = session.leafCmdExpanded;
+    const std::string injected = " in " + *parsed.inRange;
+    const size_t at = line.find(injected);
+    if (at != std::string::npos) line.erase(at, injected.size());
+    size_t k = line.find_first_not_of(" \t");
+    k = k == std::string::npos ? k : line.find_first_of(" \t,", k);
+    std::string rest = k == std::string::npos ? std::string() : line.substr(k);
+    const size_t r0 = rest.find_first_not_of(" \t");
+    rest = r0 == std::string::npos ? std::string() : rest.substr(r0);
+    e3::setEStringOnFit(session, "cmdline", rest.empty() ? std::string("qreg") : "qreg " + rest);
+  }
   e3::setEStringOnFit(session, "predict", "qreg_p");
   e3::setEStringOnFit(session, "properties", "b V");
   e3::setEStringOnFit(session, "marginsnotok", "stdp stddp residuals");
@@ -2212,10 +2848,12 @@ ojson runQreg2Margins(const eval::ParsedCommand& parsed, SessionState& session) 
       dydxRaw = v.strValue;
     } else if (k == "post" && (!v.isBool || v.boolValue)) {
       post = true;
-    } else {
+    } else if (k != "level") {  // margins' level(#), read below (BUG-1997)
       return fail(ojson(eval::refusedCommand("margins", "qreg2_margins_" + k)));
     }
   }
+  const std::optional<double> level = est_detail::typedLevelOr(parsed.opts, static_cast<double>(session.level));
+  if (!level.has_value()) return fail(rcError("level() must be between 10 and 99.99 inclusive", 198));
   if (!parsed.varlist.empty() || strutil::trim(dydxRaw).empty() || parsed.ifExpr.has_value() ||
       parsed.inRange.has_value() || (parsed.weightVar.has_value() && !parsed.weightVar->empty()))
     return fail(ojson(eval::refusedCommand("margins", "qreg2_margins_form")));
@@ -2227,7 +2865,19 @@ ojson runQreg2Margins(const eval::ParsedCommand& parsed, SessionState& session) 
   std::vector<size_t> pick;
   std::vector<std::string> xvars;
   bool anyFactor = false;
-  for (std::string tok : splitWsQ(dydxRaw)) {
+  // dydx(*): every covariate of the model, in its order (bank b232ee61 `margins,
+  // dydx(*)` after `qreg price mpg weight`: r(xvars) "mpg weight"). A model with an
+  // interaction is refused below as for a named variable inside one.
+  std::vector<std::string> dydxTokens = splitWsQ(dydxRaw);
+  if (dydxTokens.size() == 1 && dydxTokens[0] == "*") {
+    dydxTokens.clear();
+    for (const auto& c : cols) {
+      const std::string var = c.value("var", std::string());
+      if (var.empty()) return fail(ojson(eval::refusedCommand("margins", "qreg2_margins_interaction")));
+      if (std::find(dydxTokens.begin(), dydxTokens.end(), var) == dydxTokens.end()) dydxTokens.push_back(var);
+    }
+  }
+  for (std::string tok : dydxTokens) {
     if (tok.rfind("i.", 0) == 0 || tok.rfind("c.", 0) == 0) tok = tok.substr(2);
     bool found = false;
     for (size_t c = 0; c < cols.size(); ++c) {
@@ -2272,6 +2922,7 @@ ojson runQreg2Margins(const eval::ParsedCommand& parsed, SessionState& session) 
       row["p"] = 2 * cecon::stata_normal(-std::fabs(zst));
       row["ci_lo"] = b[a] - crit * se;
       row["ci_hi"] = b[a] + crit * se;
+      est_detail::rowLimitsAtLevelM4(row, *level, false, 0.0);  // BUG-1997: margins' level
     } else {
       row["se"] = nullptr;
       row["t"] = nullptr;
@@ -2322,12 +2973,12 @@ ojson runQreg2Margins(const eval::ParsedCommand& parsed, SessionState& session) 
     session.estAddedClear();
     e3::postBV(session, names, b, V);
     e3::setEStringOnFit(session, "vcetype", "Delta-method");
-    e3::setEStringOnFit(session, "est_cmd", "qreg2");
+    e3::setEStringOnFit(session, "est_cmd", lm.stataCmd.empty() ? std::string("qreg2") : lm.stataCmd);
     e3::setEStringOnFit(session, "derivatives", "dy/dx");
     e3::setEStringOnFit(session, "xvars", xv);
     e3::setEScalarOnFit(session, "N", N);
   }
-  postGlmDydxRClass(session, block, names, b, V, tableRows, xv, false);
+  postGlmDydxRClass(session, block, names, b, V, tableRows, xv, false, *level);
   return blocks;
 }
 

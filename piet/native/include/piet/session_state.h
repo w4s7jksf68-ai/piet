@@ -2062,6 +2062,16 @@ class SessionState {
   // tell the two cases apart. See doexec.cpp's DoExecDepthGuard.
   int doExecDepth = 0;
 
+  // True while the by-prefix driver runs one group's command as `CMD ... in a/b`
+  // (dispatch/stage_by_prefix.cpp): that `in` is the group's rows, which the
+  // command's by-recall form sees as a group, not a typed range (distinct).
+  bool byGroupRange = false;
+
+  // Set while the by-prefix driver runs `by KEYS: assert ...` once over the whole
+  // (grouped) data: assert counts its contradictions with `_n`, `_N` and x[k]
+  // inside its claim and its `if` counted within each group of these keys.
+  std::vector<std::string> assertByKeys;
+
   // BUG-922: nested do-files that own a preserve level -- `do`/`run` FILE
   // dispatched from a running script (dispatcher.cpp's do arm), not `include`
   // (it runs as if typed in its caller) and not the top-level run. Stata keeps

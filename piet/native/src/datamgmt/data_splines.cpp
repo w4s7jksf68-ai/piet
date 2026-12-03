@@ -5,6 +5,8 @@
 #include "dataset_shape_support.h"
 #include "piet/mutation_result.h"
 #include "piet/dispatcher.h"  // dispatch(): displayknots draws r(knots) with matlist
+#include "engine/scratch_columns.h"  // the cubic form's if/in/fweight sample
+#include <functional>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -262,7 +264,9 @@ ojson runMksplineSegments(SessionState& session, const std::string& lhs, const s
 
 ojson runMkspline(const std::string& stubIn, const std::string& srcVarIn,
                    const std::vector<std::pair<std::string, eval::OptValue>>& opts,
-                   const std::optional<std::string>& ifExpr, SessionState& session) {
+                   const std::optional<std::string>& ifExpr, SessionState& session,
+                   const std::optional<std::string>& inRange,
+                   const std::optional<std::string>& fweightVar) {
   // C4-L4B (FIX-C4L4B-RESIDUALS ①): entry validation reads a NAME and the
   // column NAME SET and nothing else, so the resident card answers both (the
   // D1 rule) and the datastore opens LAZILY. Escape (PIET_NO_RESIDENT_READ)
@@ -302,13 +306,43 @@ ojson runMkspline(const std::string& stubIn, const std::string& srcVarIn,
   if (card != nullptr ? !cardHas(srcVar) : !ensureDs()->has(srcVar)) {
     return engineErrorBlockM4("Variable '" + srcVar + "' not found.");
   }
-  if (ifExpr.has_value()) {
-    return engineErrorBlockM4(
-        "mkspline: `if` is not supported in this version of PIET (live-verified: the engine's "
-        "`eval --keepif` DROPS non-matching rows from the WHOLE dataset rather than leaving the "
-        "new spline variables missing for them the way real Stata's if-qualified generate-family "
-        "commands do — forwarding it would silently shrink the dataset).",
-        "unsupported_option");
+  // [if] [in] [fweight=]: mkspline.ado's sample (marksample: the qualifier, the
+  // variable not missing, a frequency weight present and positive). The knots are
+  // that sample's centiles (weighted ones with fweight, its own fcentile), the
+  // outer-knot bounds come from N = the variable's (weighted) count over ALL the
+  // data -- the ado's `summarize` there takes no `if` -- and the basis is
+  // generated for the sample only (vs-stata bank 19b58202851d495b `if
+  // foreign==0`, ce2f84f847183986 `[fw=trunk]`).
+  const bool qualified = (ifExpr.has_value() && !trimM4(*ifExpr).empty()) ||
+                         (inRange.has_value() && !trimM4(*inRange).empty()) ||
+                         fweightVar.has_value();
+  std::vector<char> touse;   // empty: every row
+  std::vector<double> fw;    // empty: no weight
+  std::string maskCond;      // the sample as a generate condition (for the final mask)
+  if (qualified) {
+    std::string cond = "!missing(" + srcVar + ")";
+    if (fweightVar.has_value()) cond += " & !missing(" + *fweightVar + ") & " + *fweightVar + " > 0";
+    std::string qual = " if (" + cond + ")";
+    if (ifExpr.has_value() && !trimM4(*ifExpr).empty()) qual += " & (" + *ifExpr + ")";
+    if (inRange.has_value() && !trimM4(*inRange).empty()) qual += " in " + trimM4(*inRange);
+    maskCond = qual;
+    ScratchColumns scratch(session);
+    std::string col;
+    if (auto failed = scratch.add("1", qual, &col)) return *failed;
+    const std::vector<double> m = scratch.values(col);
+    touse.assign(m.size(), 0);
+    for (size_t i = 0; i < m.size(); ++i) touse[i] = std::isnan(m[i]) ? 0 : 1;
+    if (fweightVar.has_value()) {
+      std::string wcol;
+      if (auto failed = scratch.add(*fweightVar, "", &wcol)) return *failed;
+      fw = scratch.values(wcol);
+      for (size_t i = 0; i < fw.size(); ++i)
+        if (touse[i] && fw[i] != std::floor(fw[i]))
+          return ojson(eval::errorBlock("engine_error", "may not use noninteger frequency weights",
+                                        std::nullopt, std::nullopt, std::nullopt, "r(401)"));
+    }
+    ds = nullptr;  // the scratch columns have come and gone
+    card = session.residentReadCard();
   }
 
   bool cubic = false;
@@ -344,7 +378,7 @@ ojson runMkspline(const std::string& stubIn, const std::string& srcVarIn,
 
   // The default knot positions exist for 3 to 7 knots only: `nknots(2)` and
   // `nknots(8)` are r(498) "Restricted cubic splines with # knots at default
-  // values not allowed" (vs-stata bank c9deb962b89341de, 7af8f79cd4812e01).
+  // values not implemented." (vs-stata bank c9deb962b89341de, 7af8f79cd4812e01).
   if (nknotsVal.has_value() && !knotsVal.has_value()) {
     const std::string nk = trimM4(*nknotsVal);
     if (!nk.empty() && nk.find_first_not_of("0123456789") == std::string::npos && nk.size() < 6) {
@@ -352,7 +386,8 @@ ojson runMkspline(const std::string& stubIn, const std::string& srcVarIn,
       if (n < 3 || n > 7)
         return ojson(eval::errorBlock("engine_error",
                                       "Restricted cubic splines with " + nk +
-                                          " knots at default values not allowed",
+                                          " knots at default values not implemented.\nNumber "
+                                          "of knots specified in nknots() must be between 3 and 7.",
                                       std::nullopt, std::nullopt, std::nullopt, "r(498)"));
     }
   }
@@ -395,20 +430,81 @@ ojson runMkspline(const std::string& stubIn, const std::string& srcVarIn,
       cubicKnots = typed;
     } else if (nk >= 3 && nk <= 7) {
       Datastore* kd = ensureDs();
+      // The ado bounds the outer knots with centiles 5/(N+1)*100 and
+      // (N-4)/(N+1)*100, N the variable's nonmissing count: with fewer than 4
+      // (a string variable has none) one of them leaves [0,100], r(125) (vs-stata
+      // bank d092e5de73c586b9 `mkspline s = make, cubic`).
+      // N: the (frequency-weighted) nonmissing count over all the data.
+      double nAll = 0;
       if (kd != nullptr && kd->has(srcVar) && kd->dtype(srcVar) == "f64") {
         const double* cx = kd->col(srcVar).f64();
-        std::vector<double> xs;
-        for (int64_t i = 0; i < kd->nRows(); ++i)
-          if (!std::isnan(cx[i])) xs.push_back(cx[i]);
-        std::sort(xs.begin(), xs.end());
+        for (int64_t i = 0; i < kd->nRows(); ++i) {
+          if (std::isnan(cx[i])) continue;
+          if (!fw.empty()) {
+            const double w = fw[static_cast<size_t>(i)];
+            if (std::isnan(w) || w <= 0) continue;
+            nAll += w;
+          } else {
+            nAll += 1;
+          }
+        }
+      }
+      if (kd != nullptr && kd->has(srcVar) && nAll < 4)
+        return ojson(eval::errorBlock(
+            "engine_error",
+            "centile() invalid -- invalid numlist has elements outside of allowed range",
+            std::nullopt, std::nullopt, std::nullopt, "r(125)"));
+      if (kd != nullptr && kd->has(srcVar) && kd->dtype(srcVar) == "f64") {
+        const double* cx = kd->col(srcVar).f64();
         static const std::vector<std::vector<double>> kP = {
             {10, 50, 90}, {5, 35, 65, 95}, {5, 27.5, 50, 72.5, 95}, {5, 23, 41, 59, 77, 95},
             {2.5, 18.33, 34.17, 50, 65.83, 81.67, 97.5}};
-        const double N = static_cast<double>(xs.size());
-        for (double P : kP[static_cast<size_t>(nk - 3)]) cubicKnots.push_back(viaMacro(centileRule(xs, P)));
-        if (!xs.empty()) {
-          const double lo = centileRule(xs, 5.0 / (N + 1.0) * 100.0);
-          const double hi = centileRule(xs, (N - 4.0) / (N + 1.0) * 100.0);
+        const double N = nAll;
+        std::function<double(double)> cent;
+        std::vector<double> xs;
+        std::vector<std::pair<double, double>> recs;  // weighted: (x as a float, weight)
+        if (fw.empty()) {
+          for (int64_t i = 0; i < kd->nRows(); ++i)
+            if (!std::isnan(cx[i]) && (touse.empty() || touse[static_cast<size_t>(i)]))
+              xs.push_back(cx[i]);
+          std::sort(xs.begin(), xs.end());
+          cent = [&](double P) { return centileRule(xs, P); };
+        } else {
+          // mkspline.ado's fcentile: the sample's records in x order (x held as a
+          // float), R = (n+1)c/100 with n the weight total; the record whose
+          // running weight first reaches int(R), moved toward the next record by
+          // R's fraction only when the running weight equals int(R) exactly.
+          std::vector<size_t> rowsW;
+          for (int64_t i = 0; i < kd->nRows(); ++i)
+            if (touse[static_cast<size_t>(i)]) rowsW.push_back(static_cast<size_t>(i));
+          std::stable_sort(rowsW.begin(), rowsW.end(),
+                           [&](size_t a, size_t b) { return fw[a] < fw[b]; });
+          for (size_t i : rowsW) recs.push_back({static_cast<double>(static_cast<float>(cx[i])), fw[i]});
+          std::stable_sort(recs.begin(), recs.end(),
+                           [](const auto& a, const auto& b) { return a.first < b.first; });
+          cent = [&](double c) {
+            double n = 0;
+            for (const auto& r : recs) n += r.second;
+            const double R = (n + 1.0) * c / 100.0;
+            const double r_ = std::trunc(R);
+            const double frac = R - r_;
+            double cum = 0, prev = 0;
+            for (size_t k = 0; k < recs.size(); ++k) {
+              prev = cum;
+              cum += recs[k].second;
+              if (r_ <= cum && (r_ > prev || k == 0)) {
+                const bool flag2 = r_ == cum && k + 1 < recs.size();
+                return recs[k].first + frac * (flag2 ? 1.0 : 0.0) *
+                                           (flag2 ? recs[k + 1].first - recs[k].first : 0.0);
+              }
+            }
+            return recs.empty() ? std::numeric_limits<double>::quiet_NaN() : recs.front().first;
+          };
+        }
+        for (double P : kP[static_cast<size_t>(nk - 3)]) cubicKnots.push_back(viaMacro(cent(P)));
+        if (N > 0) {
+          const double lo = cent(5.0 / (N + 1.0) * 100.0);
+          const double hi = cent((N - 4.0) / (N + 1.0) * 100.0);
           if (cubicKnots.front() < lo) cubicKnots.front() = viaMacro(lo);
           if (cubicKnots.back() > hi) cubicKnots.back() = viaMacro(hi);
         }
@@ -421,7 +517,17 @@ ojson runMkspline(const std::string& stubIn, const std::string& srcVarIn,
                                     std::nullopt, std::nullopt, std::nullopt, "r(198)"));
   }
   std::string mkArg = stub + "=" + srcVar + ", cubic";
-  if (nknotsVal.has_value() && !trimM4(*nknotsVal).empty()) {
+  if (!cubicKnots.empty()) {
+    // the knots worked out above, as the ado's macros hold them (r(knots)): the
+    // engine builds the basis on exactly these
+    std::string kt;
+    for (double k : cubicKnots) {
+      char b[64];
+      std::snprintf(b, sizeof b, "%.17g", k);
+      kt += (kt.empty() ? "" : ",") + std::string(b);  // the engine's knots(v1,v2,..)
+    }
+    mkArg += ", knots(" + kt + ")";
+  } else if (nknotsVal.has_value() && !trimM4(*nknotsVal).empty()) {
     mkArg += ", nknots(" + trimM4(*nknotsVal) + ")";
   } else if (knotsVal.has_value() && !trimM4(*knotsVal).empty()) {
     mkArg += ", knots(" + trimM4(*knotsVal) + ")";
@@ -436,6 +542,12 @@ ojson runMkspline(const std::string& stubIn, const std::string& srcVarIn,
   }
 
   std::vector<std::string> argv = {"eval", "--data", *session.currentHbin(), "--mkspline", mkArg};
+  // mkspline.ado makes the basis and its working variables with an untyped
+  // generate, so they are c(type): under `set type float` every working column
+  // is a float and the basis is the float Stata stores (bank 19b58202851d495b,
+  // ce2f84f847183986: equal to the saved after-datasets bit for bit).
+  const std::string basisType = storage::resolveCreateType(session, "");
+  storage::appendStoreTypeArg(argv, basisType);
   std::string outPath = nextPathEst(session.workdir(), "mkspline");
   argv.push_back("--out");
   argv.push_back(outPath);
@@ -446,7 +558,8 @@ ojson runMkspline(const std::string& stubIn, const std::string& srcVarIn,
     // resident frame plane, the same opt-in `recode`'s no-`if` arm has held
     // since MAXPERF Stage 2. Escape: pre-C4 stateless routing, verbatim.
     std::optional<SessionState::ResidentEligible> mksplineResident;
-    if (!piet::residentReadDisabled()) mksplineResident.emplace(session);
+    // (a qualified basis is masked by dispatched replaces below: stateless leg)
+    if (!piet::residentReadDisabled() && !qualified) mksplineResident.emplace(session);
     try {
       runCobraJsonM4(argv);
     } catch (const CobraError& ce) {
@@ -455,6 +568,29 @@ ojson runMkspline(const std::string& stubIn, const std::string& srcVarIn,
   }
 
   session.load(outPath);
+  // the basis variables' type claim: c(type), as an untyped generate leaves it
+  for (size_t k = 1; k < cubicKnots.size(); ++k) {
+    const std::string nm = stub + std::to_string(k);
+    session.implicitFloatVars.erase(nm);
+    session.varMeta[nm].stataType.reset();
+    storage::recordCreateType(session, nm, "", basisType);
+  }
+  if (qualified) {
+    // the basis exists for the sample only (`gen ... if touse`)
+    session.invalidateDatastore();
+    std::vector<std::string> made;
+    if (Datastore* nd = session.datastore())
+      for (const auto& nm : nd->names())
+        if (!beforeSet.count(nm)) made.push_back(nm);
+    ScratchColumns scratch(session);
+    std::string col;
+    if (auto failed = scratch.add("1", maskCond, &col)) return *failed;
+    for (const auto& v : made) {
+      const ojson r = dispatch("quietly replace " + v + " = . if missing(" + col + ")", session);
+      for (const auto& b : r)
+        if (b.is_object() && b.value("type", std::string()) == "error") return b;
+    }
+  }
   // C4-L4B resident tail: fold the frame delta into the shadow card instead of
   // invalidate+reopen. mkspline is the one verb in this class that cannot NAME
   // its new columns up front — the engine reports the generated basis names on
@@ -465,7 +601,7 @@ ojson runMkspline(const std::string& stubIn, const std::string& srcVarIn,
   // identical). The delta is consumed here, so a fold that DECLINES falls
   // through to the stateless rebuild below with nothing left pending — the
   // same landing spot mutationResult uses for its own nullopt.
-  if (!piet::residentReadDisabled()) {
+  if (!piet::residentReadDisabled() && !qualified) {
     if (auto folded = session.tryResidentMutationCard("mkspline", {}, {}, {})) {
       if (const std::vector<VarInfo>* after = session.residentReadCard()) {
         ojson out = std::move(*folded);

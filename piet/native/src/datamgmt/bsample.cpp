@@ -225,12 +225,13 @@ ojson runBsample(const eval::ParsedCommand& parsed, SessionState& session) {
   int64_t nSample = n;                     // r(N): the observations drawn from
   std::string weightVar;                   // weight(): the variable that receives the counts
   std::vector<double> weightCounts;        // ... one per result row
-  if (clusterOpt.has_value() && (strataOpt.has_value() || weightOpt.has_value() || haveIf ||
-                                 haveIn)) {
+  if (clusterOpt.has_value() &&
+      (weightOpt.has_value() || haveIf || haveIn || (strataOpt.has_value() && nsamp >= 0))) {
     return ojson(eval::unsupportedOption(
-        "bsample, cluster() with strata(), weight(), if or in",
-        "the clustered draw within strata, with weights or on a subsample is not implemented "
-        "in this version of PIET; bsample, cluster() over the whole dataset is."));
+        "bsample, cluster() with weight(), if or in (or # with strata())",
+        "the clustered draw with weights, on a subsample, or of fewer clusters within strata is "
+        "not implemented in this version of PIET; bsample, cluster() [strata()] over the whole "
+        "dataset is."));
   }
   if (!clusterOpt.has_value() &&
       (strataOpt.has_value() || weightOpt.has_value() || haveIf || haveIn)) {
@@ -252,7 +253,7 @@ ojson runBsample(const eval::ParsedCommand& parsed, SessionState& session) {
       if (auto bad = loops::checkKnownVarlist(w, session)) return *bad;
       weightVar = w[0];
       if (ds->dtype(weightVar) == "factor") return rsErrorRc("type mismatch", 109);
-      if (nsamp >= 0)
+      if (nsamp >= 0 && strataOpt.has_value())
         return ojson(eval::unsupportedOption(
             "bsample #, weight()",
             "a resample smaller than the sample with weight() redistributes the counts with a "
@@ -378,7 +379,35 @@ ojson runBsample(const eval::ParsedCommand& parsed, SessionState& session) {
       count.push_back(0);
       layoutGroup.push_back(std::numeric_limits<size_t>::max());
     }
-    if (!weightVar.empty()) {
+    if (!weightVar.empty() && nsamp >= 0 && nsamp != nSample) {
+      // `bsample #, weight()` below the sample size (SRSWR): each run's count
+      // is expanded into that many units -- the run's last row, then, after
+      // the whole data, the copies row by row -- every unit draws one more
+      // uniform in that order, and the # smallest are kept; a row's weight is
+      // how many of its units were kept. The rows stay in the sorted layout
+      // (vs-stata bank 1cafeba755211e00 `bsample 3, weight(w)` on ids 1-5,
+      // seed 3: ids 2 4 5 1 3 with weights 1 0 0 0 2).
+      std::vector<size_t> unitRow;  // the layout row each unit belongs to
+      for (size_t r = 0; r < layout.size(); ++r)
+        if (count[r] > 0) unitRow.push_back(r);
+      for (size_t r = 0; r < layout.size(); ++r)
+        for (int64_t c = 1; c < count[r]; ++c) unitRow.push_back(r);
+      std::vector<double> u(unitRow.size());
+      for (auto& x : u) x = g.runiform();
+      std::vector<size_t> ordU(unitRow.size());
+      std::iota(ordU.begin(), ordU.end(), size_t{0});
+      std::stable_sort(ordU.begin(), ordU.end(), [&](size_t a, size_t b) { return u[a] < u[b]; });
+      std::vector<double> keptOf(layout.size(), 0.0);
+      for (size_t k = 0; k < ordU.size() && static_cast<long long>(k) < nsamp; ++k)
+        keptOf[unitRow[ordU[k]]] += 1.0;
+      for (size_t r = 0; r < layout.size(); ++r) {
+        const size_t q = layout[r];
+        idx.push_back(order[q] + 1);
+        isCopy.push_back(0);
+        const bool outRow = key[static_cast<size_t>(order[q])].out;
+        weightCounts.push_back(outRow ? 0.0 : keptOf[r]);
+      }
+    } else if (!weightVar.empty()) {
       // weight(): every row stays, in the sorted layout, carrying its count;
       // a row outside the sample carries 0.
       for (size_t r = 0; r < layout.size(); ++r) {
@@ -513,6 +542,163 @@ ojson runBsample(const eval::ParsedCommand& parsed, SessionState& session) {
       }
       return cecon::stata_cmp(c.f64()[a], c.f64()[b]);
     };
+    if (strataOpt.has_value()) {
+      // StrClustSRSWR (bsample.ado; vs-stata bank 70d3dd586408e5f4 `bsample,
+      // strata(foreign) cluster(rep78) idcluster(nid)`): the data sorted (stably)
+      // by stratum then cluster; within each stratum the clusters numbered
+      // 1..nc, and the stratum's first nc rows each draw a target cluster
+      // int(u*nc+1), then each a key -- both passes in data order over all
+      // strata. Within the stratum those nc draws sorted by (target, key, row)
+      // form runs; the run counts sit on each run's last place (0 elsewhere),
+      // and cluster c is taken as many times as the count at the place where
+      // the c-th sorted draw's own row stood. The kept rows stay in that
+      // sorted order (the draw rows first, then the rest by row), copies after;
+      // idcluster() numbers every (stratum, cluster, copy) 1, 2, ... in
+      // stratum, cluster, copy order, which is also the order the data take.
+      auto sv = loops::expandVarlist(*strataOpt, session);
+      if (sv.isError) return sv.error;
+      if (auto bad = loops::checkKnownVarlist(sv.tokens, session)) return *bad;
+      ds = session.datastore();
+      if (ds == nullptr) return ojson(eval::noDataLoaded());
+      const std::vector<std::string> strataVars = sv.tokens;
+      auto strCell = [&](const cecon::Column& col, int64_t i) {
+        const int32_t code = col.codes()[i];
+        return (code >= 0 && static_cast<size_t>(code) < col.levels.size())
+                   ? col.levels[static_cast<size_t>(code)]
+                   : std::string();
+      };
+      auto cmpStrata = [&](int64_t a, int64_t b) -> int {
+        for (const auto& s : strataVars) {
+          const cecon::Column& col = ds->col(s);
+          if (col.dtype == cecon::DType::Factor) {
+            const std::string x = strCell(col, a), y = strCell(col, b);
+            if (x != y) return x < y ? -1 : 1;
+          } else {
+            const int ccmp = cecon::stata_cmp(col.f64()[a], col.f64()[b]);
+            if (ccmp != 0) return ccmp;
+          }
+        }
+        return 0;
+      };
+      for (const auto& s : strataVars) {  // markout strata (strok): none here may be missing
+        const cecon::Column& col = ds->col(s);
+        for (int64_t i = 0; i < n; ++i)
+          if (col.dtype == cecon::DType::Factor ? strCell(col, i).empty() : std::isnan(col.f64()[i]))
+            return ojson(eval::unsupportedOption(
+                "bsample, strata() with missing strata",
+                "observations with a missing stratum leave bsample's sample; that subsample "
+                "draw is not implemented in this version of PIET."));
+      }
+      const cecon::Column& cc = ds->col(cv);
+      const bool cStr = cc.dtype == cecon::DType::Factor;
+      auto cmpCluster = [&](int64_t a, int64_t b) -> int {
+        if (cStr) {
+          const std::string x = strCell(cc, a), y = strCell(cc, b);
+          return x < y ? -1 : (y < x ? 1 : 0);
+        }
+        return cecon::stata_cmp(cc.f64()[a], cc.f64()[b]);
+      };
+      std::vector<int64_t> S(static_cast<size_t>(n));
+      std::iota(S.begin(), S.end(), int64_t{0});
+      std::stable_sort(S.begin(), S.end(), [&](int64_t a, int64_t b) {
+        const int s = cmpStrata(a, b);
+        if (s != 0) return s < 0;
+        return cmpCluster(a, b) < 0;
+      });
+      struct Grp {
+        size_t b, e;     // [b, e) over S
+        int64_t nc = 0;  // clusters
+      };
+      std::vector<Grp> grps;
+      std::vector<int64_t> clidS(S.size(), 0);  // cluster number within the stratum, per S place
+      for (size_t q = 0; q < S.size();) {
+        size_t e = q + 1;
+        while (e < S.size() && cmpStrata(S[e], S[q]) == 0) ++e;
+        Grp gr{q, e, 0};
+        for (size_t t = q; t < e; ++t) {
+          if (t == q || cmpCluster(S[t], S[t - 1]) != 0) ++gr.nc;
+          clidS[t] = gr.nc;
+        }
+        grps.push_back(gr);
+        q = e;
+      }
+      for (const auto& gr : grps)
+        if (gr.nc == 1) return rsErrorRc("singleton cluster detected", 460);
+      cecon::Mt64& gst = session.seed.stream();
+      std::vector<int64_t> target(S.size(), 0);
+      std::vector<double> keyD(S.size(), 0.0);
+      for (const auto& gr : grps)
+        for (size_t t = gr.b; t < gr.e && static_cast<int64_t>(t - gr.b) < gr.nc; ++t)
+          target[t] = bsdraw::detail::stataUnitTarget(gst.runiform(), gr.nc);
+      for (const auto& gr : grps)
+        for (size_t t = gr.b; t < gr.e && static_cast<int64_t>(t - gr.b) < gr.nc; ++t)
+          keyD[t] = gst.runiform();
+      std::vector<std::vector<int64_t>> mult(grps.size());
+      std::vector<std::vector<size_t>> sortedPlaces(grps.size());  // S places in sorted order
+      for (size_t gi = 0; gi < grps.size(); ++gi) {
+        const Grp& gr = grps[gi];
+        std::vector<size_t> pl;
+        for (size_t t = gr.b; t < gr.b + static_cast<size_t>(gr.nc); ++t) pl.push_back(t);
+        std::stable_sort(pl.begin(), pl.end(), [&](size_t x, size_t y) {
+          if (target[x] != target[y]) return target[x] < target[y];
+          if (keyD[x] != keyD[y]) return keyD[x] < keyD[y];
+          return x < y;
+        });
+        const size_t nc = pl.size();
+        std::vector<int64_t> runAt(nc, 0);  // the count on each sorted place
+        for (size_t p = 0; p < nc; ++p) {
+          int64_t run = 1;
+          for (size_t u = p; u > 0 && target[pl[u - 1]] == target[pl[p]]; --u) ++run;
+          const bool last = p + 1 == nc || target[pl[p + 1]] != target[pl[p]];
+          runAt[p] = last ? run : 0;
+        }
+        mult[gi].assign(nc + 1, 0);
+        for (size_t c = 1; c <= nc; ++c) {
+          const size_t obsidOfC = pl[c - 1] - gr.b + 1;  // the c-th sorted draw's own place
+          mult[gi][c] = runAt[obsidOfC - 1];
+        }
+        // the data's order after the draw sort: the draw rows sorted, then the rest
+        sortedPlaces[gi] = pl;
+        for (size_t t = gr.b + nc; t < gr.e; ++t) sortedPlaces[gi].push_back(t);
+      }
+      if (!idclusterOpt.has_value()) {
+        std::vector<size_t> keptPlaces;
+        std::vector<int64_t> keptMult;
+        for (size_t gi = 0; gi < grps.size(); ++gi)
+          for (size_t t : sortedPlaces[gi]) {
+            const int64_t m = mult[gi][static_cast<size_t>(clidS[t])];
+            if (m <= 0) continue;
+            keptPlaces.push_back(t);
+            keptMult.push_back(m);
+          }
+        for (size_t k = 0; k < keptPlaces.size(); ++k) {
+          idx.push_back(S[keptPlaces[k]] + 1);
+          isCopy.push_back(0);
+        }
+        for (size_t k = 0; k < keptPlaces.size(); ++k)
+          for (int64_t c = 1; c < keptMult[k]; ++c) {
+            idx.push_back(S[keptPlaces[k]] + 1);
+            isCopy.push_back(1);
+          }
+      } else {
+        int64_t id = 0;
+        for (size_t gi = 0; gi < grps.size(); ++gi) {
+          const Grp& gr = grps[gi];
+          for (int64_t c = 1; c <= gr.nc; ++c) {
+            const int64_t m = mult[gi][static_cast<size_t>(c)];
+            for (int64_t k = 0; k < m; ++k) {
+              ++id;
+              for (size_t t = gr.b; t < gr.e; ++t) {
+                if (clidS[t] != c) continue;
+                idx.push_back(S[t] + 1);
+                isCopy.push_back(k > 0 ? 1 : 0);
+                idcluster.push_back(id);
+              }
+            }
+          }
+        }
+      }
+    } else {
     std::vector<int64_t> sorted(static_cast<size_t>(n));
     std::iota(sorted.begin(), sorted.end(), int64_t{0});
     std::stable_sort(sorted.begin(), sorted.end(),
@@ -563,6 +749,7 @@ ojson runBsample(const eval::ParsedCommand& parsed, SessionState& session) {
         q0 = q1;
       }
     }
+    }  // the unstratified cluster draw
   }
   if (!fast) {
     eval::replaceRClass(session.eval);

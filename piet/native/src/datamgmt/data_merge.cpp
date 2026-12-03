@@ -624,7 +624,11 @@ ojson runMerge(const std::string& mergeType, const std::vector<std::string>& key
       if (usingOnly.has_value()) {
         const bool kept2 = keepCodes.empty() ||
                            std::find(keepCodes.begin(), keepCodes.end(), 2) != keepCodes.end();
+        // a `count`: r() is r(N) alone, so r(N_1) and the like read `.` (vs-stata
+        // bank 7ce152e0a141230b `display r(N) " " r(N_1)` after merge: "5 . . .")
+        eval::replaceRClass(session.eval);
         session.eval.rValues.set("N", static_cast<double>(kept2 ? *usingOnly : 0));
+        eval::declareRPosted(session.eval, "merge", {"N"});
       }
     } else if (!engineMarker.empty()) {
       // The update split (code 4) is not in the published counts: read the marker.
@@ -633,7 +637,9 @@ ojson runMerge(const std::string& mergeType, const std::vector<std::string>& key
         const int64_t n = ds->nRows();
         int64_t c = 0;
         for (int64_t r = 0; v != nullptr && r < n; ++r) c += v[r] == 4.0 ? 1 : 0;
+        eval::replaceRClass(session.eval);
         session.eval.rValues.set("N", static_cast<double>(c));
+        eval::declareRPosted(session.eval, "merge", {"N"});
       }
     }
   }

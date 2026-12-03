@@ -138,6 +138,20 @@ int main() {
         for (int i = 0; i < 24; ++i)
             checkExact("xtile aw id " + std::to_string(i + 1), q[static_cast<size_t>(i)], want[i]);
     }
+    // A heavy observation covers all nine decile cuts. Each equal cut counts
+    // for observations strictly above it, and the zero-weight row is missing.
+    {
+        Frame heavy;
+        heavy.set_n_rows_hint(12);
+        heavy.append_f64_column("x", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+        heavy.append_f64_column("w", {0, 1, 1, 1, 1, 90, 1, 1, 1, 1, 1, 1});
+        heavy.finalize_after_bulk_load();
+        heavy.xtile("q", "x", 10, "w");
+        const auto& q = heavy.col("q").f64;
+        checkExact("zero-weight row", q[0], std::nan(""));
+        for (int i = 1; i < 12; ++i)
+            checkExact("repeated weighted cut " + std::to_string(i + 1), q[i], i < 6 ? 1.0 : 10.0);
+    }
 
     std::printf("  %d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;

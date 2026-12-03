@@ -7,6 +7,8 @@
 #include "options.h"
 #include "handler_declarations.h"
 #include "piet/handlers/data_values.h"
+#include "piet/handlers/gtools_aliases.h"
+#include "piet/inrange_filter.h"  // parseInRangeBounds: encode's `in`
 #include "piet/loops.h"
 #include "piet/regex_scans.h"
 namespace piet::dispatch_detail {
@@ -416,6 +418,22 @@ bool route_data_generate(std::string& cmd,
         break;
       }
     }
+    // gtools hands rank, standardize, normalize, demean, demedian, moving_<stat>, range_<stat>,
+    // cumsum and shift to `gstats transform` (vs-stata bank 6a01571a042baf5d moving_mean()).
+    if (cmdTyped == "gegen") {
+      static const std::regex reCall(R"(^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_| ]*?)\s*\((.*)\)\s*$)");
+      std::smatch cm;
+      if (std::regex_match(info.expr, cm, reCall)) {
+        std::vector<ojson> made;
+        if (handlers::runGegenTransform(parsed, session, info.typeToken, cm.str(1), cm.str(2),
+                                        cm.str(3), &made) ||
+            handlers::runGegenGtools(parsed, session, info.typeToken, cm.str(1), cm.str(2),
+                                     cm.str(3), &made)) {
+          for (auto& b : made) blocks.push_back(std::move(b));
+          return true;
+        }
+      }
+    }
     // BS-032 (BETA campaign C2): real Stata rejects `egen ... = group(...)` /
     // `tag(...)` combined with a by-context, `bysort state: egen g1=group(year)`
     // (which injects `by(state)` into the recursed-into sub-command below) as
@@ -599,8 +617,26 @@ bool route_data_generate(std::string& cmd,
                                               std::nullopt, std::nullopt, std::string("r(198)"))));
       return true;
     }
+    // `in a/b` joins the `if` as a row-number condition: encode's sample is
+    // the rows both select (vs-stata bank 1e998cf5448501e9 `encode make in 1/10`).
+    std::optional<std::string> encodeCond = parsed.ifExpr;
+    if (parsed.inRange.has_value() && !parsed.inRange->empty()) {
+      Datastore* eds = session.hasData() ? session.datastore() : nullptr;
+      const handlers::InRangeBounds bnd =
+          handlers::parseInRangeBounds(*parsed.inRange, eds != nullptr ? eds->nRows() : 0);
+      if (!bnd.ok) {
+        blocks.push_back(ojson(eval::errorBlock(
+            "syntax_error", bnd.refusal.empty() ? "invalid in range" : bnd.refusal, std::nullopt,
+            std::nullopt, std::nullopt, "r(198)")));
+        return true;
+      }
+      const std::string inCond = "inrange(_n," + std::to_string(bnd.a) + "," + std::to_string(bnd.b) + ")";
+      encodeCond = encodeCond.has_value() && !encodeCond->empty()
+                       ? "(" + *encodeCond + ") & " + inCond
+                       : inCond;
+    }
     blocks.push_back(
-        ojson(handlers::runEncode(strvar, *genVal, lblVal, session, parsed.ifExpr, noExtend)));
+        ojson(handlers::runEncode(strvar, *genVal, lblVal, session, encodeCond, noExtend)));
     return true;
   }
 
@@ -880,7 +916,8 @@ bool route_data_generate(std::string& cmd,
       if (*n < 1 || *n > 32000) { blocks = r198("maxlength must be between 1 and 32000"); return true; }
       maxLength = static_cast<size_t>(*n);
     }
-    blocks.push_back(ojson(handlers::runDecode(parsed.varlist[0], genVar, session, maxLength)));
+    blocks.push_back(ojson(handlers::runDecode(parsed.varlist[0], genVar, session, maxLength,
+                                               parsed.ifExpr, parsed.inRange)));
     return true;
   }
   return false;

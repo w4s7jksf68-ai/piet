@@ -38,6 +38,7 @@
 #include "piet/eval/session.h"
 #include "piet/eval/tokenizer.h"
 #include "piet/handlers/data_values.h"
+#include "piet/handlers/descriptive.h"  // postDescribeResults: the package's `quietly describe`
 #include "piet/loops.h"
 #include "piet/mutation_result.h"
 #include "piet/scratch_seq.h"
@@ -222,6 +223,19 @@ ojson runFillmissing(const eval::ParsedCommand& parsed, SessionState& session) {
   if (parsed.varlist.empty()) return rcError("varlist required", 100);
   std::vector<std::string> vars;
   if (auto e = resolveVars(session, parsed.varlist, &vars)) return *e;
+  // The package marks its sample (a byte tempvar) and then runs `quietly
+  // describe`: r() is describe's, counting that tempvar, until a later command
+  // replaces it -- so a run that stops at the with() check or at an empty dataset
+  // leaves it (vs-stata bank 399e896165ce156b `with(zzz)`: r(k) 13, r(width) 44
+  // on auto's 12 variables and 43 bytes).
+  {
+    eval::replaceRClass(session.eval);
+    postDescribeResults(session, "fillmissing");
+    auto& r = session.eval.rValues;
+    if (const double* k = r.find("k")) r.set("k", *k + 1);
+    if (const double* w = r.find("width")) r.set("width", *w + 1);
+    r.set("changed", 1.0);
+  }
   {
     Datastore* ds = session.datastore();
     if (ds == nullptr) return ojson(eval::noDataLoaded());

@@ -926,8 +926,12 @@ public:
     // terms). If `knots` is empty, places nk (default 5; allowed 3-7) knots at the
     // Harrell default percentiles (Stata `centile` (n+1)p) with outer-knot boundary
     // clamping; otherwise uses the supplied increasing knots. Returns the new names.
+    // `st` is the type the new columns and the working columns are stored in
+    // (Stata's c(type) for an untyped generate): the basis is evaluated in
+    // mkspline's own order from working columns held in that type.
     std::vector<std::string> mkspline_cubic(const std::string& stub, const std::string& var,
-                                            int nknots, std::vector<double> knots);
+                                            int nknots, std::vector<double> knots,
+                                            StoreType st = StoreType::Double);
 
     // `xtile out = var, nq(k)` — assign each row to its quantile group 1..k using
     // Stata pctile cutpoints (k-1 of them); missing var => missing. Ties at a
@@ -1346,12 +1350,31 @@ public:
     // missing j), "reshape_9" (i not unique / (i,j) not unique / a variable
     // not constant within i) and "reshape_109" (string j without string, or
     // a numeric j with it), leaving the caller's data as it was.
+    // A stub may hold one `@`, the place j goes in the wide names (`a@b` is
+    // a1b a2b ...); the long variable is the stub with `@` replaced by
+    // `atwl` (reshape's atwl() option, "" by default) — `x@_` long is `x_`,
+    // and a stub without `@` takes atwl at its end.
+    // `jvalues` (reshape's j value list, `j(year 80 81)` / `reshape j year 80
+    // 81`): non-empty, only those j values are reshaped. long — j is the list
+    // (in j order), a stub's column for a value is lft<value>rgt or missing when
+    // there is none, and every other column, a stub's unlisted ones included, is
+    // carried as a constant; wide — only the rows whose j is listed make columns,
+    // in list order, a listed value with no rows making none. Empty: long finds
+    // j in the names (a numeric j is real() of the stubs' suffixes and a stub's
+    // column for a value is the one the value's text names, data/reshape_suffix.h;
+    // every other column is carried as a constant), wide takes every j value in
+    // the data. Wide with a list names its columns by the listed text (01 makes
+    // x01).
     ReshapeResult reshape_long_stata(const std::vector<std::string>& stubs,
                                      const std::vector<std::string>& i_vars,
-                                     const std::string& j_var, bool jstring) const;
+                                     const std::string& j_var, bool jstring,
+                                     const std::string& atwl = "",
+                                     const std::vector<std::string>& jvalues = {}) const;
     ReshapeResult reshape_wide_stata(const std::vector<std::string>& stubs,
                                      const std::vector<std::string>& i_vars,
-                                     const std::string& j_var, bool jstring) const;
+                                     const std::string& j_var, bool jstring,
+                                     const std::string& atwl = "",
+                                     const std::vector<std::string>& jvalues = {}) const;
 
 private:
     int64_t n_ = 0;

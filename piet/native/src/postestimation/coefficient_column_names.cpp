@@ -488,6 +488,18 @@ bool stataColumns(SessionState& session, const LastModel& lm, const ojson& ct,
         // A cell with no design column is omitted unless it is the base: an `o` on
         // each atom off its base (`0b.a#1o.b`, `0b.g#co.x`, an empty cell `2o.a#1o.b`).
         if (row == nullptr && !isBase) name = omittedColumnName(name);
+        // A fit that names its base or omitted cell's row as Stata names the column
+        // (qreg: `0b.foreign#co.mpg`, b 0, se 0; bank 65e3eb97 `qreg price
+        // i.foreign##c.mpg weight`), as for qreg's `o.x` below.
+        // The column is then posted as a cell with no design column.
+        for (size_t i = 0; row == nullptr && (isBase || isOmitted) && i < ct.size(); ++i) {
+          if (used[i] || rowName(i) != name) continue;
+          if (!(rowNum(ct[i], "b") == 0.0 &&
+                (rowNum(ct[i], "se") == 0.0 || std::isnan(rowNum(ct[i], "se")))))
+            return false;
+          used[i] = true;
+          break;
+        }
         cols.push_back({name, row});
         more = false;
         for (size_t k = fac.size(); k-- > 0;) {
@@ -1026,6 +1038,12 @@ std::vector<std::optional<std::string>> coefficientNotes(SessionState& session,
     const std::string eq = colon == std::string::npos ? std::string() : full.substr(0, colon);
     const std::string name = colon == std::string::npos ? full : full.substr(colon + 1);
     if (name.find('@') != std::string::npos) continue;  // a margins-style name: unknown
+    // A transformed ancillary parameter (`_diparm1:corr(e.weight,e.mpg)`, ivtobit's
+    // r(table), bank 7535132d) is a label, not a term: it carries no note.
+    if (eq.rfind("_diparm", 0) == 0) {
+      notes[i] = std::string();
+      continue;
+    }
     std::vector<NoteAtom> atoms;
     size_t start = 0;
     for (;;) {

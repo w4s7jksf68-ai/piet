@@ -18,7 +18,7 @@ point; `utility_support.h` lists the shared helpers it uses.
 | `carryforward`, `tsspell` | `series.cpp` |
 | `rangestat` window parsing, per-group two-pointer aggregation | `rolling.cpp` |
 | `bcal create`, `describe`, `load`, `dir`, `check` command surface | `calendar.cpp` |
-| `geodist` (Vincenty or haversine), `geonear` (brute-force nearest neighbours) | `geodesic_distance.cpp` |
+| `geodist` (Vincenty or haversine), `geonear` (nearest neighbours by the package's region search, wide or long) | `geodesic_distance.cpp` |
 | Option vocabularies of the 14 commands above (not `geodist`, `geonear`) | `utility_options.cpp`, `utility_options.h` |
 | Shared errors, text and option access, column reads and writes, CSV staging | `utility_support.cpp`, `utility_support.h` |
 
@@ -45,14 +45,19 @@ gives out must not outlive it. With `if`/`in` it reads a filtered scratch copy
 the read-only verbs accept a qualifier and every column-writing verb refuses one.
 Writes go through the column conversion, `session.load` and `mutationResult`;
 `filelist` replaces the dataset and `geonear` sorts the master by base id with
-`runSort`. `rangestat` and `tsspell` write results back in original row order.
+`runSort` (its `long` form replaces the dataset through `datamgmt`'s
+`writeAndConvert`). `geonear` leaves r() as the package's last internal r-class
+command left it, plus r(t56)/r(nt56). `rangestat` and `tsspell` write results back in original row order.
 The code keeps no cache or counter of its own; scratch file names come from
 `mintScratchPath`, whose single program-wide sequence lives in `piet/scratch_seq.h`.
 
 Compile flags: no file here is on the `-ffp-contract=off` list in
-`piet/native/CMakeLists.txt` and none carries a `#pragma clang fp contract(off)`. That
-list exists for the numpy-parity and LAPACK-parity arithmetic of other directories,
-and `geodesic_distance.cpp` stays unflagged. Keep that if the file moves or is split.
+`piet/native/CMakeLists.txt`. That list exists for the numpy-parity and LAPACK-parity
+arithmetic of other directories. `geodesic_distance.cpp` carries
+`#pragma clang fp contract(off)` inside two function bodies only, geonear's
+`gnHaversine` and `gnVincenty`, so they round every product as Stata does; the rest
+of the file, geodist included, stays unflagged. Keep that if the file moves or is
+split.
 
 Selftests: `selftest_data_commands.cpp` (unique, counts, carryforward, rangestat,
 tsspell), `selftest_label_metadata.cpp` (renvarlab), `selftest_language_values.cpp`

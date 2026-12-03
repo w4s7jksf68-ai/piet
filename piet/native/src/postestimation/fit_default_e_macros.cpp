@@ -60,6 +60,15 @@ namespace rtable_detail {
 // bootstrap) is kept.
 void postDefaultCmdline(SessionState& session) {
   if (session.eval.eStrings.find("cmdline") != nullptr) return;
+  // ivprobit.ado / ivtobit.ado post e(cmdline) only after their convergence check:
+  // a fit that reached the iteration limit unconverged (e(rc) 430, the line r(430))
+  // leaves none at all (vs-stata bank 2eb95e73 `bysort rep78: ivprobit ...`, group
+  // rep78 == 5: `ereturn list` has no e(cmdline)).
+  if (const std::string cmd = session.eval.eStrings.get("cmd", std::string());
+      cmd == "ivprobit" || cmd == "ivtobit") {
+    const double* rc = session.eval.eScalars.find("rc");
+    if (rc != nullptr && *rc == 430.0) return;
+  }
   // the leaf's own line after macro expansion (empty: none recorded, post none)
   const std::string& rawCmd = session.leafCmdExpanded;
   const std::string word = commandWord(rawCmd);
@@ -126,7 +135,9 @@ void postDefaultEMacros(SessionState& session) {
   } else if (cmd == "poisson") {
     m = Macros{"Poisson regression", "poisso_p", "poisson_estat", ""};
   } else if (cmd == "ppmlhdfe") {
-    m = Macros{"HDFE PPML regression", "ppmlhdfe_p", "reghdfe5_estat", "default"};
+    // without absorb() the package titles the fit "PPML regression" (bank 456255c9)
+    m = Macros{lmo->fe.empty() ? "PPML regression" : "HDFE PPML regression", "ppmlhdfe_p",
+               "reghdfe5_estat", "default"};
   } else if (cmd == "ivregress") {
     const char* title = nullptr;
     if (engine == "liml")
@@ -2157,6 +2168,169 @@ void postAregClassicEContract(SessionState& session, const LastModel& lm, const 
   }
 }
 
+// e(indepvars) of reghdfe and ppmlhdfe from e(b)'s columns (the rules are stated at
+// the reghdfe call in postStataEContract): a base factor level is left out, a factor
+// level is written `#bn.`, continuous interactions and time-series operators stay as
+// they are. reghdfe lists an omitted (collinear) regressor under its plain name;
+// ppmlhdfe removes it before the fit and writes the constant after one more blank
+// (`ppml`: bank d431bcc8 `beertax unemp ti` with ti omitted -> "beertax unemp  _cons").
+// nullopt for a column outside these shapes, or an empty list.
+std::optional<std::string> hdfeIndepvars(const std::vector<std::string>& cols, bool ppml) {
+  std::string iv;
+  bool ok = true;
+  const auto plainName = [](const std::string& v) {
+    return !v.empty() && (std::isalpha(static_cast<unsigned char>(v[0])) || v[0] == '_') &&
+           std::all_of(v.begin(), v.end(), [](char ch) {
+             return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_';
+           });
+  };
+  for (const std::string& col : cols) {
+    std::string out;
+    if (plainName(col)) {
+      out = ppml && col == "_cons" ? " _cons" : col;
+    } else if (col.rfind("o.", 0) == 0 && plainName(col.substr(2))) {
+      if (ppml) continue;  // removed before the fit
+      out = col.substr(2);
+    } else if (col.find('#') != std::string::npos) {
+      size_t i = 0;  // continuous interactions only: every part `c.var`
+      while (ok && i <= col.size()) {
+        const size_t j = std::min(col.find('#', i), col.size());
+        const std::string part = col.substr(i, j - i);
+        ok = part.rfind("c.", 0) == 0 && plainName(part.substr(2));
+        i = j + 1;
+      }
+      out = col;
+    } else {
+      const size_t dot = col.find('.');
+      const std::string op = dot == std::string::npos ? std::string() : col.substr(0, dot);
+      const std::string var = dot == std::string::npos ? std::string() : col.substr(dot + 1);
+      const size_t digits = op.find_first_not_of("0123456789");
+      if (op.size() > 1 && digits == op.size() - 1 && op.back() == 'b' && plainName(var))
+        continue;  // a base level
+      // a time-series operator stays as typed (bank 0fd9f334 `L.beertax D.unemp _cons`)
+      const bool tsop = !op.empty() && std::string("LDFS").find(op[0]) != std::string::npos &&
+                        op.find_first_not_of("LDFS0123456789") == std::string::npos;
+      ok = !op.empty() && (digits == std::string::npos || tsop) && plainName(var);
+      out = tsop ? col : op + "bn." + var;
+    }
+    if (!ok) break;
+    iv += (iv.empty() ? "" : " ") + out;
+  }
+  if (!ok || iv.empty()) return std::nullopt;
+  return iv;
+}
+
+// ppmlhdfe (community package): what the package posts beside the coefficients, on the
+// fits this build runs (bank f7c1c7e9 `ppmlhdfe fatal beertax unemp, absorb(sid)` and
+// 49 more: weights, offset()/exposure(), if/in, cluster VCEs, two absorbed variables,
+// no absorb()):
+//   e(N_hdfe), e(N_hdfe_extended), e(df_a), e(df_a_initial), e(df_a_redundant),
+//     e(df_a_nested), e(dof_table), e(absvars), e(extended_absvars): reghdfe's
+//     accounting of the absorbed variables (est_detail::hdfeAbsorbedDofM4), the
+//     table's fourth column headed `Exact?`; without absorb() the one absorbed term
+//     is `_cons` (bank 456255c9: 1 x 5 row `_cons`, 1 0 1 0 0);
+//   e(num_singletons): the rows dropped as singletons or with an absorbed category
+//     that has no positive outcome -- the package counts the two together (bank
+//     6505192f `replace y=0 if sid<=3`: 21; 21c0167a: 5); e(num_separated): the rows
+//     its other separation checks drop, which this build does not run (0);
+//     e(N_full) = e(N) + both; e(drop_singletons) 1;
+//   e(df_m) = e(rank); e(df) = e(N) - e(df_m) - e(df_a), at most the smallest
+//     cluster count - 1 (bank f5c3d115 cluster(sid): 47);
+//   e(ic), e(ic2), e(rss): the engine's ppml_ic / ppml_rss (fepois.cpp
+//     PpmlStoppingRule), tracked with one absorbed variable or none, where every
+//     iteration is one absorption pass (e(ic2) = e(ic)); e(rmse) = sqrt(e(rss) /
+//     (e(N) - e(df_m) - e(df_a) - e(df_a_nested))) (bank e626c515 `absorb(sid year)
+//     vce(cluster sid)`: rss 1.00350299, rmse .0598660107 on 280);
+//   macros: chi2type Wald, dofmethod, footnote reghdfe5_footnote, separation "fe
+//     simplex relu" (the package's default list), title2 "Absorbing G HDFE group(s)"
+//     (none without absorb()), title3 under a cluster VCE, offset (`offset(lpop)`
+//     "lpop", `exposure(pop)` "ln(pop)"), indepvars (hdfeIndepvars).
+void postPpmlhdfeEContract(SessionState& session, const LastModel& lm, const ojson& raw,
+                           const FitOptions& fo) {
+  const auto fillS = [&session](const char* name, const std::string& v) {
+    if (v.empty() || session.eval.eStrings.find(name) != nullptr) return;
+    session.eval.setEString(name, v);
+    session.noteEOnFit(name);
+  };
+  const auto fillN = [&session](const char* name, double v) {
+    if (session.eval.eScalars.find(name) != nullptr) return;
+    session.eval.setEScalar(name, v);
+    session.noteEOnFit(name);
+  };
+  const auto num = [&raw](const char* key) -> std::optional<double> {
+    if (!raw.is_object() || !raw.contains(key) || !raw[key].is_number()) return std::nullopt;
+    return raw[key].get<double>();
+  };
+  fillS("chi2type", "Wald");
+  fillS("footnote", "reghdfe5_footnote");
+  fillS("separation", "fe simplex relu");
+  if (lm.vcov == "cluster" || lm.vcov == "twoway" || lm.vcov == "multiway")
+    fillS("title3", "Statistics robust to heteroskedasticity");
+  if (fo.parsed && (fo.offset || fo.exposure)) {
+    std::string off = fo.offsetMacro;
+    off.erase(0, off.find_first_not_of(" \t"));
+    off.erase(off.find_last_not_of(" \t") + 1);
+    if (!off.empty() && off.find_first_of(" ,") == std::string::npos) fillS("offset", off);
+  }
+  if (const auto cols = ebColumnNames(session))
+    if (const auto iv = hdfeIndepvars(*cols, true)) fillS("indepvars", *iv);
+
+  const auto N = num("n_obs"), dfM = num("k_vars");
+  const double singles = num("n_dropped_singletons").value_or(0.0) +
+                         num("n_dropped_separation").value_or(0.0);
+  fillN("num_singletons", singles);
+  fillN("num_separated", 0.0);
+  fillN("drop_singletons", 1.0);
+  if (N) fillN("N_full", *N + singles);
+  if (dfM) fillN("df_m", *dfM);
+
+  const auto dof = est_detail::hdfeAbsorbedDofM4(session, lm, raw);
+  if (!dof.has_value()) return;
+  const size_t g = dof->names.size();
+  double initial = 0.0, redundant = 0.0, nested = 0.0;
+  std::string absvars;
+  eval::EvalMatrix t;
+  t.colnames = {"Categories", "Redundant", "Num Coefs", "Exact?", "Nested?"};
+  for (size_t k = 0; k < g; ++k) {
+    initial += dof->K[k];
+    redundant += dof->M[k];
+    if (dof->nested[k] != 0.0) nested += dof->K[k];
+    absvars += (absvars.empty() ? "" : " ") + dof->names[k];
+    t.rownames.push_back(lm.fe.empty() ? dof->names[k] : "1." + dof->names[k]);
+    t.data.push_back({dof->K[k], dof->M[k], dof->K[k] - dof->M[k], dof->inexact[k], dof->nested[k]});
+  }
+  const double dfA = initial - redundant;
+  fillN("df_a", dfA);
+  fillN("df_a_initial", initial);
+  fillN("df_a_redundant", redundant);
+  fillN("df_a_nested", nested);
+  fillN("N_hdfe", static_cast<double>(g));
+  fillN("N_hdfe_extended", static_cast<double>(g));
+  fillS("absvars", absvars);
+  fillS("extended_absvars", absvars);
+  fillS("dofmethod", "pairwise clusters continuous");
+  if (!lm.fe.empty())
+    fillS("title2", "Absorbing " + std::to_string(g) + " HDFE group" + (g == 1 ? "" : "s"));
+  putEMatrix(session, "dof_table", std::move(t));
+  if (N && dfM) {
+    double df = *N - *dfM - dfA;
+    const auto G = num("n_clusters");
+    if (G && *G > 0 && (lm.vcov == "cluster" || lm.vcov == "twoway" || lm.vcov == "multiway"))
+      df = std::min(df, *G - 1.0);
+    fillN("df", df);
+  }
+  const auto ic = num("ppml_ic"), rss = num("ppml_rss");
+  if (ic && *ic > 0 && g <= 1) {
+    fillN("ic", *ic);
+    fillN("ic2", *ic);
+  }
+  if (rss && N && dfM) {
+    fillN("rss", *rss);
+    const double dofR = *N - *dfM - dfA - nested;
+    if (dofR > 0) fillN("rmse", std::sqrt(*rss / dofR));
+  }
+}
+
 }  // namespace
 
 void postStataEContract(SessionState& session) {
@@ -2262,6 +2436,22 @@ void postStataEContract(SessionState& session) {
   // instruments, e(idtype) `justidentified` / `overidentified`. Posted only when every
   // excluded instrument is a plain variable and e(b) leads with the instrumented
   // regressors as typed.
+  // With no (endog = instruments) block the regressors are their own instruments:
+  // e(exogr) = e(exog) = e(insts) the regressors, no e(endog)/e(instd)/e(idtype) (bank
+  // 445c8b8e `ivregress 2sls price weight mpg`).
+  if (cmd == "ivregress" && !session.eval.eStrings.get("estimator").empty() &&
+      lmo->ivEndog.empty() && lmo->ivInstruments.empty()) {
+    if (const auto cols = ebColumnNames(session)) {
+      std::string exogr;
+      for (const auto& s : *cols)
+        if (s != "_cons") exogr += (exogr.empty() ? "" : " ") + s;
+      if (!exogr.empty()) {
+        fillS("exogr", exogr);
+        fillS("insts", exogr);
+        fillS("exog", exogr);
+      }
+    }
+  }
   if (cmd == "ivregress" && !session.eval.eStrings.get("estimator").empty() &&
       !lmo->ivEndog.empty()) {
     if (const auto cols = ebColumnNames(session)) {
@@ -2272,17 +2462,63 @@ void postStataEContract(SessionState& session) {
       std::string instd, exogr, excluded;
       for (size_t j = 0; ok && j < lmo->ivEndog.size(); ++j) {
         const std::optional<std::string> full = resolveVarName(lmo->ivEndog[j], session);
-        ok = full.has_value() && *full == c[j];
+        // `o.name`: absorb() took the instrumented regressor (its e(b) column omitted)
+        ok = full.has_value() && (*full == c[j] || "o." + *full == c[j]);
         instd += (instd.empty() ? "" : " ") + c[j];
       }
       for (size_t j = lmo->ivEndog.size(); ok && j < c.size(); ++j)
         exogr += (exogr.empty() ? "" : " ") + c[j];
+      // An excluded instrument `i.var` is expanded as fvexpand does over e(sample): one
+      // `#b.var` for the lowest level, then `#.var` for the others (bank 967dfc9a
+      // `ivregress 2sls price weight (mpg = i.rep78)`: e(exog) `weight 1b.rep78 2.rep78
+      // 3.rep78 4.rep78 5.rep78`, idtype overidentified on the 4 non-base columns).
+      size_t nExcluded = 0;
+      const auto factorLevels = [&](const std::string& v) -> std::optional<std::vector<double>> {
+        Datastore* ds = session.datastore();
+        if (ds == nullptr || !ds->has(v) || !ds->has(kEsampleColumn) ||
+            lmo->esample != LastModel::EsampleState::kColumn)
+          return std::nullopt;
+        const double* x = ds->col(v).f64();
+        const double* es = ds->col(kEsampleColumn).f64();
+        if (x == nullptr || es == nullptr) return std::nullopt;
+        const double serial = static_cast<double>(lmo->esampleSerial);
+        std::set<double> lv;
+        for (int64_t i = 0; i < ds->nRows(); ++i)
+          if (es[i] == serial && !std::isnan(x[i])) {
+            if (x[i] < 0 || x[i] != std::floor(x[i])) return std::nullopt;
+            lv.insert(x[i]);
+          }
+        if (lv.empty()) return std::nullopt;
+        return std::vector<double>(lv.begin(), lv.end());
+      };
       for (size_t j = 0; ok && j < lmo->ivInstruments.size(); ++j) {
         const std::string& z = lmo->ivInstruments[j];
-        ok = !z.empty() && z.find_first_of(".#()*?~- ") == std::string::npos;
-        const std::optional<std::string> full = ok ? resolveVarName(z, session) : std::nullopt;
+        // `o.name`: an instrument the fit omitted as collinear among the instruments,
+        // listed but not counted (bank 28996157 `weight length o.l2 turn`).
+        if (z.size() > 2 && z[0] == 'o' && z[1] == '.') {
+          const std::optional<std::string> full = resolveVarName(z.substr(2), session);
+          ok = full.has_value();
+          if (ok) excluded += (excluded.empty() ? "" : " ") + std::string("o.") + *full;
+          continue;
+        }
+        const bool fac = z.size() > 2 && (z[0] == 'i' || z[0] == 'I') && z[1] == '.';
+        const std::string base = fac ? z.substr(2) : z;
+        ok = !base.empty() && base.find_first_of(".#()*?~- ") == std::string::npos;
+        const std::optional<std::string> full = ok ? resolveVarName(base, session) : std::nullopt;
         ok = full.has_value();
-        if (ok) excluded += (excluded.empty() ? "" : " ") + *full;
+        if (ok && fac) {
+          const auto lv = factorLevels(*full);
+          ok = lv.has_value();
+          for (size_t l = 0; ok && l < lv->size(); ++l) {
+            char num[32];
+            std::snprintf(num, sizeof num, "%.0f", (*lv)[l]);
+            excluded += (excluded.empty() ? "" : " ") + std::string(num) + (l == 0 ? "b." : ".") + *full;
+            if (l > 0) ++nExcluded;
+          }
+        } else if (ok) {
+          excluded += (excluded.empty() ? "" : " ") + *full;
+          ++nExcluded;
+        }
       }
       if (ok) {
         const std::string exog = exogr.empty() ? excluded : exogr + " " + excluded;
@@ -2291,8 +2527,7 @@ void postStataEContract(SessionState& session) {
         fillS("exogr", exogr);
         fillS("insts", exog);
         fillS("exog", exog);
-        fillS("idtype", lmo->ivInstruments.size() == lmo->ivEndog.size() ? "justidentified"
-                                                                          : "overidentified");
+        fillS("idtype", nExcluded <= lmo->ivEndog.size() ? "justidentified" : "overidentified");
       }
     }
   }
@@ -2305,49 +2540,10 @@ void postStataEContract(SessionState& session) {
   // shapes (a factor interaction, an omitted level, a time-series operator) leaves
   // it unposted.
   if (cmd == "reghdfe" && !session.eval.eStrings.get("dofmethod").empty()) {
-    if (const auto cols = ebColumnNames(session)) {
-      std::string iv;
-      bool ok = true;
-      const auto plainName = [](const std::string& v) {
-        return !v.empty() && (std::isalpha(static_cast<unsigned char>(v[0])) || v[0] == '_') &&
-               std::all_of(v.begin(), v.end(), [](char ch) {
-                 return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_';
-               });
-      };
-      for (const std::string& col : *cols) {
-        std::string out;
-        if (plainName(col)) {
-          out = col;
-        } else if (col.rfind("o.", 0) == 0 && plainName(col.substr(2))) {
-          out = col.substr(2);
-        } else if (col.find('#') != std::string::npos) {
-          size_t i = 0;  // continuous interactions only: every part `c.var`
-          while (ok && i <= col.size()) {
-            const size_t j = std::min(col.find('#', i), col.size());
-            const std::string part = col.substr(i, j - i);
-            ok = part.rfind("c.", 0) == 0 && plainName(part.substr(2));
-            i = j + 1;
-          }
-          out = col;
-        } else {
-          const size_t dot = col.find('.');
-          const std::string op = dot == std::string::npos ? std::string() : col.substr(0, dot);
-          const std::string var = dot == std::string::npos ? std::string() : col.substr(dot + 1);
-          const size_t digits = op.find_first_not_of("0123456789");
-          if (op.size() > 1 && digits == op.size() - 1 && op.back() == 'b' && plainName(var))
-            continue;  // a base level
-          // a time-series operator stays as typed (bank 0fd9f334 `L.beertax D.unemp _cons`)
-          const bool tsop = !op.empty() && std::string("LDFS").find(op[0]) != std::string::npos &&
-                            op.find_first_not_of("LDFS0123456789") == std::string::npos;
-          ok = !op.empty() && (digits == std::string::npos || tsop) && plainName(var);
-          out = tsop ? col : op + "bn." + var;
-        }
-        if (!ok) break;
-        iv += (iv.empty() ? "" : " ") + out;
-      }
-      if (ok && !iv.empty()) fillS("indepvars", iv);
-    }
+    if (const auto cols = ebColumnNames(session))
+      if (const auto iv = hdfeIndepvars(*cols, false)) fillS("indepvars", *iv);
   }
+  if (cmd == "ppmlhdfe" && raw != nullptr) postPpmlhdfeEContract(session, *lmo, *raw, fo);
   // xtreg: every model posts the same list; fe adds XBD D and signs its sample
   // (e(datasignaturevars): the depvar, the regressors' variables, the panel
   // variable and absorb(); e(datasignature) itself is not reproduced -- its

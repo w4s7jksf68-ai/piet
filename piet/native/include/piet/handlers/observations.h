@@ -94,6 +94,10 @@ std::string sortForGrouping(SessionState& session, const std::string& basePath,
 
 // `insobs # [, before(#) after(#)]`.
 nlohmann::ordered_json runInsobs(const eval::ParsedCommand& parsed, SessionState& session);
+// st [, nocmd notable notitle mi]: the stset settings report (datamgmt/insobs.cpp)
+nlohmann::ordered_json runSt(const eval::ParsedCommand& parsed, SessionState& session);
+// range newvar #first #last [#obs] (datamgmt/insobs.cpp)
+nlohmann::ordered_json runRange(const eval::ParsedCommand& parsed, SessionState& session);
 
 // `sample # [, count]` -- Philox key per row, keep the k smallest.
 nlohmann::ordered_json runSample(const eval::ParsedCommand& parsed, SessionState& session);

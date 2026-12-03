@@ -131,9 +131,81 @@ static std::optional<ojson> isidCheck(Datastore* ds, const std::vector<std::stri
 ojson runIsidUsing(const std::vector<std::string>& varlist, const std::string& usingFile,
                    SessionState& session, bool missok, bool sort) {
   if (varlist.empty()) return rcErrorBlock("varlist required", 100);
-  if (sort)
-    return ojson(eval::unsupportedOption(
-        "sort", "isid ... using ..., sort rewrites the using file sorted, which this build does not do"));
+  if (sort) {
+    // isid.ado's `using ..., sort`: the file is read (in a frame of its own here,
+    // as the ado's preserve keeps the data in memory), sorted by the varlist unless
+    // its sort order already begins with it, checked, and -- when it had to be
+    // sorted -- saved back over itself: "(FILE now sorted by v)" (vs-stata bank
+    // bfb9a9649d288a6b `isid make using u, sort`, r(N) 10).
+    const std::string home = session.currentFrame;
+    const std::string fr = "__piet_isid_using";
+    auto run = [&](const std::string& line) -> std::optional<ojson> {
+      const ojson r = dispatch(line, session);
+      for (const auto& b : r)
+        if (b.is_object() && b.value("type", std::string()) == "error") return b;
+      return std::nullopt;
+    };
+    auto back = [&]() {
+      (void)dispatch("frame change " + home, session);
+      (void)dispatch("capture frame drop " + fr, session);
+    };
+    if (auto e = run("quietly frame create " + fr)) return *e;
+    if (auto e = run("frame change " + fr)) {
+      back();
+      return *e;
+    }
+    std::string fileArg = usingFile;
+    if (fileArg.size() >= 2 && fileArg.front() == '"' && fileArg.back() == '"')
+      fileArg = fileArg.substr(1, fileArg.size() - 2);
+    if (auto e = run("quietly use \"" + fileArg + "\", clear")) {
+      back();
+      return *e;
+    }
+    std::vector<std::string> marker;
+    {
+      std::istringstream in(session.eval.sortedBy ? session.eval.sortedBy() : std::string());
+      for (std::string k; in >> k;) marker.push_back(k);
+    }
+    const bool already = varlist.size() <= marker.size() &&
+                         std::equal(varlist.begin(), varlist.end(), marker.begin());
+    if (!already) {
+      ojson sorted = runSort(varlist, session);
+      if (sorted.is_object() && sorted.value("type", std::string()) == "error") {
+        back();
+        return sorted;
+      }
+    }
+    Datastore* uds = session.datastore();
+    if (uds == nullptr) {
+      back();
+      return eval::noDataLoaded();
+    }
+    if (auto bad = isidCheck(uds, varlist, missok)) {
+      back();
+      return *bad;
+    }
+    const int64_t rows = uds->nRows();
+    std::string shown = fileArg;
+    if (std::filesystem::path(shown).extension().empty()) shown += ".dta";
+    std::string joined;
+    for (const auto& v : varlist) joined += (joined.empty() ? "" : " ") + v;
+    if (!already) {
+      if (auto e = run("quietly save \"" + shown + "\", replace")) {
+        back();
+        return *e;
+      }
+    }
+    back();
+    if (!missok) {
+      eval::replaceRClass(session.eval);
+      session.eval.rValues.set("N", static_cast<double>(rows));
+      eval::declareRPosted(session.eval, "isid", {"N"});
+    }
+    ojson note;
+    note["type"] = "display";
+    note["text"] = "(" + shown + (already ? " already" : " now") + " sorted by " + joined + ")";
+    return ojson::array({note});
+  }
   JoinbyUsingResult ur = resolveJoinbyUsing(session, usingFile);
   if (!ur.ok) return ur.errBlock;
   Datastore usingDs(ur.hbinPath);

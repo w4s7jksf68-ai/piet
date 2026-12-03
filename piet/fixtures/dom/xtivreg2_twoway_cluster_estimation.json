@@ -1,0 +1,119 @@
+{
+ "type": "estimation",
+ "estimator": "ivreghdfe",
+ "depvar": "frate",
+ "n_obs": 336.0,
+ "coeftable": [
+  {
+   "b": 11.98495925029235,
+   "ci_hi": 36.444636488627516,
+   "ci_lo": -12.474717988042817,
+   "name": "beertax",
+   "p": 0.33687420930113693,
+   "se": 12.479656479032258,
+   "t": 0.9603597078516484
+  },
+  {
+   "b": -0.1444326075006633,
+   "ci_hi": 0.07395579962132354,
+   "ci_lo": -0.36282101462265015,
+   "name": "unemp",
+   "p": 0.19489451580563072,
+   "se": 0.11142470414997761,
+   "t": -1.2962350548964174
+  }
+ ],
+ "n_clusters": 7.0,
+ "cluster_dof_k": 0,
+ "dof_resid": 286,
+ "first_stage_F": {
+  "beertax": 0.9504667249944394
+ },
+ "kp_wald_F": 0.9504667249944424,
+ "hansen_j": 0.4436295559775273,
+ "hansen_j_p": 0.5053758055909379,
+ "chi2": 2.2679898969325176,
+ "rmse": 0.7334005110002533,
+ "chi2_df": 2.0,
+ "absorbed": {
+  "sid": 48
+ },
+ "vcov_type": "HC1",
+ "r_after_fit": {
+  "scalars": {
+   "omit": 0.0,
+   "k_fac": 0.0,
+   "k_var": 1.0,
+   "k_Lvar": 0.0,
+   "k_func": 0.0
+  },
+  "macros": {
+   "name": "drinkage",
+   "type": "variable"
+  }
+ },
+ "ivreg2": {
+  "title": "IV (2SLS) estimation",
+  "model": "iv",
+  "xt": {
+   "model": "fe",
+   "N_g": 48.0,
+   "g_min": 7.0,
+   "g_max": 7.0,
+   "g_avg": 7.0
+  },
+  "hac_b": "Estimates efficient for homoskedasticity only",
+  "hac_v": "Statistics robust to heteroskedasticity and clustering on sid and year",
+  "hac_v2": "",
+  "clusters": [
+   {
+    "var": "sid",
+    "n": 48.0
+   },
+   {
+    "var": "year",
+    "n": 7.0
+   }
+  ],
+  "N": 336.0,
+  "Fdf1": 2.0,
+  "Fdf2": 6.0,
+  "F": 0.9690941905016557,
+  "Fp": 0.43180687073237034,
+  "yyc": 10.784796846698327,
+  "yy": 10.784796846698327,
+  "rss": 154.9083771462046,
+  "r2c": -13.363587868011484,
+  "r2u": -13.363587868011484,
+  "rmse": 0.7334005110002533,
+  "robust": true,
+  "has_kernel": false,
+  "endog_ct": 1.0,
+  "idstat": 1.8303390685326122,
+  "iddf": 2.0,
+  "idp": 0.40044873055394375,
+  "cdf": 1.4549280587829023,
+  "widstat": 0.9504667249944424,
+  "j": 0.4436295559775273,
+  "jdf": 1.0,
+  "jp": 0.5053758055909379,
+  "nocollin": false,
+  "lists": {
+   "instd": [
+    "beertax"
+   ],
+   "inexog": [
+    "unemp"
+   ],
+   "exexog": [
+    "spirits",
+    "drinkage"
+   ],
+   "partial": [],
+   "dups": [],
+   "collin": [],
+   "ecollin": []
+  },
+  "pre": []
+ }
+}

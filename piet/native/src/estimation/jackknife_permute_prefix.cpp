@@ -156,6 +156,7 @@ ojson runResample(const std::string& method, const std::string& permuteVar,
                   const std::string& expListRaw, const std::string& optsRaw,
                   const std::string& innerCmd, SessionState& session) {
   if (method == "bootstrap") return runBootstrap(expListRaw, optsRaw, innerCmd, session);
+  if (method == "jackknife") return runJackknife(expListRaw, optsRaw, innerCmd, session);
   if (!session.currentHbin().has_value()) return eval::noDataLoaded();
   if (innerCmd.empty()) return rsError(method + ": no command found after the colon");
 
@@ -167,6 +168,7 @@ ojson runResample(const std::string& method, const std::string& permuteVar,
   int reps = 50;                 // Stata's own default for bootstrap/permute
   uint64_t seed = 0;
   bool haveSeed = false;
+  int level = session.level;     // level(#), else `set level`
   {
     // The option list is a flat `name(value)` / `name` sequence; parse it here
     // rather than through the tokenizer because this line was deliberately kept
@@ -210,8 +212,10 @@ ojson runResample(const std::string& method, const std::string& permuteVar,
         // numbers depends on them, so silently honouring them is not a
         // narrowing — dots are progress output PIET does not emit at all.
       } else if (key == "level") {
-        // handled below via session.level
-        try { session.level = std::stoi(val); } catch (const std::exception&) {
+        // This run's intervals only: the session's level stays as `set level`
+        // left it (it used to be overwritten, so every later command ran at
+        // the prefix's level).
+        try { level = std::stoi(val); } catch (const std::exception&) {
           return rsError(method + ": level() needs an integer");
         }
       } else {
@@ -258,30 +262,6 @@ ojson runResample(const std::string& method, const std::string& permuteVar,
                      "` — it does not resolve to a number.");
     }
     observed.push_back(*v);
-  }
-  // jackknife posts its own e() over the observed run's estimation sample
-  // (BUG-1456): its mask and e(title) are read here, while that fit is live.
-  std::vector<char> jkSample;
-  const std::string innerTitle = session.eval.eStrings.get("title", std::string());
-  if (method == "jackknife") {
-    const SessionState::EsampleReading er = session.esampleReading();
-    Datastore* d = session.datastore();
-    if (d != nullptr) {
-      const int64_t nHead = d->nRows();
-      if (er.kind == SessionState::EsampleReading::Kind::kColumn && d->has(kEsampleColumn)) {
-        const double* m = d->col(kEsampleColumn).f64();
-        jkSample.assign(static_cast<size_t>(nHead), 0);
-        for (int64_t i = 0; i < nHead; ++i)
-          jkSample[static_cast<size_t>(i)] = m != nullptr && m[i] == static_cast<double>(er.serial);
-      } else if (!session.lastModel().has_value()) {
-        // An r-class command: the whole data unless it carries an if/in, whose
-        // rows this build does not mark (e(sample) then stays unavailable).
-        static const std::regex reQual(R"(\s(if|in)\s)");
-        std::smatch qm;
-        if (!eval::searchUnquoted(" " + innerCmd + " ", reQual, qm))
-          jkSample.assign(static_cast<size_t>(nHead), 1);
-      }
-    }
   }
 
   // -- 2. the resampling base ------------------------------------------------
@@ -375,8 +355,7 @@ ojson runResample(const std::string& method, const std::string& permuteVar,
     permOriginal.assign(p, p + static_cast<size_t>(nBase));
   }
 
-  // jackknife's replicate count is not a user choice — it is n.
-  const int64_t nReps = (method == "jackknife") ? nBase : static_cast<int64_t>(reps);
+  const int64_t nReps = static_cast<int64_t>(reps);
 
   // -- 3. the replicate loop -------------------------------------------------
   std::vector<RepValues> reps_values;
@@ -384,14 +363,7 @@ ojson runResample(const std::string& method, const std::string& permuteVar,
   std::string failure;
   for (int64_t b = 0; b < nReps && failure.empty(); ++b) {
     std::string repPath;
-    if (method == "jackknife") {
-      // Leave observation b+1 out.
-      repPath = nextPath(session.workdir(), "jk_rep");
-      CobraRunResult cr = runCobra({"eval", "--data", basePathIdx, "--keepif",
-                                    std::string(kRowIdx) + "!=" + std::to_string(b + 1), "--out",
-                                    repPath});
-      if (!cr.ok) { failure = cobraErrorStr(errorFromRaw(cr)); break; }
-    } else {  // permute
+    {  // permute
       std::vector<double> shuffled = permOriginal;
       // Fisher-Yates over the Philox stream.
       for (int64_t j = nBase - 1; j > 0; --j) {
@@ -455,27 +427,11 @@ ojson runResample(const std::string& method, const std::string& permuteVar,
     return rsError(method + ": only " + std::to_string(nCompleted) +
                    " replicate(s) completed successfully — too few to report a standard error.");
   }
-  // jackknife keeps its replicates as float (postfile's default storage; the
-  // `double` option is not implemented here) and computes e(V) from those
-  // (StataBE 19.5, BUG-1456: _se[b1] .15455305643343692, where the double
-  // replicates give .15455301963687726).
-  if (method == "jackknife")
-    for (auto& rv : reps_values)
-      for (double& v : rv) v = static_cast<double>(static_cast<float>(v));
 
   // -- 4. aggregate ----------------------------------------------------------
-  const double alpha = 1.0 - static_cast<double>(session.level) / 100.0;
+  const double alpha = 1.0 - static_cast<double>(level) / 100.0;
   ojson rows = ojson::array();
   for (size_t k = 0; k < expList.size(); ++k) {
-    double sum = 0.0;
-    for (const auto& rv : reps_values) sum += rv[k];
-    const double mean = sum / static_cast<double>(nCompleted);
-    double ss = 0.0;
-    for (const auto& rv : reps_values) {
-      const double d = rv[k] - mean;
-      ss += d * d;
-    }
-
     ojson row;
     row["name"] = expList[k].name;
     row["b"] = observed[k];
@@ -501,115 +457,14 @@ ojson runResample(const std::string& method, const std::string& permuteVar,
       row["p_twosided"] = pTwo;
       row["se_lower"] = std::sqrt(pLower * (1.0 - pLower) / n);
       row["se_upper"] = std::sqrt(pUpper * (1.0 - pUpper) / n);
-    } else if (method == "jackknife") {
-      // Deterministic, and the one place the oracle judges our arithmetic digit
-      // for digit. Stata's jackknife variance is the leave-one-out scaling
-      // (n-1)/n * sum((theta_i - theta_bar)^2), with t(n-1) inference — fitted
-      // against the P6 oracle row (SE .1256869 on `jackknife bx1=_b[x1]:
-      // regress y x1 x2`), not assumed from the first plausible formula.
-      const double n = static_cast<double>(nCompleted);
-      const double se = std::sqrt((n - 1.0) / n * ss);
-      const double dof = n - 1.0;
-      const double t = se > 0 ? observed[k] / se : std::nan("");
-      row["se"] = se;
-      row["t"] = t;
-      row["p"] = cecon::t_twosided_pvalue(t, dof);
-      const double crit = cecon::t_critical(alpha, dof);
-      row["ci_lo"] = observed[k] - crit * se;
-      row["ci_hi"] = observed[k] + crit * se;
-      row["df"] = dof;
     }
     rows.push_back(row);
   }
 
   // -- 4b. e() ----------------------------------------------------------------
-  // Neither prefix leaves the last replicate's fit live (BUG-1456; StataBE 19.5):
-  // permute empties e(); jackknife posts its own -- e(b) the observed statistics
-  // under the exp_list names, e(V) the jackknife covariance (n-1)/n * sum of the
-  // replicates' cross-deviations, e(b_jk) the mean of the pseudovalues
-  // n*b - (n-1)*mean(replicates) (2.0658634 against b 2.0621382), e(sample) the
-  // observed run's sample, and the scalars and macros `ereturn list` shows there.
+  // permute does not leave the last replicate's fit live (BUG-1456; StataBE 19.5):
+  // it empties e(). (jackknife posts its own e(): jackknife_prefix.cpp.)
   clearEResults(session);
-  if (method == "jackknife") {
-    const size_t K = expList.size();
-    const double n = static_cast<double>(nCompleted);
-    std::vector<std::string> names;
-    std::vector<double> means(K, 0.0);
-    for (size_t k = 0; k < K; ++k) {
-      names.push_back(expList[k].name);
-      for (const auto& rv : reps_values) means[k] += rv[k];
-      means[k] /= n;
-    }
-    std::vector<std::vector<double>> V(K, std::vector<double>(K, 0.0));
-    for (size_t a = 0; a < K; ++a)
-      for (size_t c = 0; c < K; ++c) {
-        double s = 0.0;
-        for (const auto& rv : reps_values) s += (rv[a] - means[a]) * (rv[c] - means[c]);
-        V[a][c] = (n - 1.0) / n * s;
-      }
-    ojson block = ojson::object();
-    block["type"] = "estimation";
-    block["estimator"] = "jackknife";
-    block["n_obs"] = nBase;
-    block["coeftable"] = rows;
-    LastModel lm;
-    lm.cobraCmd = "jackknife";
-    lm.stataCmd = "jackknife";
-    lm.vcov = "jackknife";
-    lm.eVce = "jackknife";
-    lm.result = block;
-    if (!jkSample.empty() && !e3::installEsampleMask(session, lm, jkSample))
-      return rsError("jackknife: the results were computed, but e(sample) could not be installed");
-    session.setLastModel(lm);
-    session.lastEstBlock = block;
-    e3::postBV(session, names, observed, V);
-    {
-      eval::EvalMatrix m;
-      std::vector<double> bjk(K);
-      for (size_t k = 0; k < K; ++k) bjk[k] = n * observed[k] - (n - 1.0) * means[k];
-      m.data.push_back(bjk);
-      m.rownames = {"y1"};
-      m.colnames = names;
-      setEMatrix(session, "b_jk", std::move(m));
-    }
-    const std::vector<std::vector<double>> Vinv = e3::invsym(V);
-    int rank = 0;
-    for (size_t k = 0; k < K; ++k) rank += Vinv[k][k] != 0.0 ? 1 : 0;
-    e3::setEScalarOnFit(session, "df_r", n - 1.0);
-    e3::setEScalarOnFit(session, "N_reps", static_cast<double>(nReps));
-    e3::setEScalarOnFit(session, "N_misreps", static_cast<double>(nReps - nCompleted));
-    e3::setEScalarOnFit(session, "rank", rank);
-    e3::setEScalarOnFit(session, "k_eq", 1);
-    e3::setEScalarOnFit(session, "k_exp", static_cast<double>(K));
-    e3::setEScalarOnFit(session, "k_eexp", 0);
-    e3::setEScalarOnFit(session, "k_extra", 0);
-    e3::setEScalarOnFit(session, "singleton", std::nan(""));
-    e3::setEScalarOnFit(session, "N", static_cast<double>(nBase));
-    std::string cmdname;
-    {
-      std::istringstream words(innerCmd);
-      words >> cmdname;
-      const size_t cut = cmdname.find(',');
-      if (cut != std::string::npos) cmdname = cmdname.substr(0, cut);
-    }
-    std::string title = bootstrapTitle(innerTitle, cmdname);
-    if (title == "Bootstrap results") title = "Jackknife results";
-    e3::setEStringOnFit(session, "cmdline", "jackknife " + strutil::trim(expListRaw) +
-                                                (optsRaw.empty() ? "" : ", " + optsRaw) + ": " +
-                                                innerCmd);
-    e3::setEStringOnFit(session, "cmd", "jackknife");
-    e3::setEStringOnFit(session, "prefix", "jackknife");
-    e3::setEStringOnFit(session, "cmdname", cmdname);
-    if (haveEstSample) e3::setEStringOnFit(session, "nfunction", "e(N)");
-    e3::setEStringOnFit(session, "command", innerCmd);
-    for (size_t k = K; k-- > 0;)
-      e3::setEStringOnFit(session, "exp" + std::to_string(k + 1), expList[k].expr);
-    e3::setEStringOnFit(session, "title", title);
-    e3::setEStringOnFit(session, "vcetype", "Jackknife");
-    e3::setEStringOnFit(session, "vce", "jackknife");
-    e3::setEStringOnFit(session, "properties", "b V");
-  }
-
   // -- 5. render, in Stata's own layout -------------------------------------
   // Emitted as `display` text blocks: the numbers reach the console, the log
   // tee and the webview through a path that already exists, so no ResultBlock
@@ -626,10 +481,6 @@ ojson runResample(const std::string& method, const std::string& permuteVar,
           "Number of observations = " + padLeft(obsStr, 3));
       say(padRight("Permutation variable: " + permuteVar, 51) +
           "Number of permutations = " + padLeft(std::to_string(nCompleted), 3));
-    } else {
-      const std::string title = "Linear regression";  // jackknife
-      say(padRight(title, 59) + "Number of obs = " + padLeft(obsStr, 3));
-      say(padRight("", 59) + "Replications  = " + padLeft(std::to_string(nCompleted), 3));
     }
     say("");
     say("      Command: " + innerCmd);
@@ -643,7 +494,8 @@ ojson runResample(const std::string& method, const std::string& permuteVar,
     say(rule);
     say("             |                                               Monte Carlo error");
     say("             |                                              -------------------");
-    say("           T |    T(obs)       Test       c       n      p  SE(p)   [95% CI(p)]");
+    say("           T |    T(obs)       Test       c       n      p  SE(p)   [" + std::to_string(level) +
+        "% CI(p)]");
     say("-------------+" + std::string(65, '-'));
     for (const auto& row : rows) {
       const int64_t cl = row["c_lower"].get<int64_t>();
@@ -671,21 +523,6 @@ ojson runResample(const std::string& method, const std::string& permuteVar,
     say("Notes: For lower one-sided test, c = #{T <= T(obs)} and p = p_lower = c/n.");
     say("       For upper one-sided test, c = #{T >= T(obs)} and p = p_upper = c/n.");
     say("       For two-sided test, p = 2*min(p_lower, p_upper); SE and CI approximate.");
-  } else {
-    const std::string rule(78, '-');
-    const std::string stat = "t";  // jackknife (bootstrap renders in runBootstrap)
-    say(rule);
-    say("             |              Jackknife");
-    say("             | Coefficient  std. err.      t    P>|t|     [95% conf. interval]");
-    say("-------------+" + std::string(64, '-'));
-    for (const auto& row : rows) {
-      const double statv = row[stat].get<double>();
-      say(padLeft(row["name"].get<std::string>(), 12) + " |" +
-          padLeft(g9cell(row["b"].get<double>()), 11) + padLeft(g9cell(row["se"].get<double>()), 11) +
-          padLeft(fixed2(statv), 9) + padLeft(fixed3(row["p"].get<double>()), 8) +
-          padLeft(g9cell(row["ci_lo"].get<double>()), 13) + padLeft(g9cell(row["ci_hi"].get<double>()), 12));
-    }
-    say(rule);
   }
 
   ojson out;
@@ -695,7 +532,7 @@ ojson runResample(const std::string& method, const std::string& permuteVar,
   out["n_obs"] = nBase;
   out["n_reps"] = nCompleted;
   out["n_reps_requested"] = nReps;
-  out["level"] = session.level;
+  out["level"] = level;
   out["rows"] = rows;
   out["est_sample"] = haveEstSample;
   if (haveSeed) out["seed"] = static_cast<long long>(seed);

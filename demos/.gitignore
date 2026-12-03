@@ -8,3 +8,6 @@
 # them: the repo-root .gitignore blanket-ignores *.csv, so each kit's data file
 # must be negated here (one line per kit).
 !fatalities/fatalities.csv
+
+# The first-launch guide's pictures are hand-drawn sources, not graph output.
+!fatalities/first_launch/*.svg

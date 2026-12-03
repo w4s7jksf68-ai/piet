@@ -3,6 +3,10 @@
 #include "selftest_support.h"
 #include "selftest_cases.h"
 
+#include <cstring>  // std::memcpy -- the spshape2dta arm builds shapefile bytes
+
+#include "fileio/zip_io.h"  // the sheetmodify arms patch a workbook's parts
+
 
 // `tempfile p` → `save "\`p'"` → `use "\`p'"` was broken by the 07-09
 // "honest .dta save" fix (@ad23151), which over-blocked PIET's OWN `.tmp`
@@ -856,6 +860,495 @@ void testAerIoText() {
           "missing. Dropping the 5 is the frame that is quietly wrong. Got N " +
               fullPrec(nRows(s)) + ", v3==5 in " + fullPrec(countIf(s, "v3 == 5")));
   }
+  {
+    // vs-stata bank (StataBE 19.5): a quote inside an insheet field opens a
+    // fresh quoted run and the text after its closing quote stays (d7f1869cc192c379:
+    // `"a ""quoted"" word"` is " word"; 667f5d8c15d27080: `"x"' is "x'").
+    piet::SessionState s(workdir);
+    seed(s);
+    spit(at("is_q.csv"), "id,txt\n1,\"a \"\"quoted\"\" word\"\n2,`\"x\"'\n");
+    auto r = exec("insheet using \"is_q.csv\", clear\n", s);
+    check(firstError(r.blocks).is_null() && countIf(s, "txt == \" word\"") == 1.0 &&
+              countIf(s, "txt == \"x'\"") == 1.0,
+          "S12 insheet quotes: \" word\" and \"x'\" as StataBE reads them (bank d7f1869cc192c379, "
+          "667f5d8c15d27080)");
+    // import delimited: a cell of blanks only is text (b8693325f787ba6c: str1),
+    // and under explicit varnames(1) a numeric header cell sizes its column
+    // (34b2175628da26b7: `2019` over `1` is int).
+    spit(at("id_blank.csv"), "a,b\n1, \n");
+    (void)exec("import delimited using \"id_blank.csv\", clear\n", s);
+    check(dtypeOf(s, "b") == "str1", "S12 import delimited: a lone blank makes str1 (bank "
+                                     "b8693325f787ba6c). Got " + dtypeOf(s, "b"));
+    spit(at("id_numhead.csv"), "2019,2020\n1,2\n");
+    (void)exec("import delimited using \"id_numhead.csv\", clear varnames(1)\n", s);
+    check(dtypeOf(s, "v1") == "int", "S12 import delimited varnames(1): header 2019 makes int "
+                                     "(bank 34b2175628da26b7). Got " + dtypeOf(s, "v1"));
+  }
+  {
+    // spshape2dta over the bank's two polygons (ed89085a8922cee1, Stata's saved
+    // fx.dta / fx_shp.dta): a 4x4 square with a 1x1 hole has its area centroid
+    // at 30.5/15, the L shape at 5.1; the _shp file has a missing row opening
+    // each part (20 rows) and the record header on each record's first row.
+    std::string shp, dbf;
+    auto be = [](std::string& o, uint32_t v) {
+      for (int i = 3; i >= 0; --i) o.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
+    };
+    auto le = [](std::string& o, uint32_t v) {
+      for (int i = 0; i < 4; ++i) o.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
+    };
+    auto dbl = [](std::string& o, double d) {
+      uint64_t u = 0;
+      std::memcpy(&u, &d, 8);
+      for (int i = 0; i < 8; ++i) o.push_back(static_cast<char>((u >> (8 * i)) & 0xff));
+    };
+    using Pts = std::vector<std::pair<double, double>>;
+    const std::vector<std::pair<std::vector<uint32_t>, Pts>> recs = {
+        {{0, 5}, {{0, 0}, {0, 4}, {4, 4}, {4, 0}, {0, 0}, {1, 1}, {2, 1}, {2, 2}, {1, 2}, {1, 1}}},
+        {{0}, {{4, 4}, {4, 7}, {5, 7}, {5, 5}, {7, 5}, {7, 4}, {4, 4}}}};
+    std::string body;
+    for (size_t r = 0; r < recs.size(); ++r) {
+      std::string c;
+      le(c, 5);
+      for (double v : {0.0, 0.0, 7.0, 7.0}) dbl(c, v);
+      le(c, static_cast<uint32_t>(recs[r].first.size()));
+      le(c, static_cast<uint32_t>(recs[r].second.size()));
+      for (uint32_t p : recs[r].first) le(c, p);
+      for (const auto& [x, y] : recs[r].second) { dbl(c, x); dbl(c, y); }
+      be(body, static_cast<uint32_t>(r + 1));
+      be(body, static_cast<uint32_t>(c.size() / 2));
+      body += c;
+    }
+    be(shp, 9994);
+    shp.append(20, '\0');
+    be(shp, static_cast<uint32_t>((100 + body.size()) / 2));
+    le(shp, 1000);
+    le(shp, 5);
+    for (double v : {0.0, 0.0, 7.0, 7.0, 0.0, 0.0, 0.0, 0.0}) dbl(shp, v);
+    shp += body;
+    dbf = std::string("\x03\x7e\x09\x0a", 4);
+    le(dbf, 2);
+    dbf += std::string("\x61\x00\x0a\x00", 4);  // header 97 bytes, records 10
+    dbf.append(20, '\0');
+    auto field = [&](const char* name, char type, int width) {
+      std::string f(name);
+      f.resize(11, '\0');
+      f.push_back(type);
+      f.append(4, '\0');
+      f.push_back(static_cast<char>(width));
+      f.append(15, '\0');
+      dbf += f;
+    };
+    field("NAME", 'C', 4);
+    field("CODE", 'N', 5);
+    dbf.push_back('\x0d');
+    dbf += " A      11 B      22";
+    dbf.push_back('\x1a');
+    spit(at("sx.shp"), shp);
+    spit(at("sx.dbf"), dbf);
+    piet::SessionState s(workdir);
+    seed(s);
+    auto r = exec("spshape2dta sx, replace\n", s);
+    check(firstError(r.blocks).is_null(), "S12 spshape2dta runs (bank ed89085a8922cee1). Got `" +
+                                              errText(firstError(r.blocks)) + "`");
+    const std::string* shpName = s.eval.rStrings.find("sp_shp_dta");
+    check(shpName != nullptr && *shpName == "sx_shp.dta",
+          "S12 spshape2dta: r(sp_shp_dta) is sx_shp.dta, as spset leaves it");
+    (void)exec("use sx, clear\n", s);
+    check(countIf(s, "_ID == 1 & abs(_CX - 30.5/15) < 1e-12 & abs(_CY - 30.5/15) < 1e-12") == 1.0 &&
+              countIf(s, "_ID == 2 & abs(_CX - 5.1) < 1e-12 & abs(_CY - 5.1) < 1e-12") == 1.0,
+          "S12 spshape2dta: area centroids 2.0333.. (square with a hole) and 5.1 (L shape), "
+          "StataBE's fx.dta (bank ed89085a8922cee1)");
+    check(dtypeOf(s, "_ID") == "byte" && dtypeOf(s, "NAME") == "str1" && dtypeOf(s, "CODE") == "byte",
+          "S12 spshape2dta: _ID byte, NAME str1, CODE byte as Stata compresses them");
+    (void)exec("use sx_shp, clear\n", s);
+    check(nRows(s) == 20.0 && countIf(s, "missing(_X)") == 3.0 &&
+              countIf(s, "strlen(rec_header) == 56") == 1.0,
+          "S12 spshape2dta: sx_shp.dta has 20 rows, 3 part-opening missing rows and the "
+          "56-byte record header of the two-part polygon (bank ed89085a8922cee1)");
+  }
+  {
+    // S12d smaller clusters. filefilter ascii2ebcdic translates through the
+    // POSIX dd table, counts every byte, reports 256-byte patterns (bank
+    // ea84f3bf2a1482c5); export excel cell(C3) starts the rectangle at C3
+    // (5379733c99ef62f3); save/saveold `all` with no estimation sample is the
+    // plain save (3c7c796016ab589e, 1a240b6133e9855c); zipsave ..., emptyok
+    // with nothing in memory archives the empty dataset (bd7a49328339f972).
+    piet::SessionState s(workdir);
+    seed(s);
+    spit(at("ff_in.txt"), "ab\n");
+    (void)exec("filefilter ff_in.txt ff_out.txt, ascii2ebcdic replace\n", s);
+    check(slurp(at("ff_out.txt")) == std::string("\x81\x82\x25") && rOf(s, "occurrences") == 3.0 &&
+              rOf(s, "bytes_from") == 256.0 && rOf(s, "bytes_to") == 256.0,
+          "S12 filefilter ascii2ebcdic: a b newline -> 129 130 37, r(occurrences) 3, "
+          "r(bytes_from) = r(bytes_to) = 256 (bank ea84f3bf2a1482c5)");
+    (void)exec("clear\nset obs 2\ngen x = _n\n", s);
+    auto r = exec("export excel x using cx.xlsx, cell(C3) replace\n", s);
+    piet::xlsx::Sheet sh;
+    check(firstError(r.blocks).is_null() && readBook(at("cx.xlsx"), sh) &&
+              cellAt(sh, 2, 2).isNumber && cellAt(sh, 2, 2).number == 1.0 &&
+              cellAt(sh, 3, 2).number == 2.0 && cellAt(sh, 0, 0).blank,
+          "S12 export excel cell(C3): x lands in C3:C4, A1 stays empty (bank 5379733c99ef62f3)");
+    r = exec("save sa_all, all replace\nsaveold so_all, all replace\n", s);
+    check(firstError(r.blocks).is_null() && fs::exists(at("sa_all.dta")) &&
+              fs::exists(at("so_all.dta")),
+          "S12 save/saveold `all` with no estimation sample write the plain file (bank "
+          "3c7c796016ab589e, 1a240b6133e9855c)");
+    (void)exec("clear\n", s);
+    r = exec("zipsave zs_empty, replace emptyok\n", s);
+    check(firstError(r.blocks).is_null() && rOf(s, "processed_size") == 555.0 &&
+              rOf(s, "archived") == 1.0,
+          "S12 zipsave emptyok with nothing in memory: the 555-byte empty .dta is archived "
+          "(bank bd7a49328339f972)");
+  }
+  {
+    // SAS transport and dBase (bank 471921aa5ab6144b, 96fdf40daed36a8a, 3bbcfb589b516e28:
+    // PIET's files are Stata's byte for byte bar the time stamps; 847124c3309f9a56 r(110);
+    // 8957bf7fd0239699 r(459); bde98e9f111c05b3 r(693); e8b1d06979ed9777 r(120)).
+    piet::SessionState s(workdir);
+    seed(s);
+    (void)exec("clear\nset obs 2\ngen x = _n\ngen str3 s = \"ab\"\nlabel define yn 1 \"yes\" 2 \"no\"\n"
+               "label values x yn\n",
+               s);
+    auto r = exec("export sasxport5 t5, replace\n", s);
+    check(firstError(r.blocks).is_null() && fs::exists(at("t5.xpt")) && fs::exists(at("formats.xpf")),
+          "S12 export sasxport5 writes t5.xpt and formats.xpf");
+    r = exec("import sasxport5 t5, clear\n", s);
+    check(firstError(r.blocks).is_null() && dtypeOf(s, "x") == "double" && dtypeOf(s, "s") == "str3" &&
+              countIf(s, "x == 2 & s == \"ab\"") == 1.0,
+          "S12 import sasxport5: numbers double, strings their width, values back (bank "
+          "3835c544dd9d6630)");
+    r = exec("export sasxport8 t8.xpt, replace\nimport sasxport8 t8.xpt, clear\n", s);
+    check(firstError(r.blocks).is_null() && dtypeOf(s, "x") == "byte" && rOf(s, "N") == 2.0,
+          "S12 sasxport8 round trip: compressed to byte, r(N) 2 (bank 43ac9f00196fc47c)");
+    (void)exec("gen longernames = 1\n", s);
+    r = exec("export sasxport5 t6, replace\n", s);
+    check(rcOf(firstError(r.blocks)) == "110", "S12 export sasxport5: a name past 8 characters is "
+                                               "r(110) (bank 847124c3309f9a56). Got " +
+                                                   rcOf(firstError(r.blocks)));
+    r = exec("export dbase using d1, replace\n", s);
+    check(rcOf(firstError(r.blocks)) == "693", "S12 export dbase: a name past 10 characters is "
+                                               "r(693) (bank bde98e9f111c05b3). Got " +
+                                                   rcOf(firstError(r.blocks)));
+    (void)exec("drop longernames\ngen double tc = 0\nformat tc %tc\n", s);
+    r = exec("export dbase using d1, replace\n", s);
+    check(rcOf(firstError(r.blocks)) == "120", "S12 export dbase: a %tc variable is r(120) (bank "
+                                               "e8b1d06979ed9777). Got " +
+                                                   rcOf(firstError(r.blocks)));
+  }
+  {
+    // SAS transport rules the bank has no cell for, as [D] import sasxport5's
+    // Technical appendix and [D] import sasxport8 state them (S12d round 2).
+    piet::SessionState s(workdir);
+    seed(s);
+    auto formatOf = [](piet::SessionState& ss, const std::string& name) -> std::string {
+      const nlohmann::ordered_json blocks = piet::dispatch("describe", ss);
+      for (const auto& b : blocks)
+        if (b.is_object() && b.value("type", std::string()) == "describe" && b.contains("variables"))
+          for (const auto& v : b["variables"])
+            if (v.value("name", std::string()) == name) return v.value("format", std::string());
+      return std::string("<absent>");
+    };
+    // case(lower|upper) renames every variable after the import.
+    (void)exec("clear\nset obs 2\ngen MixedCase = _n\nexport sasxport8 c8.v8xpt, replace\n", s);
+    auto r = exec("import sasxport8 c8.v8xpt, clear case(lower)\n", s);
+    check(firstError(r.blocks).is_null() && dtypeOf(s, "mixedcase") == "byte",
+          "S12 import sasxport8 case(lower): MixedCase is read as mixedcase");
+    r = exec("import sasxport8 c8.v8xpt, clear case(upper)\n", s);
+    check(firstError(r.blocks).is_null() && dtypeOf(s, "MIXEDCASE") == "byte",
+          "S12 import sasxport8 case(upper): MixedCase is read as MIXEDCASE");
+    // A label past 40 characters travels in the LABELV8 section.
+    const std::string longLabel(57, 'q');
+    (void)exec("clear\nset obs 1\ngen a = 1\nlabel variable a \"" + longLabel + "\"\n", s);
+    r = exec("export sasxport8 l8.v8xpt, replace\nimport sasxport8 l8.v8xpt, clear\n", s);
+    {
+      auto vm = s.varMeta.find("a");
+      check(firstError(r.blocks).is_null() && has(slurp(at("l8.v8xpt")), "LABELV8") &&
+                vm != s.varMeta.end() && vm->second.label.value_or("") == longLabel,
+            "S12 sasxport8: a 57-character variable label is written to and read from LABELV8");
+    }
+    // A2.2: value-label names past 8 characters are r(110) without rename,
+    // and distinct names with it (two labels must not merge). The bank has no
+    // value-label refusal: r(110), next to the variable-name one it records
+    // (847124c3309f9a56), is PIET's choice, not a measurement. A format name
+    // cannot end in a digit, so the second label's counter is a letter.
+    (void)exec("clear\nset obs 2\ngen y = _n\ngen z = _n\nlabel define longlabelname1 1 \"one\"\n"
+               "label define longlabelname2 1 \"uno\"\nlabel values y longlabelname1\n"
+               "label values z longlabelname2\n",
+               s);
+    r = exec("export sasxport5 lv, replace\n", s);
+    check(rcOf(firstError(r.blocks)) == "110",
+          "S12 export sasxport5: a value-label name past 8 characters is r(110). Got " +
+              rcOf(firstError(r.blocks)));
+    r = exec("export sasxport5 lv, replace rename\nimport sasxport5 lv, clear\n", s);
+    check(firstError(r.blocks).is_null() && s.labelDefs.count("longlabe") &&
+              s.labelDefs.count("longlaba") && s.varLblname["y"] == "longlabe" &&
+              s.varLblname["z"] == "longlaba",
+          "S12 export sasxport5, rename: longlabelname1/2 become LONGLABE and LONGLABA");
+    // A2.2: names the same ignoring case are fixed under rename. r(110) is the
+    // code of the bank's long-name refusal (847124c3309f9a56), whose message
+    // this shares; the case clash itself is not in the bank.
+    (void)exec("clear\nset obs 1\ngen y = 1\ngen Y = 2\n", s);
+    r = exec("export sasxport5 cs, replace\n", s);
+    check(rcOf(firstError(r.blocks)) == "110",
+          "S12 export sasxport5: y and Y are r(110) without rename. Got " + rcOf(firstError(r.blocks)));
+    r = exec("export sasxport5 cs, replace rename\nimport sasxport5 cs, clear\n", s);
+    check(firstError(r.blocks).is_null() && countIf(s, "y == 1 & y1 == 2") == 1.0,
+          "S12 export sasxport5, rename: Y is written as Y1");
+    // A1.5: a value label named after a SAS format (date) is r(110) -- the
+    // rc is PIET's choice, not a measurement (no bank cell) -- and so is one
+    // named user, the word StataBE's own table lists besides the manual's.
+    // Under rename the suggestion never ends in a digit: date -> DATEA.
+    (void)exec("clear\nset obs 1\ngen y = 1\nlabel define date 1 \"one\"\nlabel values y date\n", s);
+    r = exec("export sasxport5 rw, replace\n", s);
+    check(rcOf(firstError(r.blocks)) == "110",
+          "S12 export sasxport5: a value label named date is r(110). Got " + rcOf(firstError(r.blocks)));
+    r = exec("export sasxport5 rw, replace rename\nimport sasxport5 rw, clear\n", s);
+    check(firstError(r.blocks).is_null() && s.varLblname["y"] == "datea",
+          "S12 export sasxport5, rename: the value label date is written DATEA. Got " +
+              s.varLblname["y"] + " " + errText(firstError(r.blocks)));
+    (void)exec("clear\nset obs 1\ngen y = 1\nlabel define user 1 \"one\"\nlabel values y user\n", s);
+    r = exec("export sasxport5 ru, replace\n", s);
+    check(rcOf(firstError(r.blocks)) == "110",
+          "S12 export sasxport5: a value label named user is r(110). Got " + rcOf(firstError(r.blocks)));
+    // The names SAS keeps for itself are suggested with their underscores made
+    // U, the whole table of StataBE's library: _all_ -> UALLU, _msg_ -> UMSGU.
+    (void)exec("clear\nset obs 1\ngen _all_ = 1\ngen _cmd_ = 2\ngen _msg_ = 3\ngen _n_ = 4\n", s);
+    r = exec("export sasxport5 sn, replace\n", s);
+    check(rcOf(firstError(r.blocks)) == "110" && has(errText(firstError(r.blocks)), "_all_ -> UALLU") &&
+              has(errText(firstError(r.blocks)), "_cmd_ -> UCMDU") &&
+              has(errText(firstError(r.blocks)), "_msg_ -> UMSGU") &&
+              has(errText(firstError(r.blocks)), "_n_ -> UNU"),
+          "S12 export sasxport5: _all_ _cmd_ _msg_ _n_ must be renamed UALLU UCMDU UMSGU UNU. Got " +
+              errText(firstError(r.blocks)));
+    // A1.6: only all-string data shorter than 80 bytes an observation can lose
+    // a blank last observation to the padding; at 80 bytes or more the count
+    // is exact (a str90 with a blank third observation reads back 3).
+    (void)exec("clear\nset obs 3\ngen str90 s = \"x\" + string(_n)\nreplace s = \"\" in 3\n", s);
+    r = exec("export sasxport5 wd, replace\nimport sasxport5 wd, clear\n", s);
+    check(firstError(r.blocks).is_null() && nRows(s) == 3.0,
+          "S12 import sasxport5: a str90 dataset with a blank last observation keeps it (3 obs)");
+    (void)exec("clear\nset obs 3\ngen str5 s = \"x\" + string(_n)\nreplace s = \"\" in 3\n", s);
+    r = exec("export sasxport5 nw, replace\nimport sasxport5 nw, clear\n", s);
+    check(firstError(r.blocks).is_null() && nRows(s) == 2.0,
+          "S12 import sasxport5: a str5 dataset's blank last observation is the padding (2 obs)");
+    // A2.4: |values| from 2^249 (9.046e+74) and strings with trailing blanks
+    // are refused; the file is not written. The texts are StataBE's library's;
+    // r(459) for both is PIET's choice (the code of the bank's string-length
+    // refusal, 8957bf7fd0239699), not a measurement.
+    (void)exec("clear\nset obs 1\ngen double x = 1e75\n", s);
+    r = exec("export sasxport5 bg, replace\n", s);
+    check(rcOf(firstError(r.blocks)) == "459" && !fs::exists(at("bg.xpt")),
+          "S12 export sasxport5: 1e75 is refused, no file. Got " + rcOf(firstError(r.blocks)));
+    (void)exec("clear\nset obs 1\ngen str5 s = \"a  \"\ngen y = 1\n", s);
+    r = exec("export sasxport5 tb, replace\n", s);
+    check(rcOf(firstError(r.blocks)) == "459",
+          "S12 export sasxport5: a string with trailing blanks is refused. Got " +
+              rcOf(firstError(r.blocks)));
+    // A2.5 / A3.5: a %td variable is written MMDDYY10. and read back %td.
+    (void)exec("clear\nset obs 1\ngen d = 21000\nformat d %td\ngen y = 1\n", s);
+    r = exec("export sasxport5 dt, replace\nimport sasxport5 dt, clear\n", s);
+    check(firstError(r.blocks).is_null() && has(slurp(at("dt.xpt")), "MMDDYY  ") &&
+              formatOf(s, "d") == "%td" && countIf(s, "d == 21000") == 1.0,
+          "S12 sasxport5: %td is MMDDYY10. in the file and %td again after import. Got " +
+              formatOf(s, "d"));
+    // A1 / member(): two members in one file; the first is read by default and
+    // stops where the second begins.
+    (void)exec("clear\nset obs 3\ngen x = _n\nexport sasxport5 mb1, replace\n"
+               "clear\nset obs 2\ngen y = 10*_n\nexport sasxport5 mb2, replace\n",
+               s);
+    {
+      const std::string a = slurp(at("mb1.xpt")), b = slurp(at("mb2.xpt"));
+      spit(at("mb.xpt"), a + b.substr(240));
+    }
+    r = exec("import sasxport5 mb, clear\n", s);
+    check(firstError(r.blocks).is_null() && nRows(s) == 3.0 && countIf(s, "x == _n") == 3.0,
+          "S12 import sasxport5: of two members the first is read, its 3 rows only");
+    r = exec("import sasxport5 mb, clear member(mb2)\n", s);
+    check(firstError(r.blocks).is_null() && nRows(s) == 2.0 && countIf(s, "y == 10*_n") == 2.0,
+          "S12 import sasxport5 member(mb2): the second member's 2 rows");
+    // import dbase: numbers are doubles compressed (never to float: 1.5 and
+    // 2.25 stay double, 3e9 too), a D field is a %td date (import_dbase's
+    // Mata adds it as a long with %td).
+    {
+      std::string dbf = std::string("\x03\x7e\x0b\x19", 4);
+      dbf += std::string("\x02\x00\x00\x00", 4);  // 2 records
+      dbf += std::string("\x81\x00\x1b\x00", 4);  // header 129 bytes, records 27
+      dbf.append(20, '\0');
+      auto field = [&](const char* name, char type, int width, int dec) {
+        std::string f(name);
+        f.resize(11, '\0');
+        f.push_back(type);
+        f.append(4, '\0');
+        f.push_back(static_cast<char>(width));
+        f.push_back(static_cast<char>(dec));
+        f.append(14, '\0');
+        dbf += f;
+      };
+      field("V", 'N', 6, 2);
+      field("B", 'N', 12, 0);
+      field("D", 'D', 8, 0);
+      dbf.push_back('\x0d');
+      // deletion flag, V (6), B (12), D (8)
+      dbf += std::string(" ") + "  1.50" + "  3000000000" + "20260101";
+      dbf += std::string(" ") + "  2.25" + "           1" + "        ";
+      dbf.push_back('\x1a');
+      spit(at("fl.dbf"), dbf);
+    }
+    r = exec("import dbase fl, clear\n", s);
+    check(firstError(r.blocks).is_null() && dtypeOf(s, "V") == "double" &&
+              dtypeOf(s, "B") == "double" && countIf(s, "V == 2.25 & B == 1") == 1.0 &&
+              formatOf(s, "D") == "%td" && countIf(s, "D == mdy(1, 1, 2026)") == 1.0 &&
+              countIf(s, "missing(D)") == 1.0,
+          "S12 import dbase: 1.5/2.25 and 3e9 stay double; 20260101 is 01jan2026 %td. Got " +
+              dtypeOf(s, "V") + " " + dtypeOf(s, "B") + " " + formatOf(s, "D") + " " +
+              errText(firstError(r.blocks)));
+    // export excel sheetmodify keeps the cells outside the exported range
+    // ([D] import excel, "without changing the cells outside the exported
+    // range"); sheetreplace rewrites the sheet.
+    (void)exec("clear\nset obs 3\ngen a = _n\ngen b = _n*10\n"
+               "export excel using sm.xlsx, sheet(\"S\") replace firstrow(variables)\n"
+               "clear\nset obs 2\ngen c = 7\n",
+               s);
+    r = exec("export excel using sm.xlsx, sheet(\"S\") sheetmodify cell(D1)\n"
+             "export excel using sm.xlsx, sheet(\"S\", modify)\n",
+             s);
+    {
+      piet::xlsx::Sheet sm;
+      check(firstError(r.blocks).is_null() && readBook(at("sm.xlsx"), sm) &&
+                cellAt(sm, 0, 0).isNumber && cellAt(sm, 0, 0).number == 7.0 &&
+                cellAt(sm, 1, 0).number == 7.0 && cellAt(sm, 2, 0).number == 2.0 &&
+                cellAt(sm, 3, 0).number == 3.0 && cellAt(sm, 0, 1).text == "b" &&
+                cellAt(sm, 3, 1).number == 30.0 && cellAt(sm, 0, 3).number == 7.0 &&
+                cellAt(sm, 1, 3).number == 7.0 && cellAt(sm, 2, 3).blank,
+            "S12 export excel sheetmodify: A1:A2 and D1:D2 take c, A3:B4 and B1 stay. Got `" +
+                errText(firstError(r.blocks)) + "`");
+    }
+    r = exec("export excel using sm.xlsx, sheet(\"S\") sheetreplace\n", s);
+    {
+      piet::xlsx::Sheet sm;
+      check(firstError(r.blocks).is_null() && readBook(at("sm.xlsx"), sm) &&
+                cellAt(sm, 0, 0).number == 7.0 && cellAt(sm, 2, 0).blank && cellAt(sm, 0, 1).blank,
+            "S12 export excel sheetreplace: the sheet holds the export alone");
+    }
+    // keepcellfmt ([D] import excel: "preserve the existing worksheet's cell
+    // style and format"; by default export excel does not): a styled cell
+    // written over under sheetmodify keeps its style index. A shared formula
+    // whose master is written over leaves its children their own formulas,
+    // and the calculation chain, which would name the gone master, is dropped
+    // with its content type and relationship (S12d round 3).
+    {
+      auto part = [](const std::string& book, const std::string& name) {
+        for (const auto& e : piet::zipio::readEntries(book))
+          if (e.name == name) return e.data;
+        return std::string("<absent>");
+      };
+      auto plant = [&](const std::string& book) {
+        std::vector<piet::zipio::Entry> es = piet::zipio::readEntries(book);
+        for (auto& e : es) {
+          if (e.name == "xl/worksheets/sheet1.xml")
+            e.data =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet "
+                "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"
+                "<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\" s=\"2\"><v>9</v></c>"
+                "<c r=\"C1\"><f t=\"shared\" ref=\"C1:D3\" si=\"0\">$A$1+A1&amp;\"B1\"</f><v>0</v></c>"
+                "<c r=\"D1\"><f t=\"shared\" si=\"0\"/><v>0</v></c></row>"
+                "<row r=\"2\"><c r=\"A2\"><v>2</v></c><c r=\"C2\"><f t=\"shared\" si=\"0\"/><v>0</v></c>"
+                "</row></sheetData></worksheet>";
+          if (e.name == "[Content_Types].xml")
+            e.data.insert(e.data.rfind("</Types>"),
+                          "<Override PartName=\"/xl/calcChain.xml\" ContentType=\"application/"
+                          "vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml\"/>");
+          if (e.name == "xl/_rels/workbook.xml.rels")
+            e.data.insert(e.data.rfind("</Relationships>"),
+                          "<Relationship Id=\"rId9\" Type=\"http://schemas.openxmlformats.org/"
+                          "officeDocument/2006/relationships/calcChain\" Target=\"calcChain.xml\"/>");
+        }
+        es.push_back({"xl/calcChain.xml",
+                      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<calcChain "
+                      "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+                      "<c r=\"C1\" i=\"1\"/><c r=\"D1\"/><c r=\"C2\"/></calcChain>"});
+        piet::zipio::commit(book, piet::zipio::build(es));
+      };
+      // a %td column makes the writer author a styles part with cellXfs 0..2.
+      (void)exec("clear\nset obs 1\ngen d = 21000\nformat d %td\n"
+                 "export excel using kf.xlsx, sheet(\"S\") replace\n"
+                 "export excel using kn.xlsx, sheet(\"S\") replace\n"
+                 "clear\nset obs 1\ngen double v = 2.5\ngen double w = 3\n",
+                 s);
+      plant(at("kf.xlsx"));
+      plant(at("kn.xlsx"));
+      r = exec("export excel using kf.xlsx, sheet(\"S\") sheetmodify cell(B1) keepcellfmt\n"
+               "export excel using kn.xlsx, sheet(\"S\") sheetmodify cell(B1)\n",
+               s);
+      const std::string kf = part(at("kf.xlsx"), "xl/worksheets/sheet1.xml");
+      const std::string kn = part(at("kn.xlsx"), "xl/worksheets/sheet1.xml");
+      check(firstError(r.blocks).is_null() && has(kf, "<c r=\"B1\" s=\"2\"><v>2.5</v></c>") &&
+                has(kn, "<c r=\"B1\"><v>2.5</v></c>"),
+            "S12 export excel sheetmodify keepcellfmt: B1 keeps style 2 under keepcellfmt and "
+            "loses it without. Got `" + kf + "` / `" + kn + "` " + errText(firstError(r.blocks)));
+      check(has(kf, "<c r=\"D1\"><f>$A$1+B1&amp;&quot;B1&quot;</f>") &&
+                has(kf, "<c r=\"C2\"><f>$A$1+A2&amp;&quot;B1&quot;</f>") && !has(kf, "si=\"0\""),
+            "S12 export excel sheetmodify over a shared formula's master (C1): D1 and C2 get "
+            "their own formulas $A$1+B1&\"B1\" and $A$1+A2&\"B1\". Got `" + kf + "`");
+      check(part(at("kf.xlsx"), "xl/calcChain.xml") == "<absent>" &&
+                !has(part(at("kf.xlsx"), "[Content_Types].xml"), "calcChain") &&
+                !has(part(at("kf.xlsx"), "xl/_rels/workbook.xml.rels"), "calcChain"),
+            "S12 export excel sheetmodify: the calculation chain goes with its content type and "
+            "relationship");
+      plant(at("kn.xlsx"));
+      r = exec("export excel using kn.xlsx, sheet(\"S\") sheetreplace\n", s);
+      check(firstError(r.blocks).is_null() && part(at("kn.xlsx"), "xl/calcChain.xml") == "<absent>" &&
+                !has(part(at("kn.xlsx"), "[Content_Types].xml"), "calcChain"),
+            "S12 export excel sheetreplace: the calculation chain is dropped too");
+    }
+    (void)exec("clear\n", s);
+    r = exec("label define yn 1 \"yes\"\nsave em0, emptyok replace\n", s);
+    check(firstError(r.blocks).is_null() && fs::file_size(at("em0.dta")) == 555 &&
+              s.labelDefs.count("yn"),
+          "S12 save, emptyok with nothing in memory: the 555-byte empty .dta, labels kept in "
+          "memory (bank c80a7f63ec78e0f1). Got " +
+              errText(firstError(r.blocks)));
+    r = exec("save em1, emptyok replace orphans\nuse em1, clear\n", s);
+    check(firstError(r.blocks).is_null() && s.labelDefs.count("yn"),
+          "S12 save, emptyok orphans: the value label travels in the empty file");
+    // xmlsave filename [if] [in] and xmlsave varlist using filename ([D] xmlsave).
+    (void)exec("clear\nset obs 4\ngen id = _n\ngen z = 2\n", s);
+    r = exec("xmlsave xi if id < 3, replace\nxmluse xi, clear\n", s);
+    check(firstError(r.blocks).is_null() && nRows(s) == 2.0,
+          "S12 xmlsave if: 2 of 4 observations. Got " + errText(firstError(r.blocks)));
+    (void)exec("clear\nset obs 4\ngen id = _n\ngen z = 2\n", s);
+    r = exec("xmlsave xn in 2/4, replace\nxmluse xn, clear\n", s);
+    check(firstError(r.blocks).is_null() && nRows(s) == 3.0 && countIf(s, "id == _n + 1") == 3.0,
+          "S12 xmlsave in 2/4: observations 2 to 4. Got " + errText(firstError(r.blocks)));
+    (void)exec("clear\nset obs 4\ngen id = _n\ngen z = 2\n", s);
+    r = exec("xmlsave id using xv, replace\nxmluse xv, clear\n", s);
+    check(firstError(r.blocks).is_null() && dtypeOf(s, "id") != "<absent>" &&
+              dtypeOf(s, "z") == "<absent>",
+          "S12 xmlsave varlist using: only id is written. Got " + errText(firstError(r.blocks)));
+  }
+  {
+    // xmlsave / xmluse doctype(dta): types, formats, labels and values survive
+    // (bank 5d45e47d3743e6a2: the kitchen-sink round trip keeps byte/int/float/
+    // double/str#, the value label and the variable label; floats are written
+    // with 15 decimals, doubles with 25).
+    piet::SessionState s(workdir);
+    seed(s);
+    (void)exec("clear\nset obs 2\ngen byte b = _n\ngen float f = 1/3\ngen double d = 1/7\n"
+               "gen str4 t = \"a&b\"\nlabel define yn 1 \"yes\"\nlabel values b yn\n"
+               "label variable d \"a double\"\nreplace d = .a in 2\n",
+               s);
+    auto r = exec("xmlsave xs, replace doctype(dta)\n", s);
+    const std::string doc = slurp(at("xs.xml"));
+    check(firstError(r.blocks).is_null() && has(doc, "<v>0.333333343267441</v>") &&
+              has(doc, "<v>0.1428571428571428492126927</v>") && has(doc, "<v>.a</v>") &&
+              has(doc, "<v>a&amp;b</v>"),
+          "S12 xmlsave: float 15 decimals, double 25, .a, escaped text (bank 5d45e47d3743e6a2)");
+    r = exec("xmluse xs, clear doctype(dta)\n", s);
+    check(firstError(r.blocks).is_null() && dtypeOf(s, "b") == "byte" && dtypeOf(s, "f") == "float" &&
+              dtypeOf(s, "d") == "double" && dtypeOf(s, "t") == "str4" &&
+              countIf(s, "t == \"a&b\" & d == .a") == 1.0 && countIf(s, "abs(d - 1/7) < 1e-16") == 1.0,
+          "S12 xmluse: the types and values come back (bank 5d45e47d3743e6a2)");
+  }
 
   // ── (ii) outsheet's default separator is a TAB, and that is a byte. ───────
   {
@@ -1447,30 +1940,18 @@ void testAerIoText() {
   // a user typing `odbc` and being told there is no shapefile reader.
   // AER tier-1 (2026-10-28): unzipfile and zipfile left this table -- they run
   // now (zip_io.h), and selftest_file_io_zip_commands.cpp checks them.
-  {
-    struct Refusal { const char* cmd; const char* reason; };
-    const std::vector<Refusal> kRefusals = {
-        {"odbc list", "refused:no_odbc_driver"},
-        {"spshape2dta \"shp\"", "refused:no_shapefile_reader"},
-    };
-    for (const auto& rf : kRefusals) {
-      piet::SessionState s(workdir);
-      seed(s);
-      auto r = exec(std::string(rf.cmd) + "\n", s);
-      const nlohmann::ordered_json e = firstError(r.blocks);
-      check(!e.is_null(),
-            std::string("AER-IOTEXT (x): `") + rf.cmd + "` is refused rather than silently "
-            "accepted");
-      check(errField(e, "reason") == rf.reason,
-            std::string("AER-IOTEXT (x): `") + rf.cmd + "` refuses with its OWN cause `" +
-                rf.reason + "`. Got `" + errField(e, "reason") + "` -- a shared cause string " +
-                "across these rows tells an `odbc` user about a missing shapefile reader, and a " +
-                "bare `piet_gap` tells them their spelling is wrong");
-      check(rcOf(e) == "199",
-            std::string("AER-IOTEXT (x): ...at r(199), so `capture` + `_rc` in a do-file sees the "
-            "same code Stata gives an unimplemented command. Got rc ") + rcOf(e) + " for `" +
-                rf.cmd + "`");
-    }
+  // m15 S12d (2026-11-25): spshape2dta left this table (it reads shapefiles now;
+  // the arm above pins what it writes), and odbc answers as StataBE does on a
+  // machine with no ODBC driver manager: r(680) for every odbc line, whatever
+  // follows (bank 789aa5fb574a3c1e `odbc , zzabbrprobe`).
+  for (const char* line : {"odbc list", "odbc , zzabbrprobe"}) {
+    piet::SessionState s(workdir);
+    seed(s);
+    auto r = exec(std::string(line) + "\n", s);
+    const nlohmann::ordered_json e = firstError(r.blocks);
+    check(!e.is_null() && rcOf(e) == "680" && has(errText(e), "ODBC"),
+          std::string("AER-IOTEXT (x): `") + line + "` is r(680), the driver manager named. Got rc " +
+              rcOf(e) + " `" + errText(e) + "`");
   }
 
   fs::remove_all(workdir, ec);

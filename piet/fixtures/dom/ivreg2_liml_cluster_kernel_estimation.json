@@ -1,0 +1,125 @@
+{
+ "type": "estimation",
+ "estimator": "ivreghdfe",
+ "depvar": "frate",
+ "n_obs": 336.0,
+ "coeftable": [
+  {
+   "b": 1.4787619813514252,
+   "ci_hi": 2.95498383649512,
+   "ci_lo": 0.0025401262077302533,
+   "name": "(intercept)",
+   "p": 0.04960708893099857,
+   "se": 0.7531882559005902,
+   "t": 1.9633364829663515
+  },
+  {
+   "b": 0.6252948255974181,
+   "ci_hi": 3.977252564604145,
+   "ci_lo": -2.7266629134093083,
+   "name": "beertax",
+   "p": 0.7146458550368386,
+   "se": 1.7102139454839687,
+   "t": 0.3656237438880594
+  },
+  {
+   "b": 0.03276908454431306,
+   "ci_hi": 0.09201758614796704,
+   "ci_lo": -0.02647941705934092,
+   "name": "unemp",
+   "p": 0.27835843963242934,
+   "se": 0.030229382820806196,
+   "t": 1.0840143425541207
+  }
+ ],
+ "n_clusters": 7.0,
+ "cluster_dof_k": 0,
+ "dof_resid": 333,
+ "first_stage_F": {
+  "beertax": 1.047243022295045
+ },
+ "kp_wald_F": 1.0472430222952451,
+ "hansen_j": 0.06748884551366016,
+ "hansen_j_p": 0.7950287323126944,
+ "chi2": 3.04808385336322,
+ "rmse": 0.5499902774206575,
+ "chi2_df": 2.0,
+ "vcov_type": "HC1",
+ "r_after_fit": {
+  "scalars": {
+   "omit": 0.0,
+   "k_fac": 0.0,
+   "k_var": 1.0,
+   "k_Lvar": 0.0,
+   "k_func": 0.0
+  },
+  "macros": {
+   "name": "drinkage",
+   "type": "variable"
+  }
+ },
+ "ivreg2": {
+  "title": "LIML estimation",
+  "model": "liml",
+  "kclass": 1.0007520869904274,
+  "lambda": 1.0007520869904274,
+  "hac_b": "Estimates efficient for homoskedasticity only",
+  "hac_v": "Statistics robust to heteroskedasticity and clustering on sid and year",
+  "hac_v2": "and kernel-robust to common correlated disturbances (Driscoll-Kraay)",
+  "kernel": "Bartlett",
+  "bw": 2.0,
+  "bwchoice": "",
+  "tvar": "year",
+  "ivar": "sid",
+  "clusters": [
+   {
+    "var": "sid",
+    "n": 48.0
+   },
+   {
+    "var": "year",
+    "n": 7.0
+   }
+  ],
+  "N": 336.0,
+  "Fdf1": 2.0,
+  "Fdf2": 6.0,
+  "F": 1.2985227162088941,
+  "Fp": 0.33994298660145716,
+  "yyc": 108.91551238905113,
+  "yy": 1507.8215537530236,
+  "rss": 101.6364065664366,
+  "r2c": 0.06683259035327516,
+  "r2u": 0.9325938760369489,
+  "rmse": 0.5499902774206575,
+  "robust": true,
+  "has_kernel": true,
+  "endog_ct": 1.0,
+  "idstat": 1.1780429354778796,
+  "iddf": 2.0,
+  "idp": 0.5548699773436151,
+  "cdf": 1.6289351856605245,
+  "widstat": 1.0472430222952451,
+  "j": 0.06748884551366016,
+  "jdf": 1.0,
+  "jp": 0.7950287323126944,
+  "nocollin": false,
+  "lists": {
+   "instd": [
+    "beertax"
+   ],
+   "inexog": [
+    "unemp"
+   ],
+   "exexog": [
+    "spirits",
+    "drinkage"
+   ],
+   "partial": [],
+   "dups": [],
+   "collin": [],
+   "ecollin": []
+  },
+  "pre": []
+ }
+}

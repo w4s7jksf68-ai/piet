@@ -308,4 +308,15 @@ bool checkStataLead(std::string& cmd,
     eval::ParsedCommand& parsed,
     SessionState& session,
     ojson& blocks);
+
+// `set level #` as the level() the user did not type, for the commands that read
+// their level from that option alone. Returns the level the command's intervals
+// are built at (typed or the session's) for those and for the commands whose
+// table states none, nullopt for every other command (stage_validation.cpp).
+std::optional<double> declareSessionLevel(const std::string& cmd, eval::ParsedCommand& parsed,
+                                          const SessionState& session);
+
+// That level on each coefficient table that does not state one: the Results pane
+// heads the interval columns with it (stage_validation.cpp).
+void stampDeclaredLevel(ojson& blocks, const std::optional<double>& level);
 }

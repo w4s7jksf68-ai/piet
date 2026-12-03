@@ -166,17 +166,21 @@ void testW2bMisc() {
                 r.rc + " " + r.err + " check `" + ok + "` v12 `" +
                 shown(session, "display %21x v12_fu118") + "`");
   }
-  // An off-diagonal cell of an e(V) known only from standard errors (qreg's
-  // engine path, vce(robust): the engine sends no covariance, w2v_estripe_census
-  // qreg row; the default iid qreg posts its full e(V) since w2j_e3_qreg2) is a
-  // named r(198), never the silent 0 of a diagonal synthesis (FU-98). Unpinned rc.
+  // `qreg ..., vce(robust)` posts its full sandwich e(V) (m15 S6a: fitted natively;
+  // bank b140a6f8 `qreg price mpg weight, vce(robust)` e(V)[1,2] 27.87647116480561).
+  // This arm used it as the fit whose e(V) was known only from standard errors (a
+  // named r(198) for an off-diagonal cell, FU-98); no fit is left in that state, so
+  // it now pins the real off-diagonal cell: nonzero and symmetric, never the silent
+  // 0 of a diagonal synthesis.
   (void)piet::dispatch("quietly qreg y x1 x2, vce(robust)", session);
   {
-    const Run r = runOf(session, "display el(e(V),1,2)");
-    w2check(r.rc == "198" && noNameError(r) && r.err.find("e(V)[1,2]") != std::string::npos &&
-                r.text.find("0") == std::string::npos,
-            "W2B misc (FU-118): after `qreg`, el(e(V),1,2) with no fitted covariance is a named "
-            "r(198) naming e(V)[1,2], not 0 and not a NameError. Got rc " + r.rc + " " + r.err);
+    const Run r = runOf(session, "scalar qv12_fu118 = el(e(V),1,2)");
+    (void)piet::dispatch("scalar qv21_fu118 = el(e(V),2,1)", session);
+    const std::string ok = shown(session, "display (qv12_fu118 != 0) * (qv12_fu118 == qv21_fu118)");
+    w2check(r.rc == "0" && ok == "1",
+            "W2B misc (FU-118): after `qreg ..., vce(robust)`, el(e(V),1,2) is the fit's "
+            "covariance cell, nonzero and = el(e(V),2,1) (bank b140a6f8). Got rc " + r.rc + " " +
+                r.err + " check `" + ok + "`");
   }
   (void)piet::dispatch("quietly regress y x1 x2", session);
   // el() outside the matrix is missing ([FN] Matrix functions, el()).

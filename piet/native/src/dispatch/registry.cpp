@@ -278,7 +278,9 @@ const std::vector<CommandSpec>& commandRegistry() {
       // [aw=]/[pw=] are the engine's weighted 2SLS/GMM (BUG-1283: StataBE 19.5
       // `ivregress 2sls y (x1 = z1) x2 [aw=w]` _b[x1] 1.8001190408021581); liml
       // and fweight/iweight stay refused by name in runIvRegress / the gate.
-      {"ivregress", {}, Family::Estimation, true, false, WeightPolicy::AweightPweight, false, {},
+      // m15 S2a: `in #/#` is the fit's _n range (runIvRegress; bank e21c8be4); fweight and
+      // iweight are the engine's frequency model (banks 0390dc6d, e9ab4db6).
+      {"ivregress", {}, Family::Estimation, true, true, WeightPolicy::AllWeights, false, {},
        "runIvRegress (forwards parsed, method from varlist[0])"},
 
       // ---- dispatcher.cpp `ivreghdfe` (BETA D1, BS-063) — same handler as
@@ -289,8 +291,11 @@ const std::vector<CommandSpec>& commandRegistry() {
       // [aw=]/[pw=] with absorb(): the engine's weighted within transform, as
       // xtivreg2's fe (BUG-1283: StataBE 19.5 `ivreghdfe y (x1 = z1) x2 [aw=w],
       // absorb(id)` _b[x1] 1.7965772864578362, _se .19795319501932024).
-      {"ivreghdfe", {}, Family::Estimation, true, false, WeightPolicy::AweightPweight, false, {},
-       "runIvRegress (forwards parsed, allowAbsorb=true)", false, {"ivreghdfe"}},
+      // `in a/b`: folded into the fit's `if` by runIvRegress (bank 7848b43c).
+      // fweights are ivreg2's own (bank 47d85906); iweights are refused by the weight
+      // table below (r(101), bank 83ecde87).
+      {"ivreghdfe", {}, Family::Estimation, true, true, WeightPolicy::AllWeights, false, {},
+       "runIvreg2 -> runIvRegress (absorb() read by the sample fit)", false, {"ivreghdfe"}},
 
       // ---- dispatcher.cpp `reg3` (BETA D1, BS-065): `(y1 x1 x2) (y2 x3
       // y1) [, sure]` — multiple parenthesised equation groups parsed
@@ -328,8 +333,9 @@ const std::vector<CommandSpec>& commandRegistry() {
        "runMi (subcommand-multiplexed)", true},
       {"xtabond", {}, Family::Estimation, true, false, WeightPolicy::None, false, {},
        "runXtabond (forwards parsed)"},
-      // [aw=]/[pw=]: the engine's weighted NLS (BUG-1283).
-      {"nl", {}, Family::Estimation, true, false, WeightPolicy::AweightPweight, false, {},
+      // nl: `in a/b` and all four weight types (runNlM4; vs-stata bank 8dc2f807 `in 1/50`,
+      // 400a322e aw, ec8cce64 fw, 358512a7 iw, f81d642d pw).
+      {"nl", {}, Family::Estimation, true, true, WeightPolicy::AllWeights, false, {},
        "runNlGmm (raw expression)"},
       {"ml", {}, Family::Estimation, true, true, WeightPolicy::PweightOnly, false, {},
        "runMl (compiled lf lifecycle)"},
@@ -359,9 +365,13 @@ const std::vector<CommandSpec>& commandRegistry() {
       // structural consequence (prefixes are invisible to the registry-coverage
       // gate) is the FULL FUNCTIONAL CHECK item filed at the P6 close.
 
-      {"ivprobit", {}, Family::Estimation, true, false, WeightPolicy::None, false, {},
+      // `in a/b` folds into the fit's `if` (runIvMl; vs-stata bank 3472f041
+      // `ivprobit ... in 1/60`, 461b657f `ivtobit ... in 1/60`). Weights: fw/iw/pw
+      // reach runIvMl (bank af860fcd, 6b5fe0d1, 13e8faa5); Stata's own set below
+      // refuses aw r(101).
+      {"ivprobit", {}, Family::Estimation, true, true, WeightPolicy::AllWeights, false, {},
        "runIvMl (forwards parsed)"},
-      {"ivtobit", {}, Family::Estimation, true, false, WeightPolicy::None, false, {},
+      {"ivtobit", {}, Family::Estimation, true, true, WeightPolicy::AllWeights, false, {},
        "runIvMl (forwards parsed)"},
 
       // ---- P7 wave (dispatcher.cpp): survival. stset mutates the dataset
@@ -398,8 +408,9 @@ const std::vector<CommandSpec>& commandRegistry() {
        "runHeckman (forwards parsed)"},
 
       // ---- dispatcher.cpp `qreg` (BETA D2, BS-071): quantile regression,
-      // quantile()/level() parsed directly by the handler. ----
-      {"qreg", {}, Family::Estimation, true, false, WeightPolicy::AllWeights, false, {},
+      // quantile()/level() parsed directly by the handler. allowInRange: the native
+      // fit (runQregNative) reads `in` into its sample (bank eb509d00, 876e2d95). ----
+      {"qreg", {}, Family::Estimation, true, true, WeightPolicy::AllWeights, false, {},
        "runQreg (forwards parsed)"},
 
       // ---- dispatcher.cpp `mediate` (BETA D2, BS-072): Stata 18 causal
@@ -539,7 +550,8 @@ const std::vector<CommandSpec>& commandRegistry() {
       // Abbreviations (en, dec, as, insp and longer): StataBE resolves each to the
       // command (vs-stata bank 1bf28f2cd6aea066 `en`, 733bb2bae2426466 `dec`,
       // 4ad4f936b7f64a6f `as`, c7865f865df095b5 `insp`).
-      {"encode", {"en", "enc", "enco", "encod"}, Family::DataMgmt, true, false, WeightPolicy::None, false, {}, "runEncode", true},
+      // encode [if] [in] (bank 1e998cf5448501e9 `encode make in 1/10, gen(m2)`).
+      {"encode", {"en", "enc", "enco", "encod"}, Family::DataMgmt, true, true, WeightPolicy::None, false, {}, "runEncode", true},
 
       // ---- BETA B-data BS-003/D4: `destring`/`tostring` — PIET-native
       // string(factor)<->numeric conversion (no cobra verb). Real Stata has
@@ -742,7 +754,8 @@ const std::vector<CommandSpec>& commandRegistry() {
       // bread and butter of macro-driven do-files). ds/unab reuse the SAME
       // wildcard expander `foreach ... of varlist` uses (piet::loops::
       // expandVarlist), so `x*` cannot mean two different things. ----
-      {"decode", {"dec", "deco", "decod"}, Family::DataMgmt, false, false, WeightPolicy::None, false, {}, "runDecode", true},
+      // decode [if] [in] (bank 77c406e841e1b60e `decode foreign in 1/10, gen(fs)`).
+      {"decode", {"dec", "deco", "decod"}, Family::DataMgmt, true, true, WeightPolicy::None, false, {}, "runDecode", true},
       {"inspect", {"ins", "insp", "inspe", "inspec"}, Family::DataMgmt, true, true, WeightPolicy::None, false, {}, "runInspect"},
       {"ds", {}, Family::DataMgmt, false, false, WeightPolicy::None, false, {},
        "dispatcher arm (sets r(varlist))", true},
@@ -974,9 +987,9 @@ const std::vector<CommandSpec>& commandRegistry() {
       // (BETA D4, BS-077/078/079/080): time-series estimators/diagnostics,
       // all reading session.timevar (from a prior `tsset`) except wntestq
       // (no --timevar on its own CLI at all). ----
-      {"newey", {}, Family::Estimation, true, false, WeightPolicy::None, false, {},
+      {"newey", {}, Family::Estimation, true, true, WeightPolicy::None, false, {},
        "runNewey (forwards parsed; lag() required)"},
-      {"prais", {}, Family::Estimation, true, false, WeightPolicy::None, false, {},
+      {"prais", {}, Family::Estimation, true, true, WeightPolicy::None, false, {},
        "runPrais (forwards parsed)"},
       {"dfuller", {}, Family::Estimation, true, true, WeightPolicy::None, false, {},
        "runDfullerPperron (forwards parsed)", true},  // by: r(190), bank d891845c486da05f
@@ -1015,7 +1028,7 @@ const std::vector<CommandSpec>& commandRegistry() {
       // `if` is honest-rejected too (forwarded by the dispatcher arm, then
       // rejected inside the handler — see the SAME header comment for the
       // --keepif row-drop finding). ----
-      {"mkspline", {}, Family::DataMgmt, true, true, WeightPolicy::None, false, {},
+      {"mkspline", {}, Family::DataMgmt, true, true, WeightPolicy::FweightOnly, false, {},
        "runMkspline (cubic only; if honest-rejected)", true},
 
       // ---- dispatcher.cpp:1842 `test` ----
@@ -1149,7 +1162,7 @@ const std::vector<CommandSpec>& commandRegistry() {
        "runCollapse via gtools shim", true, {"gcollapse"}},
       {"fcollapse", {}, Family::DataMgmt, true, true, WeightPolicy::AllWeights, false, {},
        "runCollapse via ftools shim", true, {"fcollapse"}},
-      {"gegen", {}, Family::DataMgmt, true, true, WeightPolicy::None, true, {},
+      {"gegen", {}, Family::DataMgmt, true, true, WeightPolicy::AllWeights, true, {},
        "runEgen via gtools shim", false, {"gegen"}},
       {"gduplicates", {}, Family::DataMgmt, true, true, WeightPolicy::None, false, {},
        "duplicates multiplex via gtools shim", true, {"gduplicates"}},
@@ -1171,8 +1184,11 @@ const std::vector<CommandSpec>& commandRegistry() {
       {"gquantiles", {}, Family::DataMgmt, true, true, WeightPolicy::AllWeights, false, {},
        "runXtile (xtile form) / runGQuantilesPctile (_pctile|pctile forms)", true,
        {"gquantiles"}},
-      {"gstats", {}, Family::DataMgmt, true, false, WeightPolicy::None, false, {},
-       "gstats multiplex: winsor -> runWinsor2, sum -> runSummarize", false, {"gstats"}},
+      {"fasterxtile", {}, Family::DataMgmt, true, true, WeightPolicy::AllWeights, false, {},
+       "gquantiles xtile form via gtools shim", true, {"fasterxtile"}},
+      {"gstats", {}, Family::DataMgmt, true, true, WeightPolicy::AllWeights, false, {},
+       "gstats multiplex: winsor/sum/transform/tabstat/hdfe (gstats.cpp, gstats_compute.cpp)",
+       false, {"gstats"}},
 
       // ---- AER-SCOPE1 bundle B (RESULTS, 2026-09-03) ----------------------
       // `return` has never had a row at all: `return scalar|local` inside a
@@ -1206,7 +1222,10 @@ const std::vector<CommandSpec>& commandRegistry() {
       // `ivreg` is the pre-Stata-11 spelling of 2SLS, not an abbreviation of
       // anything: it has no estimator sub-command word, so it cannot share
       // `ivregress`'s row. Two AER packages still write it.
-      {"ivreg", {}, Family::Estimation, true, false, WeightPolicy::None, false, {},
+      // m15 S2a: `in #/#` is the fit's _n range (runIvRegress; bank 4e10f477); every
+      // weight type, as _regress takes them (banks 7fd681c9 aw, 70e3bc00 fw, 11a3edf6 iw,
+      // 98dea851 pw).
+      {"ivreg", {}, Family::Estimation, true, true, WeightPolicy::AllWeights, false, {},
        "runIvRegress(\"2sls\") (pre-Stata-11 spelling)"},
       // Cox's `winsor` is NOT winsor2 under another name and must not be
       // aliased onto it: winsor2 clamps at the `_pctile` value (which averages
@@ -1360,6 +1379,19 @@ const std::vector<CommandSpec>& commandRegistry() {
       // not touch a single cell.
       {"recast", {}, Family::Meta, false, false, WeightPolicy::None, false, {}, "runRecast", true},
       {"insobs", {}, Family::DataMgmt, false, false, WeightPolicy::None, false, {}, "runInsobs", true},
+      // range.ado: positional words only (m15 S12e, bank a554eae9c24a4543).
+      // No by-prefix r(190) is measured for range, st, ca, join, sw or stepwise, so
+      // byIllegalInStata stays at its default (A3 lists measured stems only).
+      {"range", {}, Family::DataMgmt, false, false, WeightPolicy::None, false, {}, "runRange"},
+      // st.ado: the stset settings report (m15 S12e, bank 8379959105ec0e32 `st , zzabbrprobe`).
+      {"st", {}, Family::DataMgmt, false, false, WeightPolicy::None, false, {}, "runSt"},
+      // ca / sw / stepwise: only the replay-without-results refusal r(301) is served
+      // (route_extensions.cpp; m15 S12e, banks 1b99e6d596c929f6, 662b2ddf252067ec).
+      {"ca", {}, Family::Meta, false, false, WeightPolicy::None, false, {}, "replay r(301) only"},
+      // join (ftools): its option net and from()/into() check only (route_extensions.cpp).
+      {"join", {}, Family::DataMgmt, false, false, WeightPolicy::None, false, {}, "syntax refusals only"},
+      {"sw", {}, Family::Meta, false, false, WeightPolicy::None, false, {}, "replay r(301) only"},
+      {"stepwise", {}, Family::Meta, false, false, WeightPolicy::None, false, {}, "replay r(301) only"},
       {"stack", {}, Family::DataMgmt, true, true, WeightPolicy::None, false, {}, "runStack", true},
       {"separate", {}, Family::DataMgmt, true, true, WeightPolicy::None, false, {},
        "runSeparate", true},
@@ -1392,7 +1424,8 @@ const std::vector<CommandSpec>& commandRegistry() {
       // answers Stata's r(101) for iweight before this policy is read.
       // `in` reaches runPctile's sample (bank 90ffd7e8e909f51d `pctile pc = price in 1/40, nq(4)`).
       {"pctile", {}, Family::DataMgmt, false, true, WeightPolicy::AllWeights, false, {}, "runPctile", true},
-      {"_pctile", {}, Family::DataMgmt, false, false, WeightPolicy::AllWeights, false, {},
+      // `in` reaches runPctileR's sample too (bank e0f59083f5c644e7 `_pctile price in 1/40, nq(4)`).
+      {"_pctile", {}, Family::DataMgmt, false, true, WeightPolicy::AllWeights, false, {},
        "runPctileR (r-class form)", true},
 
       // ---- AER-SCOPE1 bundle G (IO-TEXT, 2026-09-04) ----------------------
@@ -1433,9 +1466,15 @@ const std::vector<CommandSpec>& commandRegistry() {
       {"zipfile", {}, Family::IO, false, false, WeightPolicy::None, false, {},
        "runZipfile (zipio::build, stored)"},
       {"odbc", {}, Family::IO, false, false, WeightPolicy::None, false, {},
-       "refused:no_odbc_driver"},
+       "odbc arm (r(680): no ODBC driver manager)"},
       {"spshape2dta", {}, Family::IO, false, false, WeightPolicy::None, false, {},
-       "refused:no_shapefile_reader"},
+       "runSpshape2dta (polygon/polyline .shp + .dbf -> NAME_shp.dta, NAME.dta)"},
+      {"spset", {}, Family::IO, false, false, WeightPolicy::None, false, {},
+       "runSpset (query and `, clear`)"},
+      {"xmlsave", {}, Family::IO, true, true, WeightPolicy::None, false, {},
+       "runXmlsave (doctype(dta); [varlist using] [if] [in])"},
+      {"xmluse", {}, Family::IO, false, false, WeightPolicy::None, false, {},
+       "runXmluse (doctype(dta))"},
 
       // ---- AER tier-1 (2026-10-28) ----------------------------------------
       // The difficulty-1 bundle of the AER coverage report: commands whose every
@@ -1566,7 +1605,10 @@ const std::vector<CommandSpec>& commandRegistry() {
       // does not allow them.
       {"ihstrans", {}, Family::DataMgmt, true, true, WeightPolicy::None, false,
        {"keepusing", "prefix", "casewise"}, "runIhstrans", true, {"ihstrans"}},
-      {"sctorezone", {}, Family::DataMgmt, false, false, WeightPolicy::None, false,
+      // sctorezone.ado's syntax takes [if] [in] and never reads them: every
+      // observation is shifted (bank d88cc550e5891152 `sctorezone +2 in 1/10, force`
+      // "74 observations shifted"; d76d3a74119e2103 `2 in 1/10` r(1) on the shift).
+      {"sctorezone", {}, Family::DataMgmt, true, true, WeightPolicy::None, false,
        {"force", "only", "exclude"}, "runSctorezone", true, {"sctorezone"}},
       // allowIf/allowInRange FALSE, corrected after implementation: rangestat
       // WRITES a column, and a written column must be frame-length and
@@ -1634,15 +1676,16 @@ const std::vector<CommandSpec>& commandRegistry() {
       // "version 1.2 09dec2017 Michael D Barker Felix Poge" (o-umlaut in the
       // source; NOTICE.txt carries the same spelling this table does).
       //
-      // if/in are BOTH false, and that is a decision rather than an omission:
-      // the package marks rows out with a `touse` and writes only into it, so
-      // an excluded row keeps a MISSING. This build's shared qualifier helper
-      // hands back a filtered FRAME, which would DROP those rows instead --
-      // a different dataset at rc 0. Refusing the qualifier is the honest
-      // answer until there is a mask; the twelve-paper corpus uses neither.
-      {"strdist", {}, Family::DataMgmt, false, false, WeightPolicy::None, false, {},
+      // if/in: the package marks rows out with a `touse` and writes only into
+      // it, so an excluded row keeps a MISSING; runStrdist builds that mask
+      // (m15 S12e, bank 90f3b618ba259561 `strdist make make2 in 1/10`).
+      {"strdist", {}, Family::DataMgmt, true, true, WeightPolicy::None, false, {},
        "runStrdist (byte-wise Levenshtein; default new variable is literally `strdist`)",
        true, {"strdist"}},
+      // ustrdist: the same package's character-wise twin (ustrdist.ado 1.2).
+      {"ustrdist", {}, Family::DataMgmt, true, true, WeightPolicy::None, false, {},
+       "runStrdist (character-wise Levenshtein; default new variable is literally `strdist`)",
+       false, {"ustrdist"}},  // by: ustrdist r(190) not measured
       // ---- AER scope 2, bundle K1c (2026-09-07) ---------------------------
       // George Vega Yon's `parallel`, answered SEQUENTIALLY in this process.
       // The handler is a dispatcher arm rather than a row in a handlers file,
@@ -1680,13 +1723,20 @@ const std::vector<CommandSpec>& commandRegistry() {
        "runAreg -> runRegress(\"areg\")"},
       // ivreg2: [aw=]/[pw=] (ivreg2; the engine's weighted 2SLS,
       // w2d_uncovered.log:1916 ivreg2_aw_ctl). fweight/iweight are not implemented.
-      {"ivreg2", {}, Family::Estimation, true, false, WeightPolicy::AweightPweight, false, {},
+      // m15 S2b: every weight type and `in` (ivreg2_native.cpp; fweight/iweight
+      // weight its cross products, `in` folds into the fit's condition).
+      {"ivreg2", {}, Family::Estimation, true, true, WeightPolicy::AllWeights, false, {},
        "runIvreg2 -> runIvRegress", false, {"ivreg2"}},
       // xtivreg2, fe: [aw=]/[pw=] weight the within transform's group means and then
       // ivreg2 (xtivreg2; w2d_uncovered_xtivreg2.log:2853
       // xtivreg2_fe_pw_savefirst_034). fweight/iweight are not implemented.
-      {"xtivreg2", {}, Family::Estimation, true, false, WeightPolicy::AweightPweight, false, {},
+      {"xtivreg2", {}, Family::Estimation, true, true, WeightPolicy::AllWeights, false, {},
        "runIvreg2 -> runIvRegress (fe -> absorb(panelvar))", false, {"xtivreg2"}},
+      // xtivreg (official): the replay rule and the vce prefix's s() (bank 57a8a183
+      // `xtivreg , zzabbrprobe`: r(301)); fe / be / re (G2SLS, EC2SLS) / fd computed in
+      // PIET; vce(bootstrap|jackknife) refused as not implemented
+      {"xtivreg", {}, Family::Estimation, true, true, WeightPolicy::AllWeights, false, {},
+       "runXtivreg (estimation/xtivreg_official.cpp)"},
 
       // E2 PIET-side -- closed-form statistics computed here, no engine call.
       // allowInRange follows pwcorr (the nearest policy anchor): these read a
@@ -2159,9 +2209,11 @@ constexpr StataQualifiers kStataQualifiers[] = {
     {"frmttable", false, false, ""},  // frmttable.ado `syntax [using/], [...]`; StataBE if r(101)
     {"gduplicates", true, true, ""},  // StataBE weights r(101) "weights not allowed"
     {"generate", true, true, ""},  // StataBE weights r(101) "weights not allowed"
+    {"geonear", false, false, ""},  // geonear.ado's syntax takes a varlist, using and options only
     {"getmata", false, false, ""},  // getmata.ado `syntax [anything] [, ...]`; StataBE if r(101)
     {"gisid", true, true, ""},  // StataBE weights r(101) "weights not allowed"
     {"gquantiles", true, true, "aweight fweight pweight"},  // StataBE iw r(101); aw/fw/pw rc 0
+    {"fasterxtile", true, true, "aweight fweight pweight"},  // fasterxtile.ado _parsewt "aweight fweight pweight"
     {"graph", true, true, "aweight fweight pweight"},  // StataBE `graph twoway ... [iw=]` r(101); aw/fw/pw rc 0
     {"greshape", false, false, ""},  // greshape.ado `syntax anything, ...`; StataBE if r(101)
     {"grstyle", false, false, nullptr},  // StataBE if/in r(101) (its `[aw=]` is read as a name, r(198))
@@ -2251,6 +2303,7 @@ constexpr StataQualifiers kStataQualifiers[] = {
     {"stcox", true, true, ""},  // StataBE weights r(101) "weights not allowed"
     {"streg", true, true, ""},  // StataBE `streg ... [pweight=]` r(101) "weights must be stset" (vs-stata bank 850cc61d)
     {"strdist", true, true, ""},  // StataBE weights r(101) "weights not allowed"
+    {"ustrdist", true, true, ""},  // ustrdist.ado `syntax anything [if] [in]`: no weights
     {"stset", true, false, "fweight pweight iweight"},  // stset.ado `syntax varlist [if/] [fw pw iw/]`; StataBE in/aw r(101)
     {"sureg", true, true, "aweight fweight"},  // sureg.ado `[aw fw]`; StataBE iw/pw r(101)
     {"svyset", false, false, "pweight iweight"},  // svyset.ado `[pweight iweight/]`; StataBE if/in/aw/fw r(101)
@@ -2425,6 +2478,7 @@ constexpr StataLead kStataLead[] = {
     {"stcox", nullptr, 0, nullptr, 0, true, false, false},
     {"streg", nullptr, 0, nullptr, 0, true, false, false},
     {"strdist", "something required", 100, "something required", 100, false, false, false},
+    {"ustrdist", "something required", 100, "something required", 100, false, false, false},
     {"sureg", nullptr, 0, nullptr, 0, true, false, false},
     {"tab1", "varlist required", 100, "varlist required", 100, false, false, false},
     {"tab2", "varlist required", 100, "varlist required", 100, false, false, false},
@@ -2565,6 +2619,7 @@ const std::vector<CommunityName>& communityNameTable() {
       {"gisid", "Mauricio Caceres Bravo", "isid"},
       {"greshape", "Mauricio Caceres Bravo", "reshape"},
       {"gquantiles", "Mauricio Caceres Bravo", "xtile"},
+      {"fasterxtile", "Mauricio Caceres Bravo", "xtile"},
       {"gstats", "Mauricio Caceres Bravo", ""},
       {"fcollapse", "Sergio Correia", "collapse"},
       {"fmerge", "Sergio Correia", "merge"},
@@ -2633,6 +2688,7 @@ const std::vector<CommunityName>& communityNameTable() {
       {"tolower", "Nicholas J. Cox", ""},
       // AER scope 2, bundle B2. strdist.ado's own header line.
       {"strdist", "Michael D Barker, Felix Pöge", ""},
+      {"ustrdist", "Michael D Barker, Felix Pöge", ""},
       // oaxaca.ado's `*!` line: "version 4.1.1  24apr2023  Ben Jann". Nearest
       // native: none (regress is the ingredient, not the decomposition).
       {"oaxaca", "Ben Jann", ""},

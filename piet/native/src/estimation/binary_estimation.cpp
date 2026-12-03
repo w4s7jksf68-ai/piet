@@ -121,6 +121,7 @@ ojson runLogitProbit(const std::string& cobraCmd, const eval::ParsedCommand& par
     return engineErrorBlockM4(cobraErrorStrM4(ce), ce.code);
   }
   ojson block = cobraToEstimationM4(raw, cobraCmd, &session);
+  if (built.level != 95.0) block["level"] = built.level;
   // noheader: the table alone; notable: the header alone; nocoef: neither (bank
   // bae7906b, c7fe3d70, 46cd0f47). Without the coefficient table Stata's r() is
   // the header routine's, r(is_svysum) 0, and no r(table).

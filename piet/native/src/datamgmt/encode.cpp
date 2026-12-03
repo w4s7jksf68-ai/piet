@@ -158,12 +158,11 @@ ojson runEncode(const std::string& strvar, const std::string& newvar,
   // agree. `--gen` lands f64, not factor: exactly encode's contract.
   //
   // BUG-042 (`encode STRVAR if COND, gen(NEWVAR)`): Stata restricts which
-  // observations get a real code — excluded rows come back MISSING on NEWVAR,
-  // while the level MAPPING still spans the WHOLE variable (encode's
-  // value-label set is dataset-wide, not tied to one invocation's sample). So
-  // encode runs on the full data (all rows -> whole-variable levels) into a
-  // temp column, then a cobra `cond()` mask nulls the out-of-sample rows —
-  // the identical `if`-folding runClonevar's numeric fast path uses.
+  // observations get a real code — excluded rows come back MISSING on NEWVAR.
+  // Encode runs on the full data into a temp column, a cobra `cond()` mask
+  // nulls the out-of-sample rows, and the codes are then renumbered over the
+  // strings the sample holds (see below: the bank shows the label is the
+  // sample's, not the whole variable's).
   std::string encGen = haveIf ? ("__encode_full_" + scratchToken()) : newvar;
   std::string encOut = nextPath(session.workdir(), "encode");
   // *session.currentHbin() rather than ds->path() — same substitution runGsort
@@ -218,6 +217,39 @@ ojson runEncode(const std::string& strvar, const std::string& newvar,
       return engineErrorBlock(cobraErrorStr(ce), ce.code);
     }
     session.load(finalOut);
+    // The codes and the label count only the strings the sample holds, numbered
+    // in their sorted order (vs-stata bank e90ddb7e4085386d `encode make if
+    // foreign==1`: Audi 5000 is 1 and the set has the 22 foreign makes;
+    // 1e998cf5448501e9 `in 1/10`: 10 entries). The whole-variable numbering the
+    // engine gave is renumbered over the sample.
+    {
+      Datastore* eds = session.datastore();
+      if (eds == nullptr || !eds->has(newvar)) return eval::noDataLoaded();
+      const double* codes = eds->col(newvar).f64();
+      std::set<long long> present;
+      for (int64_t r = 0; r < eds->nRows(); ++r)
+        if (!std::isnan(codes[r])) present.insert(static_cast<long long>(codes[r]));
+      std::vector<std::string> kept;
+      std::string rules;
+      long long rank = 0;
+      for (long long c : present) {
+        ++rank;
+        if (c >= 1 && static_cast<size_t>(c) <= sortedLevels.size())
+          kept.push_back(sortedLevels[static_cast<size_t>(c - 1)]);
+        if (c != rank) rules += "(" + std::to_string(c) + "=" + std::to_string(rank) + ")";
+      }
+      sortedLevels = kept;
+      if (!rules.empty()) {
+        std::string out = nextPath(session.workdir(), "encode_sample");
+        CobraRunResult rc2 = runCobra({"recode", "--data", *session.currentHbin(), "--var", newvar,
+                                       "--rules", rules, "--out", out});
+        if (!rc2.ok) {
+          CobraError ce = errorFromRaw(rc2);
+          return engineErrorBlock(cobraErrorStr(ce), ce.code);
+        }
+        session.load(out);
+      }
+    }
   } else {
     session.load(encOut);
   }

@@ -4,6 +4,7 @@
 #include "datamgmt/data_mutation_internal.h"
 #include "piet/handlers/io.h"
 #include "piet/user_paths.h"
+#include "dta_table.h"  // runSaveEmptyData: the empty dataset's file
 namespace piet { namespace handlers { namespace dv_detail {
 // P1-A3 (W1-D3 / WP-14): the `save FILE.dta` metadata sidecar.
 //
@@ -187,6 +188,25 @@ inline std::string writeDtaMetaSidecar(SessionState& session, const std::vector<
 namespace piet::handlers {
 using namespace data_mutation_detail;
 
+namespace {
+// An existing file the operating system marks read-only for this user. The sibling-temp
+// commit below renames over a file without opening it, so such a file must be refused
+// before anything is written: Stata's r(608) "file ... is read-only; cannot be modified
+// or erased" ([P] error 608; the words of bank 69be011c / 510e6471 for erase / rm).
+bool existingFileIsReadOnly(const std::string& path) {
+#ifdef _WIN32
+  std::error_code ec;
+  const auto st = std::filesystem::status(cecon::to_native_path(path), ec);
+  return !ec && std::filesystem::is_regular_file(st) &&
+         (st.permissions() & std::filesystem::perms::owner_write) == std::filesystem::perms::none;
+#else
+  struct stat st {};
+  if (::stat(cecon::to_native_path(path).c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  return ::access(cecon::to_native_path(path).c_str(), W_OK) != 0 && errno == EACCES;
+#endif
+}
+}  // namespace
+
 
 // ---------------------------------------------------------------------------
 // save FILE [, replace] — C++ port of dispatcher.py's save_data handler.
@@ -256,6 +276,7 @@ ojson runSaveData(const std::string& filepathArg, bool replace, SessionState& se
         !std::filesystem::is_directory(cecon::to_native_path(dest.substr(0, slash)), dirEc))
       return refuse("could not be opened", "r(603)");
   }
+  if (existingFileIsReadOnly(dest)) return refuse("is read-only; cannot be modified or erased", "r(608)");
   // Explicit native checkpoints under the session tempdir retain the RAM
   // snapshot optimization. Public tempfile saves above produce actual DTA bytes.
   const bool isMintedTempfile = !isDta && rawExt == ".hbin" && session.runTempdir.has_value() &&
@@ -367,12 +388,14 @@ ojson runSaveData(const std::string& filepathArg, bool replace, SessionState& se
     const std::filesystem::path destParent = destPath.parent_path();
     std::string destDir =
         destParent.empty() ? std::string(".") : cecon::from_native_path(destParent);
-    std::string destBase = cecon::from_native_path(destPath.filename());
     // Per-CALL unique (IDIOMS §Filesystem — never name-keyed, never epoch-keyed:
     // BUG-111b): pid distinguishes concurrent processes, the counter
     // distinguishes two saves from the same process to the same directory.
+    // The leaf carries no part of the target's name, so it stays short: a target
+    // whose own name is near the folder's name-length limit still saves (m15 S12
+    // follow-up: a 249-byte name failed on its longer `.<name>.savetmp…` temp).
     static std::atomic<unsigned long long> saveTmpSeq{0};
-    std::string tmp = destDir + "/." + destBase + ".savetmp" +
+    std::string tmp = destDir + "/.savetmp" +
                       std::to_string(static_cast<long long>(cecon::native_process_id())) + "_" +
                       std::to_string(saveTmpSeq++);
     std::error_code tmpEc;
@@ -492,7 +515,7 @@ ojson runSaveData(const std::string& filepathArg, bool replace, SessionState& se
 
       if (dtaErr.empty()) {
         // `--data`/`--out` in FLAG form, never the positional fallback: `tmp` is
-        // a hidden sibling (`.name.savetmp<pid>_<n>`) and the positional parse
+        // a hidden sibling (`.savetmp<pid>_<n>`) and the positional parse
         // keys on "argument does not start with --", so the flags keep an
         // unusual filename from ever being read as the wrong slot.
         std::vector<std::string> args = {"export-dta", "--data", srcPath, "--out", tmp};
@@ -691,6 +714,17 @@ ojson runSaveData(const std::string& filepathArg, bool replace, SessionState& se
     }
     if (!ok) {
       std::filesystem::remove(cecon::to_native_path(tmp), tmpEc);  // never leave the temp behind
+      // A target whose folder takes no new file (read-only folder or volume) is one Stata
+      // cannot open for writing: its own words and r(603), as for a folder that does not exist
+      // above (zipsave answers the same). Probed here, after the failure, so a save that works
+      // does exactly what it did before.
+      {
+        std::ofstream probe(cecon::to_native_path(tmp), std::ios::binary | std::ios::trunc);
+        const bool folderTakesFile = static_cast<bool>(probe);
+        probe.close();
+        if (folderTakesFile) std::filesystem::remove(cecon::to_native_path(tmp), tmpEc);
+        if (!folderTakesFile) return refuse("could not be opened", "r(603)");
+      }
       // BUG-124 honesty, corrected: report the cause the OS actually gave
       // instead of asserting "disk full" (BUG-138's second half — the old text
       // named a full disk on a volume with 770 GiB free). `dest` is untouched,
@@ -735,6 +769,51 @@ ojson runSaveData(const std::string& filepathArg, bool replace, SessionState& se
   // this whole fix is exactly that the reported name must match the real
   // bytes on disk.
   out["text"] = "file " + effectiveFp + (foreignExt ? " saved as .dta format" : " saved");
+  return out;
+}
+
+// StataBE writes the empty dataset too (bank bd7a49328339f972: `zipsave zs,
+// replace emptyok` with nothing in memory archives a 555-byte format-118 file
+// with K = 0, N = 0 and a time stamp; bank c80a7f63ec78e0f1: with a value
+// label defined and nothing else, the harness's `save ..., emptyok` file is
+// 555 bytes too, so an unattached label is not written without orphans).
+ojson runSaveEmptyData(const std::string& filepathArg, bool replace, SessionState& session,
+                       bool orphans) {
+  std::string fp = trim(filepathArg);
+  if (fp.size() >= 2 && fp.front() == '"' && fp.back() == '"') fp = fp.substr(1, fp.size() - 2);
+  if (extOf(fp).empty()) fp += ".dta";
+  const std::string dest = resolveUserPath(session, fp);
+  if (fileExists(dest) && !replace)
+    return ojson(eval::errorBlock("engine_error", "file " + fp + " already exists", std::nullopt,
+                                  std::nullopt, std::nullopt, std::string("r(602)")));
+  if (existingFileIsReadOnly(dest))
+    return ojson(eval::errorBlock("engine_error", "file " + fp + " is read-only; cannot be modified or erased",
+                                  std::nullopt, std::nullopt, std::nullopt, std::string("r(608)")));
+  dtatable::Table empty;
+  empty.timestamp = dtatable::nowStamp();
+  if (orphans) {
+    for (const auto& [name, defs] : session.labelDefs) {
+      dtatable::ValueLabel vl;
+      vl.name = name;
+      for (const auto& [code, text] : defs) {
+        if (code.size() == 2 && code[0] == '.' && code[1] >= 'a' && code[1] <= 'z') {
+          // .a .. .z are stored as long's missing codes, `.` + 1 .. 26.
+          vl.map[static_cast<int32_t>(2147483621LL + (code[1] - 'a' + 1))] = text;
+          continue;
+        }
+        char* end = nullptr;
+        const double v = std::strtod(code.c_str(), &end);
+        if (end != code.c_str() && *end == '\0' && v == std::floor(v)) vl.map[static_cast<int32_t>(v)] = text;
+      }
+      empty.valueLabels.push_back(std::move(vl));
+    }
+  }
+  if (dtatable::write118(empty, dest))
+    return ojson(eval::errorBlock("engine_error", "file " + fp + " could not be opened",
+                                  std::nullopt, std::nullopt, std::nullopt, std::string("r(603)")));
+  ojson out;
+  out["type"] = "echo";
+  out["text"] = "file " + fp + " saved";
   return out;
 }
 }

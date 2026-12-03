@@ -8,6 +8,7 @@
 #include <limits>
 
 #include "datamgmt_support.h"
+#include "dataset_shape_support.h"  // ifInMask: decode's [if] [in]
 #include "string_conversion_internal.h"
 #include "piet/stata_format.h"  // padMissingLeftJustify (tostring format())
 #include "piet/storage_type.h"  // the shared type -> default display format rule
@@ -25,7 +26,8 @@ using namespace dv_detail;
 // row's code to its label, and writes a NEW factor column. A code with no label
 // becomes missing, which is what Stata does.
 ojson runDecode(const std::string& varname, const std::optional<std::string>& genVar,
-                SessionState& session, size_t maxLength) {
+                SessionState& session, size_t maxLength, const std::optional<std::string>& ifExpr,
+                const std::optional<std::string>& inRange) {
   if (!session.hasData()) return eval::noDataLoaded();
   if (!genVar.has_value() || genVar->empty())
     return engineErrorBlock("decode: generate(newvar) is required", "syntax_error");
@@ -63,6 +65,17 @@ ojson runDecode(const std::string& varname, const std::optional<std::string>& ge
   // is still r(108), `decode id, gen(_rc)' with id unlabeled r(182); StataBE 19.5).
   if (auto r = strutil::newVarNameRefusal(target, /*resultRows=*/true))
     return rcErrorBlock(r->message, r->rc);
+  // [if] [in]: only the sample's rows are decoded, the rest are "" (vs-stata bank
+  // 77c406e841e1b60e `decode foreign in 1/10, gen(fs)`: rows 11-74 empty).
+  std::vector<char> sample;
+  if ((ifExpr.has_value() && !ifExpr->empty()) || (inRange.has_value() && !inRange->empty())) {
+    eval::ParsedCommand q;
+    q.ifExpr = ifExpr;
+    q.inRange = inRange;
+    if (auto err = dataset_shape_detail::ifInMask(session, q, &sample)) return *err;
+    ds = session.datastore();
+    if (ds == nullptr) return eval::noDataLoaded();
+  }
   static const std::map<int, std::string> kNoLabels;
   auto lblIt = session.valueLabels.find(varname);
   const std::map<int, std::string>& labels =
@@ -73,6 +86,7 @@ ojson runDecode(const std::string& varname, const std::optional<std::string>& ge
   std::vector<std::string> out(static_cast<size_t>(n));
   for (int64_t r = 0; r < n; ++r) {
     const double v = src[r];
+    if (!sample.empty() && !sample[static_cast<size_t>(r)]) continue;
     if (std::isnan(v) || v != std::floor(v)) continue;  // stays "" == factor-missing
     auto it = labels.find(static_cast<int>(v));
     if (it == labels.end()) continue;  // an unlabeled code decodes to missing, matching Stata

@@ -444,16 +444,14 @@ void testW2cPostest() {
           "table). Got columns `" + colsOf(rTable(s)) + "`");
   }
   {
-    // The level is declared, not inferred: under `set level 90` a posted table must be
-    // the 90% one (regress's engine interval ignores `set level`, so nothing is posted).
+    // The fit and posted table must both honor the session confidence level.
     (void)piet::dispatch("set level 90", s);
     (void)piet::dispatch("quietly regress y x1 x2 i.c", s);
     const auto* T = rTable(s);
-    const bool ok = T == nullptr ||
-                    (T->data[7][0] < 1.7 && rel(T->data[4][0], T->data[0][0] - T->data[7][0] * T->data[1][0], 1e-9));
+    const bool ok = T != nullptr && T->data.size() == 9 && !T->data[7].empty() &&
+                    (T->data[7][0] > 1.64 && T->data[7][0] < 1.7 && rel(T->data[4][0], T->data[0][0] - T->data[7][0] * T->data[1][0], 1e-9));
     (void)piet::dispatch("set level 95", s);
-    check(ok, "W2C(postest): under `set level 90` r(table) is the 90% table or absent, never a "
-              "95% table labelled otherwise");
+    check(ok, "W2C(postest): under `set level 90` regress posts its 90% coefficient table");
   }
 
   // ---- (2) test on factor levels ------------------------------------------

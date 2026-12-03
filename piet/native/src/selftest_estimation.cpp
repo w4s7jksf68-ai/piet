@@ -1723,14 +1723,24 @@ void testBUG274MediateWiringResiduals() {
     }
   }
 
-  // --- the kept refusal: xtlogit's premise is still true (re-measured) ---
+  // --- BUG-1999: xtlogit, fe takes level(#). The engine's xtlogit CLI still has no
+  // --level (BUG-274's measurement), so the handler rebuilds the table's normal interval
+  // at the level: b -/+ invnormal(.95)*se under level(90).
   {
-    const std::string e =
-        errText(piet::dispatch("xtlogit jailb beertax spirits, fe level(90)", session));
-    check(e.find("does not yet implement") != std::string::npos &&
-              e.find("xtlogit") != std::string::npos,
-          "BUG-274 kept: `xtlogit ,fe level()` still honest-rejects (the engine's xtlogit CLI "
-          "has no --level surface — premise re-verified live) — got: " + e);
+    const auto b90 = piet::dispatch("xtlogit jailb beertax spirits, fe level(90)", session);
+    const ojson est = firstEst(b90);
+    size_t rows = 0;
+    bool at90 = errText(b90).empty() && !est.is_null() && est.contains("coeftable");
+    for (const auto& r : at90 ? est["coeftable"] : ojson::array()) {
+      if (!r.contains("se") || !r["se"].is_number() || !(r["se"].get<double>() > 0)) continue;
+      ++rows;
+      const double b = r.value("b", 0.0), half = 1.6448536269514722 * r["se"].get<double>();
+      at90 = at90 && std::fabs(r.value("ci_lo", 0.0) - (b - half)) <= 1e-9 * (std::fabs(b) + half) &&
+             std::fabs(r.value("ci_hi", 0.0) - (b + half)) <= 1e-9 * (std::fabs(b) + half);
+    }
+    check(at90 && rows == 2,
+          "BUG-1999: `xtlogit ,fe level(90)` is served, every interval the normal's at 90% — got: " +
+              errText(b90));
   }
 
   // --- BUG-263: the mediate treatment sub-block net (BUG-148's triple) ---

@@ -164,6 +164,104 @@ std::vector<double> stata_poisson_start(const double* X, int64_t n, int k, const
     return b1;
 }
 
+// ppmlhdfe's IRLS bookkeeping, evaluated on the fit's own iterates: the iteration at
+// which the package's stopping rule declares convergence (its e(ic)). Method identified
+// from the package's source and checked against its recorded iteration logs
+// (bank f7c1c7e9 `ppmlhdfe fatal beertax unemp, absorb(sid)`: eps 1.57e-03, 2.06e-07,
+// 1.83e-15 at iterations 4 to 6, "Converged in 6 iterations"; 456255c9 without absorb():
+// 4.21e-05, 4.09e-10 at 3 and 4, converged at 5):
+//  * the deviance is that of y / s, s the unweighted standard deviation of y (floored at
+//    1e-3), zero when within machine epsilon of it;
+//  * eps = |change| / max(min(deviance, previous), 0.1), from the second iteration on;
+//  * an iteration counts only when its regression was solved exactly: the quick solver
+//    is used while the absorption tolerance is above 11 x 1e-8 and the forecast of eps
+//    (the cubic through the origin and the last three ln eps, read one step ahead:
+//    4 a - 6 b + 4 c) is not yet at or below 1e-8; with fewer than three it is unknown;
+//  * the absorption tolerance starts at 1e-4 and, after an iteration with eps below it,
+//    drops to max(min(a tenth of itself, 10^-ceil(log10(10 / eps)) of the previous such
+//    iteration), 1e-9).
+// One absorbed group (or none) is solved in a single pass at any tolerance, so the rule
+// needs nothing else; with two or more it also depends on the accuracy the absorption
+// reached, which is not tracked here (active() is false and nothing is reported).
+class PpmlStoppingRule {
+public:
+    PpmlStoppingRule(const double* y, int64_t n, bool has_regressors, size_t groups)
+        : n_(n), has_x_(has_regressors), active_(groups <= 1) {
+        double s1 = 0, s2 = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            s1 += y[i];
+            s2 += y[i] * y[i];
+        }
+        const double nd = static_cast<double>(n);
+        double sd = n > 1 ? std::sqrt((s2 - s1 * s1 / nd) / (nd - 1.0)) : 1.0;
+        if (!std::isfinite(sd)) sd = 1.0;
+        scale_ = std::max(sd, 1e-3);
+    }
+    bool active() const { return active_; }
+    bool done() const { return done_; }
+    int iterations() const { return iter_; }
+    // One more IRLS iteration with this deviance; true when the rule stops at it.
+    bool step(double deviance) {
+        ++iter_;
+        const double forecast = forecastEps();
+        const bool quick = has_x_ && inner_tol_ > kTol * 11.0 && !(forecast <= kTol);
+        double d = deviance / scale_;
+        const double eps_mach = std::numeric_limits<double>::epsilon();
+        if (d / static_cast<double>(n_) < eps_mach || std::fabs(d / 2.0) <= eps_mach || d < 0) d = 0;
+        double delta = dev_prev_ - d;  // NaN on the first iteration
+        if (!std::isnan(delta) && d < 0.1 * delta) delta = d;
+        double eps = std::numeric_limits<double>::quiet_NaN();
+        if (iter_ > 1) {
+            eps = std::fabs(delta) / std::max(std::min(d, dev_prev_), 0.1);
+            if (eps < kTol && !quick) done_ = true;
+        }
+        dev_prev_ = d;
+        eps_prev_ = eps;
+        if (done_) return true;
+        if (eps < inner_tol_) {  // false while eps is unknown
+            double next = 0.1 * inner_tol_;
+            if (!std::isnan(alt_tol_)) next = std::min(next, alt_tol_);
+            inner_tol_ = std::max(next, 1e-9);
+            alt_tol_ = std::pow(10.0, -std::ceil(std::log10(1.0 / std::max(0.1 * eps, eps_mach))));
+        }
+        return false;
+    }
+
+private:
+    static constexpr double kTol = 1e-8;
+    // The previous iteration's eps joins the history (three most recent, on the log
+    // scale; an unknown or zero eps has no logarithm and is not kept unless the history
+    // is already full, where it makes the forecast unknown), then the forecast.
+    double forecastEps() {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        int known = 0;
+        for (double h : hist_) known += !std::isnan(h);
+        const bool enough = known + 1 >= 3;
+        const double le = eps_prev_ > 0 ? std::log(eps_prev_) : nan;  // NaN compares false
+        if (known < 3) {
+            hist_[known] = le;
+        } else {
+            hist_[0] = hist_[1];
+            hist_[1] = hist_[2];
+            hist_[2] = le;
+        }
+        if (!enough) return nan;
+        if (std::isnan(hist_[0]) || std::isnan(hist_[1]) || std::isnan(hist_[2])) return nan;
+        return std::exp(4.0 * hist_[0] - 6.0 * hist_[1] + 4.0 * hist_[2]);
+    }
+    int64_t n_;
+    bool has_x_, active_;
+    double scale_ = 1.0;
+    double inner_tol_ = 1e-4;
+    double alt_tol_ = std::numeric_limits<double>::quiet_NaN();
+    double hist_[3] = {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(),
+                       std::numeric_limits<double>::quiet_NaN()};
+    double eps_prev_ = std::numeric_limits<double>::quiet_NaN();
+    double dev_prev_ = std::numeric_limits<double>::quiet_NaN();
+    int iter_ = 0;
+    bool done_ = false;
+};
+
 }  // namespace
 
 bool stata_poisson_ml(const double* X, int64_t n, int k, const double* y, const double* w,
@@ -235,9 +333,22 @@ FepoisResult fepois_fit(ModelData& md, Vcov vt, int cluster_index,
     r.n_dropped = dm.n_dropped;
     r.has_offset = (off != nullptr);
 
+    // The start is (y + ybar) / 2 with ybar the mean of y under the fit's weights
+    // (ppmlhdfe's own start; bank 8f26e411 `ppmlhdfe fatal beertax unemp [pweight=pop],
+    // absorb(sid)`: e(rss) of the package's last regression is reproduced to 1e-15 from
+    // this start and only to 2e-7 from the unweighted mean). Unweighted: unchanged.
     double ybar = 0;
-    for (int64_t i = 0; i < n; ++i) ybar += dm.y[i];
-    ybar /= static_cast<double>(n);
+    if (pw) {
+        double sw0 = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            ybar += pw[i] * dm.y[i];
+            sw0 += pw[i];
+        }
+        ybar /= sw0;
+    } else {
+        for (int64_t i = 0; i < n; ++i) ybar += dm.y[i];
+        ybar /= static_cast<double>(n);
+    }
     std::vector<double> mu(n), eta(n);
     for (int64_t i = 0; i < n; ++i) {
         double m = (dm.y[i] + ybar) / 2.0;
@@ -261,6 +372,28 @@ FepoisResult fepois_fit(ModelData& md, Vcov vt, int cluster_index,
     int iter = 0, dem_iters = 0;
     bool dem_conv = true;
     const int MAXIT = 100;
+    // ppmlhdfe's e(ic) and the residual sum of squares of its last regression, read off
+    // these iterates (PpmlStoppingRule). The package's regressor count leaves out the
+    // constant, which it absorbs.
+    int k_slopes = k;
+    for (int j = 0; j < k; ++j)
+        if (dm.xnames[static_cast<size_t>(j)] == "(intercept)") --k_slopes;
+    PpmlStoppingRule rule(dm.y.data(), n, k_slopes > 0, md.fe.size());
+    const int kExtra = 4;  // iterations past this loop's own rule, for the package's
+    int extra = 0;
+    // N Sum w e^2 / Sum w over one regression's residuals e and working weights w: the
+    // package normalizes the working weights to sum to N (Sum of the fweights under one).
+    double rss_n = static_cast<double>(n);
+    if (pw && md.weight_kind == WeightKind::Frequency) rss_n = la::sum(pw, n);
+    const auto weightedRss = [&](const std::vector<double>& ww, const std::vector<double>& e) {
+        long double sw_ = 0, se_ = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            sw_ += ww[static_cast<size_t>(i)];
+            se_ += static_cast<long double>(ww[static_cast<size_t>(i)]) * e[static_cast<size_t>(i)] *
+                   e[static_cast<size_t>(i)];
+        }
+        return sw_ > 0 ? rss_n * static_cast<double>(se_ / sw_) : std::nan("");
+    };
     for (; iter < MAXIT; ++iter) {
         // IRLS working weight: mu (canonical Poisson) times the raw pweight when
         // present. z (below) is UNCHANGED by pw — a per-row weight only rescales
@@ -314,15 +447,35 @@ FepoisResult fepois_fit(ModelData& md, Vcov vt, int cluster_index,
             double di = 2.0 * ((yi > 0 ? yi * std::log(yi / m) : 0.0) - (yi - m));
             dev += pw ? pw[i] * di : di;  // weighted convergence monitor under pweight
         }
+        if (rule.active() && !rule.done() && rule.step(dev)) {
+            r.ppml_ic = rule.iterations();
+            r.ppml_rss = weightedRss(w, resid);
+        }
+        // This loop's own rule, and the iterations the package's rule still asks for
+        // (it does not stop on an iteration solved with its quick solver, so it can run
+        // one or two more): they are run, because the recovered constant takes the
+        // working weights of the LAST regression, and one iteration earlier those are
+        // only as converged as the iterate before it (ppmlhdfe cnt x1 x2 [pw=w],
+        // absorb(id), unit test cli_prewave: _cons .17564528851 after the package's
+        // fifth iteration, Stata's .1756453; .17564524769 after the fourth, where this
+        // loop's own rule is already met). At most kExtra of them.
         if (std::fabs(dev - dev_old) / (std::fabs(dev) + 0.1) < 1e-10) {
-            dev_old = dev;
-            ++iter;
-            r.converged = true;
-            break;
+            const bool wait = rule.active() && !rule.done() && extra < kExtra;
+            if (!wait) {
+                dev_old = dev;
+                ++iter;
+                r.converged = true;
+                break;
+            }
+            ++extra;
         }
         dev_old = dev;
     }
     r.irls_iters = iter;
+    // Two or more absorbed groups: the rule is not tracked, and the residual sum is the
+    // last regression's here (bank f25b4f9e `absorb(sid year)`: 1.0035029861926, the
+    // converged value to 5e-13).
+    if (!rule.active() && r.converged && !r.separation) r.ppml_rss = weightedRss(w, resid);
     r.converged = r.converged && !r.separation;
     // Stata `poisson` (ModelData::stata_ml): ml's modified Newton-Raphson from
     // poisson's own starting values, stopping where ml's documented rule stops

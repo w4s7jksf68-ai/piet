@@ -786,6 +786,487 @@ int test_nlgmm_main() {
         }
     }
 
+    // =======================================================================
+    // expr::Program::eval_grad (nl's polish): the value is eval()'s bit for
+    // bit, the partials agree with central differences, float() has none.
+    // =======================================================================
+    {
+        const expr::Program p = expr::Program::compile(
+            "{a}*x^{b} + ln({c}*x) - invlogit({a}*{c}) + normal({b}) + sqrt({c}) + abs({a}-x)/{c} + "
+            "tanh({b}*x) + normalden({a}) + logit({c}/10) + cond(x-1.7, {b}, {a}^2) - exp({b}*x)/{c}",
+            model_opts("t"));
+        const double xv = 1.7;
+        expr::VarSource vs;
+        vs.values = &xv;
+        std::vector<double> b{0.8, 0.35, 2.2}, g(3);
+        expr::GradWork work;
+        const double v = p.eval_grad(b.data(), vs, g.data(), work);
+        check(p.differentiable() && v == p.eval(b.data(), vs, nullptr), "eval_grad: the value is eval()'s");
+        for (int j = 0; j < 3; ++j) {
+            std::vector<double> bp = b, bm = b;
+            const double h = 1e-6 * std::fabs(b[static_cast<size_t>(j)]);
+            bp[static_cast<size_t>(j)] += h;
+            bm[static_cast<size_t>(j)] -= h;
+            const double fd = (p.eval(bp.data(), vs, nullptr) - p.eval(bm.data(), vs, nullptr)) / (bp[j] - bm[j]);
+            check(std::fabs(g[static_cast<size_t>(j)] - fd) <= 1e-7 * std::max(1.0, std::fabs(fd)),
+                  "eval_grad: partial " + std::to_string(j) + " agrees with a central difference");
+        }
+        check(!expr::Program::compile("float({a})*x", model_opts("t")).differentiable(),
+              "eval_grad: float() has no exact derivative (differentiable() is false)");
+        // edges (review4 finding 2): value and partials at a zero base, a negative
+        // base, an overflow, a zero tangent under sqrt / ln
+        auto at = [&](const char* text, double xval, std::vector<double> bb, std::vector<double>* gg) {
+            const expr::Program q = expr::Program::compile(text, model_opts("t"));
+            expr::VarSource s1;
+            s1.values = &xval;
+            gg->assign(bb.size(), 0.0);
+            expr::GradWork w1;
+            return q.eval_grad(bb.data(), s1, gg->data(), w1);
+        };
+        std::vector<double> gz;
+        double vz = at("{a}*x^{b}", 0.0, {2.0, 1.3}, &gz);
+        check(vz == 0.0 && gz[0] == 0.0 && gz[1] == 0.0,
+              "eval_grad: {a}*x^{b} at x = 0, b > 0: value 0, both partials exactly 0 (not NaN)");
+        vz = at("{a}*x^{b}", 0.0, {2.0, 0.5}, &gz);
+        check(vz == 0.0 && gz[0] == 0.0 && gz[1] == 0.0, "eval_grad: {a}*x^{b} at x = 0, 0 < b < 1: partials 0");
+        vz = at("{a}*(x+{s})^3", -2.0, {1.5, 0.5}, &gz);  // base -1.5
+        check(vz == 1.5 * -3.375 && gz[0] == -3.375 && gz[1] == 1.5 * 3.0 * 2.25,
+              "eval_grad: a negative base with an integer exponent: (x+s)^3 and 3 (x+s)^2");
+        vz = at("x^{b}", -2.0, {1.5}, &gz);
+        check(!std::isfinite(vz) && !std::isfinite(gz[0]),
+              "eval_grad: a negative base with a parameter exponent stays non-finite (undefined)");
+        vz = at("exp({a}*x)", 800.0, {1.0}, &gz);
+        check(!std::isfinite(vz), "eval_grad: exp() overflow (Stata's missing above 709) is non-finite");
+        vz = at("{b} + sqrt(x*{a})", 0.0, {1.0, 3.0}, &gz);  // params in order of appearance: b, a
+        check(vz == 1.0 && gz[0] == 1.0 && gz[1] == 0.0,
+              "eval_grad: sqrt at 0 with a zero tangent contributes exactly 0");
+        vz = at("{b} + ln(x*{a})", 0.0, {1.0, 3.0}, &gz);
+        check(!std::isfinite(vz) && gz[0] == 1.0 && gz[1] == 0.0,
+              "eval_grad: ln at 0: the value is non-finite, a zero tangent still contributes 0");
+    }
+
+    // =======================================================================
+    // nl_fit_stata: a minimum the polish cannot resolve (coordinator ruling
+    // 2026-11-27). y = b0 exp(b1 x) on synthetic data with its exact derivative,
+    // except that the derivative is missing (NaN) beyond the midpoint T between
+    // Stata's stopping point and the least-squares minimum in b0: the polish's
+    // steps toward the minimum are halved back to T's near side and its scaled
+    // step cannot fall below ~half the gap. Expected: converged and ic as with
+    // the polish off, polish_unresolved, and the posted point is the polish's,
+    // NOT Stata's stopping point (it reached a lower residual SS: the unresolved
+    // branch does not always fall back). The other side of the rule (a polished
+    // point with the larger SS is not posted) is pinned below and on
+    // nl_post_polished. (An ordinary command reached the unresolved path before the exact
+    // derivative: review3 unres2.do.)
+    // =======================================================================
+    {
+        const int64_t n = 60;
+        std::vector<double> x(static_cast<size_t>(n)), y(static_cast<size_t>(n));
+        for (int64_t i = 0; i < n; ++i) {
+            x[static_cast<size_t>(i)] = 1.0 + 0.1 * static_cast<double>(i);
+            // large residuals: Gauss-Newton converges only linearly here
+            y[static_cast<size_t>(i)] = 50.0 * std::exp(-0.3 * x[static_cast<size_t>(i)]) +
+                                        15.0 * std::sin(1.7 * static_cast<double>(i));
+        }
+        const NlResidFn r = [&](const std::vector<double>& b, int64_t i) {
+            return y[static_cast<size_t>(i)] - b[0] * std::exp(b[1] * x[static_cast<size_t>(i)]);
+        };
+        double T = std::numeric_limits<double>::quiet_NaN(), side = 0.0;  // the NaN region: (b0 - T) side > 0
+        const NlResidGradFn exact = [&](const std::vector<double>& b, int64_t i, double* g, double* mag) {
+            const double xi = x[static_cast<size_t>(i)], ex = std::exp(b[1] * xi), f = b[0] * ex;
+            const bool beyond = side != 0.0 && (b[0] - T) * side > 0.0;
+            g[0] = beyond ? std::numeric_limits<double>::quiet_NaN() : -ex;
+            g[1] = -b[0] * xi * ex;
+            *mag = std::fabs(y[static_cast<size_t>(i)]) + std::fabs(f);
+            return y[static_cast<size_t>(i)] - f;
+        };
+        // Stata's rule loosened (tolerance(.05) ltolerance(.05) nonrtolerance)
+        // and started near the minimum, so that it stops after its first step,
+        // well away from the minimum
+        NlFitOptions on, off;
+        for (NlFitOptions* o : {&on, &off}) {
+            o->tolerance = 0.05;
+            o->ltolerance = 0.05;
+            o->ignore_nrtol = true;
+        }
+        on.polish = true;
+        on.resid_grad = exact;
+        off.polish = false;
+        const std::vector<double> start{51.0, -0.3};
+        const NlResult z = nl_fit_stata(r, y.data(), n, start, {"b0", "b1"}, off);
+        const NlResult m0 = nl_fit_stata(r, y.data(), n, start, {"b0", "b1"}, on);  // the minimum
+        check(z.ok && m0.ok && !m0.polish_unresolved, "nl_fit_stata: the exponential model fits and resolves");
+        if (z.ok && m0.ok) {
+            std::printf("  unresolved leg: Stata's stop b0 %.17g (ic %d), minimum %.17g\n", z.beta[0], z.ic,
+                        m0.beta[0]);
+            T = 0.5 * (z.beta[0] + m0.beta[0]);
+            side = m0.beta[0] > z.beta[0] ? 1.0 : -1.0;
+            check(std::fabs(m0.beta[0] - z.beta[0]) > 1e-6 * std::fabs(m0.beta[0]),
+                  "nl_fit_stata: Stata's stopping point is more than 1e-6 from the minimum (the leg's premise)");
+            const NlResult a = nl_fit_stata(r, y.data(), n, start, {"b0", "b1"}, on);
+            check(a.ok && a.converged == z.converged && a.converged && a.ic == z.ic,
+                  "nl_fit_stata unresolved polish: e(converged) / e(ic) are Stata's rule's (polish off)");
+            check(a.polish_unresolved, "nl_fit_stata NaN derivative beyond T: the polish reports the minimum unresolved");
+            check(a.rss < z.rss && a.beta != z.beta,
+                  "nl_fit_stata unresolved polish: the posted point is the polish's, its residual SS below Stata's "
+                  "stopping point's");
+            // The other side, through nl_fit_stata: the polish is handed the
+            // derivative and residuals of y + 5 (its "minimum" lies elsewhere, at a
+            // larger true residual SS) and is again stopped half-way by a NaN
+            // derivative. Its best point is then worse than Stata's stopping point,
+            // which must be posted.
+            NlFitOptions bad = on;
+            double T2 = std::numeric_limits<double>::quiet_NaN(), side2 = 0.0;
+            bad.resid_grad = [&](const std::vector<double>& b, int64_t i, double* g, double* mag) {
+                const double xi = x[static_cast<size_t>(i)], ex = std::exp(b[1] * xi), f = b[0] * ex;
+                const bool beyond = side2 != 0.0 && (b[0] - T2) * side2 > 0.0;
+                g[0] = beyond ? std::numeric_limits<double>::quiet_NaN() : -ex;
+                g[1] = -b[0] * xi * ex;
+                *mag = std::fabs(y[static_cast<size_t>(i)] + 5.0) + std::fabs(f);
+                return y[static_cast<size_t>(i)] + 5.0 - f;
+            };
+            const NlResult far = nl_fit_stata(r, y.data(), n, start, {"b0", "b1"}, bad);  // the shifted "minimum"
+            check(far.ok, "nl_fit_stata: the shifted-residual polish runs");
+            if (far.ok) {
+                T2 = 0.5 * (z.beta[0] + far.beta[0]);
+                side2 = far.beta[0] > z.beta[0] ? 1.0 : -1.0;
+                const NlResult a2 = nl_fit_stata(r, y.data(), n, start, {"b0", "b1"}, bad);
+                check(a2.ok && a2.polish_unresolved && a2.beta == z.beta && a2.rss == z.rss,
+                      "nl_fit_stata unresolved polish: a best point with the larger residual SS is not posted -- "
+                      "Stata's stopping point is");
+            }
+        }
+        // The resolution rule's second arm (coordinator rulings 2026-12-01, round
+        // 5): a perfect fit with an intercept of 0 (y = 0 + .25 x, x = 1, ..., 50,
+        // the shape of review3's E2_perf0, plus residuals of 4e-16, y's rounding
+        // level, so that the step is not exactly 0). Its Gauss-Newton step is
+        // rounding and its scaled step s stays far above kPolishResolved (b0 and
+        // se ~ 1e-17; s is printed), but its whole residual SS is within the SS's
+        // evaluation noise: resolved, no note. The leg above is the other side:
+        // there the run ends unresolved with a residual SS far above its noise.
+        {
+            const int64_t np = 50;
+            std::vector<double> xp(static_cast<size_t>(np)), yp(static_cast<size_t>(np));
+            for (int64_t i = 0; i < np; ++i) {
+                xp[static_cast<size_t>(i)] = static_cast<double>(i + 1);
+                // plus residuals at the rounding level of y
+                yp[static_cast<size_t>(i)] = 0.25 * xp[static_cast<size_t>(i)] + 4e-16 * static_cast<double>(i % 3 - 1);
+            }
+            const NlResidFn rp = [&](const std::vector<double>& b, int64_t i) {
+                return yp[static_cast<size_t>(i)] - (b[0] + b[1] * xp[static_cast<size_t>(i)]);
+            };
+            NlFitOptions po;
+            po.polish = true;
+            po.resid_grad = [&](const std::vector<double>& b, int64_t i, double* g, double* mag) {
+                const double f = b[0] + b[1] * xp[static_cast<size_t>(i)];
+                g[0] = -1.0;
+                g[1] = -xp[static_cast<size_t>(i)];
+                *mag = std::fabs(yp[static_cast<size_t>(i)]) + std::fabs(f);
+                return yp[static_cast<size_t>(i)] - f;
+            };
+            const NlResult p = nl_fit_stata(rp, yp.data(), np, {1.0, 1.0}, {"b0", "b1"}, po);
+            std::printf("  perfect fit: polish_size %.3g, b0 %.3g, b1 %.17g\n", p.polish_size, p.ok ? p.beta[0] : 0.0,
+                        p.ok ? p.beta[1] : 0.0);
+            check(p.ok && p.converged && p.polish_size > NlFitOptions::kPolishResolved && !p.polish_unresolved,
+                  "nl_fit_stata perfect fit, intercept 0: s above kPolishResolved, SS within its noise -> resolved");
+            check(p.ok && std::fabs(p.beta[0]) <= 1e-14 && std::fabs(p.beta[1] - 0.25) <= 1e-15,
+                  "nl_fit_stata perfect fit, intercept 0: e(b) = (0, .25) to rounding");
+        }
+        // review4 finding 1: a large-residual fit on which Gauss-Newton contracts
+        // only by 1 - mu per step (review4 flat.py's construction in double: y =
+        // exp(x) + c q, x = i/49, q = x^2 e^x less its projection on e^x and
+        // x e^x, c = 14.089452795957854, flat.py's value for mu = .001; the minimum
+        // is (1, 1) up to y's rounding). The Gauss-Newton polish ends with s =
+        // 6.7e-8 while still ~1e-4 off (est = s / max(1 - rho, 1e-4) ~ 7e-5). Round
+        // 7, rule F: the Hessian certificate fails there, the Newton phase reaches
+        // the minimum and certifies it -- resolved, no note, (1, 1) to 1e-7, with
+        // Stata's e(ic) / e(converged). (With the certificate off, est decides and
+        // the fit stays unresolved ~1e-4 off: the last check fails.)
+        {
+            const int64_t nf = 50;
+            std::vector<double> xf(nf), ef(nf), f2(nf), q0(nf), yf(nf);
+            for (int64_t i = 0; i < nf; ++i) {
+                xf[i] = static_cast<double>(i) / 49.0;
+                ef[i] = std::exp(xf[i]);
+                f2[i] = xf[i] * ef[i];
+                q0[i] = xf[i] * xf[i] * ef[i];
+            }
+            auto dot = [nf](const std::vector<double>& u, const std::vector<double>& v) {
+                double s = 0.0;
+                for (int64_t i = 0; i < nf; ++i) s += u[i] * v[i];
+                return s;
+            };
+            const double g11 = dot(ef, ef), g12 = dot(ef, f2), g22 = dot(f2, f2), r1 = dot(ef, q0), r2 = dot(f2, q0);
+            const double det = g11 * g22 - g12 * g12;
+            const double c1 = (r1 * g22 - r2 * g12) / det, c2 = (r2 * g11 - r1 * g12) / det;
+            for (int64_t i = 0; i < nf; ++i) yf[i] = ef[i] + 14.089452795957854 * (q0[i] - c1 * ef[i] - c2 * f2[i]);
+            const NlResidFn rf = [&](const std::vector<double>& b, int64_t i) {
+                return yf[i] - b[0] * std::exp(b[1] * xf[i]);
+            };
+            NlFitOptions fon, foff;
+            foff.polish = false;
+            fon.polish = true;
+            fon.resid_grad = [&](const std::vector<double>& b, int64_t i, double* g, double* mag) {
+                const double ex = std::exp(b[1] * xf[i]), f = b[0] * ex;
+                g[0] = -ex;
+                g[1] = -b[0] * xf[i] * ex;
+                *mag = std::fabs(yf[i]) + std::fabs(f);
+                return yf[i] - f;
+            };
+            const NlResult son = nl_fit_stata(rf, yf.data(), nf, {1.001, 0.999}, {"a", "b"}, fon);
+            const NlResult soff = nl_fit_stata(rf, yf.data(), nf, {1.001, 0.999}, {"a", "b"}, foff);
+            std::printf("  slow contraction: s %.3g rho %.6f est %.3g; Newton steps %d sN %.3g pd %d; a-1 %.2e b-1 %.2e\n",
+                        son.polish_s, son.polish_rho, son.polish_size, son.newton_steps, son.newton_s,
+                        (int)son.newton_pd, son.ok ? son.beta[0] - 1.0 : 0.0, son.ok ? son.beta[1] - 1.0 : 0.0);
+            check(son.ok && soff.ok && son.converged && son.converged == soff.converged && son.ic == soff.ic,
+                  "nl_fit_stata slow contraction: e(converged) / e(ic) are Stata's rule's");
+            check(son.ok && son.polish_size > 1e-6 && soff.ok && std::fabs(soff.beta[1] - 1.0) > 1e-6,
+                  "nl_fit_stata slow contraction: the premise -- Gauss-Newton's est above 1e-6, Stata's stop > 1e-6 off");
+            check(son.ok && son.newton_ran && son.newton_steps > 0 && son.newton_pd &&
+                      son.newton_s <= NlFitOptions::kPolishResolved,
+                  "nl_fit_stata slow contraction: the Newton phase ran and certified its answer");
+            check(son.ok && !son.polish_unresolved && std::fabs(son.beta[0] - 1.0) <= 1e-7 &&
+                      std::fabs(son.beta[1] - 1.0) <= 1e-7,
+                  "nl_fit_stata slow contraction: resolved, no note, at the minimum (1, 1) to 1e-7");
+        }
+        // Coordinator ruling 2026-12-01, round 6, on the same construction with c
+        // set from mu: c = (1 - mu) det(A) / (sum q x^2 e^x A_11), A = J'J at (1, 1)
+        // (the true Hessian is A - c diag(0, sum q x^2 e^x)).
+        {
+            const int64_t nf = 50;
+            std::vector<double> xf(nf), ef(nf), f2(nf), q0(nf), qf(nf);
+            for (int64_t i = 0; i < nf; ++i) {
+                xf[i] = static_cast<double>(i) / 49.0;
+                ef[i] = std::exp(xf[i]);
+                f2[i] = xf[i] * ef[i];
+                q0[i] = xf[i] * xf[i] * ef[i];
+            }
+            auto dot = [nf](const std::vector<double>& u, const std::vector<double>& v) {
+                double s = 0.0;
+                for (int64_t i = 0; i < nf; ++i) s += u[i] * v[i];
+                return s;
+            };
+            const double g11 = dot(ef, ef), g12 = dot(ef, f2), g22 = dot(f2, f2), r1 = dot(ef, q0), r2 = dot(f2, q0);
+            const double det = g11 * g22 - g12 * g12;
+            const double c1 = (r1 * g22 - r2 * g12) / det, c2 = (r2 * g11 - r1 * g12) / det;
+            for (int64_t i = 0; i < nf; ++i) qf[i] = q0[i] - c1 * ef[i] - c2 * f2[i];
+            const double sq = dot(qf, q0);
+            auto flat_y = [&](double mu) {
+                const double c = (1.0 - mu) * det / (sq * g11);
+                std::vector<double> y(nf);
+                for (int64_t i = 0; i < nf; ++i) y[i] = ef[i] + c * qf[i];
+                return y;
+            };
+            auto resid_of = [&](const std::vector<double>& y) {
+                return NlResidFn([&xf, y](const std::vector<double>& b, int64_t i) {
+                    return y[i] - b[0] * std::exp(b[1] * xf[i]);
+                });
+            };
+            auto exact_of = [&](const std::vector<double>& y) {
+                return NlResidGradFn([&xf, y](const std::vector<double>& b, int64_t i, double* g, double* mag) {
+                    const double ex = std::exp(b[1] * xf[i]), f = b[0] * ex;
+                    g[0] = -ex;
+                    g[1] = -b[0] * xf[i] * ex;
+                    *mag = std::fabs(y[i]) + std::fabs(f);
+                    return y[i] - f;
+                });
+            };
+            auto off_by = [](const NlResult& r) {
+                return r.ok ? std::max(std::fabs(r.beta[0] - 1.0), std::fabs(r.beta[1] - 1.0)) : 0.0;
+            };
+            // the analytic Hessian of SS/2 at b (its determinant: < 0 is a saddle)
+            auto det_hessian = [&](const std::vector<double>& y, const std::vector<double>& b) {
+                double h00 = 0, h01 = 0, h11 = 0;
+                for (int64_t i = 0; i < nf; ++i) {
+                    const double ex = std::exp(b[1] * xf[i]), e = y[i] - b[0] * ex, fa = ex, fb = b[0] * xf[i] * ex;
+                    h00 += fa * fa;
+                    h01 += fa * fb - e * xf[i] * ex;
+                    h11 += fb * fb - e * b[0] * xf[i] * xf[i] * ex;
+                }
+                return h00 * h11 - h01 * h01;
+            };
+            // the minimum by Newton on the analytic gradient and Hessian from (1, 1);
+            // in double its own error is about the gradient's rounding / (mu J'J),
+            // ~1e-9 at mu = 1e-7
+            auto minimum_of = [&](const std::vector<double>& y) {
+                std::vector<double> b{1.0, 1.0};
+                for (int it = 0; it < 50; ++it) {
+                    double g0 = 0, g1 = 0, h00 = 0, h01 = 0, h11 = 0;
+                    for (int64_t i = 0; i < nf; ++i) {
+                        const double ex = std::exp(b[1] * xf[i]), e = y[i] - b[0] * ex, fa = ex, fb = b[0] * xf[i] * ex;
+                        g0 -= e * fa;
+                        g1 -= e * fb;
+                        h00 += fa * fa;
+                        h01 += fa * fb - e * xf[i] * ex;
+                        h11 += fb * fb - e * b[0] * xf[i] * xf[i] * ex;
+                    }
+                    const double dt = h00 * h11 - h01 * h01;
+                    b[0] -= (h11 * g0 - h01 * g1) / dt;
+                    b[1] -= (h00 * g1 - h01 * g0) / dt;
+                }
+                return b;
+            };
+            // Round 7, rule F, on review4 r5/flat5.do's two flat_1em07 cases (mu
+            // 1e-7, started 1e-6 off), which the Gauss-Newton estimate alone resolved
+            // ~1e-6 off. Started on the side of the minimum (1 + 1e-6, 1 - 1e-6): the
+            // Hessian certificate fails at the Gauss-Newton answer (est 2.7e-10), the
+            // Newton phase reaches the minimum -- resolved, within 1e-7 of it. Started
+            // on the other side (1 - 1e-6, 1 + 1e-6): Stata stops at a saddle of the
+            // SS (the Hessian indefinite, s ~ 1e-12), which no Hessian certifies --
+            // unresolved (the note), Stata's e(ic) / e(converged). (Certificate off:
+            // the Gauss-Newton estimate resolves both, and both last checks fail.)
+            {
+                const std::vector<double> y = flat_y(1e-7);
+                const std::vector<double> bmin = minimum_of(y);
+                NlFitOptions on, off;
+                off.polish = false;
+                on.polish = true;
+                on.resid_grad = exact_of(y);
+                const NlResult p = nl_fit_stata(resid_of(y), y.data(), nf, {1.0 + 1e-6, 1.0 - 1e-6}, {"a", "b"}, on);
+                const NlResult m = nl_fit_stata(resid_of(y), y.data(), nf, {1.0 - 1e-6, 1.0 + 1e-6}, {"a", "b"}, on);
+                const NlResult mz = nl_fit_stata(resid_of(y), y.data(), nf, {1.0 - 1e-6, 1.0 + 1e-6}, {"a", "b"}, off);
+                auto dist = [&](const NlResult& r) {
+                    return r.ok ? std::max(std::fabs(r.beta[0] / bmin[0] - 1.0), std::fabs(r.beta[1] / bmin[1] - 1.0)) : 1.0;
+                };
+                std::printf("  mu 1e-7, +1e-6: est %.3g; Newton steps %d sN %.3g pd %d; %.2e from the minimum\n",
+                            p.polish_size, p.newton_steps, p.newton_s, (int)p.newton_pd, dist(p));
+                std::printf("  mu 1e-7, -1e-6: est %.3g; Newton steps %d sN %.3g pd %d; %.2e from the minimum, det(H) %.3g\n",
+                            m.polish_size, m.newton_steps, m.newton_s, (int)m.newton_pd, dist(m),
+                            m.ok ? det_hessian(y, m.beta) : 0.0);
+                const NlResult pz = nl_fit_stata(resid_of(y), y.data(), nf, {1.0 + 1e-6, 1.0 - 1e-6}, {"a", "b"}, off);
+                check(det_hessian(y, bmin) > 0.0 && p.ok && p.polish_size <= NlFitOptions::kPolishResolved &&
+                          dist(pz) > 1e-7 && m.ok && m.polish_size <= NlFitOptions::kPolishResolved && dist(mz) > 1e-7,
+                      "nl_fit_stata mu 1e-7 +-1e-6: the premise -- Gauss-Newton's est below 1e-7 on both sides, "
+                      "Stata's stops > 1e-7 off, the minimum a minimum");
+                check(p.ok && p.newton_ran && p.newton_steps > 0 && !p.polish_unresolved && dist(p) <= 1e-7,
+                      "nl_fit_stata mu 1e-7 +1e-6: the Newton phase reaches the minimum -- resolved, within 1e-7");
+                check(m.ok && mz.ok && m.converged == mz.converged && m.ic == mz.ic && !m.newton_pd &&
+                          det_hessian(y, m.beta) < 0.0 && m.polish_unresolved,
+                      "nl_fit_stata mu 1e-7 -1e-6: at a saddle (H indefinite) -- unresolved (note), "
+                      "Stata's e(ic) / e(converged)");
+            }
+            // A: mu = 1e-6, started 1e-4 off (the shape of review4 r5/rho0.do, mu
+            // 1e-7 started 1e-3 off, which in this double-built data reaches another
+            // minimum). One Gauss-Newton step contracts by 1 - 1e-6, below what s and
+            // the SS can resolve, so the polish accepts no step and its answer is
+            // Stata's stopping point, s = 5.9e-10 while ~1e-4 off. Its contraction is
+            // unknown: the reported est = s / kRhoFloor (round 6). Round 7: Stata's
+            // stopping point lies past a saddle of the SS (the Hessian indefinite), no
+            // Hessian certifies it -- unresolved, Stata's e(ic) / e(converged).
+            {
+                const std::vector<double> y = flat_y(1e-6);
+                NlFitOptions on, off;
+                off.polish = false;
+                on.polish = true;
+                on.resid_grad = exact_of(y);
+                const NlResult a = nl_fit_stata(resid_of(y), y.data(), nf, {0.9999, 1.0001}, {"a", "b"}, on);
+                const NlResult z = nl_fit_stata(resid_of(y), y.data(), nf, {0.9999, 1.0001}, {"a", "b"}, off);
+                std::printf("  no step, mu 1e-6: steps %d (path %d), s %.3g rho %g est %.3g, off by %.2e\n",
+                            a.polish_steps, a.polish_path_steps, a.polish_s, a.polish_rho, a.polish_size, off_by(a));
+                check(a.ok && z.ok && a.converged && a.converged == z.converged && a.ic == z.ic,
+                      "nl_fit_stata no step: e(converged) / e(ic) are Stata's rule's");
+                check(a.ok && a.polish_path_steps == 0 && a.polish_s <= NlFitOptions::kPolishResolved &&
+                          a.polish_s > 1e-11 && off_by(a) > 1e-6,
+                      "nl_fit_stata no step: the premise -- no step accepted, 1e-11 < s <= 1e-7, > 1e-6 off");
+                check(a.ok && a.polish_size == a.polish_s / 1e-4, "nl_fit_stata no step: the reported est = s / kRhoFloor");
+                check(a.ok && !a.newton_pd && det_hessian(y, a.beta) < 0.0 && a.polish_unresolved,
+                      "nl_fit_stata no step: past a saddle (H indefinite) -- unresolved (note)");
+            }
+            // B1: float() of a constant is a constant: "{a}*exp({b}*x)*float(1)"
+            // keeps the exact derivative (eval_grad), and the mu = .001 slow case
+            // through it is judged as without the factor (review4 r5/flat3f.do):
+            // round 7, the Newton phase reaches the minimum, no note.
+            {
+                const expr::Program pf = expr::Program::compile("{a}*exp({b}*x)*float(1)", model_opts("t"));
+                check(pf.differentiable(), "eval_grad: float() of a constant keeps the exact derivative");
+                check(expr::Program::compile("{a}*float(x)", model_opts("t")).differentiable(),
+                      "eval_grad: float() of data keeps the exact derivative");
+                check(!expr::Program::compile("{a}*float({a}+x)", model_opts("t")).differentiable(),
+                      "eval_grad: float() of an operand that depends on a parameter has none");
+                const std::vector<double> y = flat_y(1e-3);
+                NlFitOptions on;
+                on.polish = true;
+                on.resid_grad = [&pf, &xf, y](const std::vector<double>& b, int64_t i, double* g, double* mag) {
+                    thread_local expr::GradWork work;
+                    expr::VarSource vs;
+                    vs.values = &xf[static_cast<size_t>(i)];
+                    const double f = pf.eval_grad(b.data(), vs, g, work);
+                    g[0] = -g[0];
+                    g[1] = -g[1];
+                    *mag = std::fabs(y[i]) + std::fabs(f);
+                    return y[i] - f;
+                };
+                const NlResult a = nl_fit_stata(resid_of(y), y.data(), nf, {1.001, 0.999}, {"a", "b"}, on);
+                std::printf("  float(1) factor, mu .001: steps %d, s %.3g rho %.6f est %.3g; Newton steps %d sN %.3g; "
+                            "off by %.2e\n", a.polish_steps, a.polish_s, a.polish_rho, a.polish_size, a.newton_steps,
+                            a.newton_s, off_by(a));
+                check(a.ok && a.newton_ran && a.newton_steps > 0 && a.polish_size > 1e-6,
+                      "nl_fit_stata float(1) factor: an exact-derivative run (the Newton phase ran), "
+                      "Gauss-Newton's est above 1e-6");
+                check(a.ok && !a.polish_unresolved && off_by(a) <= 1e-7,
+                      "nl_fit_stata float(1) factor: the slow case resolved, no note, at the minimum to 1e-7");
+            }
+            // B2: the finite-difference fallback (no exact derivative). est = s /
+            // (1 - rho) while 1 - rho >= 1e-3: the mu = .005 slow case (started 3e-5
+            // off) ends with s = 1.7e-8 while ~2e-5 off and is unresolved through rho
+            // (the mutation est = s fails it); a fast fit (mu = .5) ending at the
+            // fallback's floor is resolved, no note. (Its 2e-8 is the difference
+            // quotient's own bias: the fallback's fixed point is where the
+            // differenced J is orthogonal to e, not the minimum.)
+            {
+                const std::vector<double> y = flat_y(5e-3);
+                NlFitOptions fd;
+                fd.polish = true;
+                const NlResult a = nl_fit_stata(resid_of(y), y.data(), nf, {1.0 - 3e-5, 1.0 + 3e-5}, {"a", "b"}, fd);
+                std::printf("  fallback, mu .005: steps %d, s %.3g rho %.6f est %.3g, off by %.2e\n", a.polish_steps,
+                            a.polish_s, a.polish_rho, a.polish_size, off_by(a));
+                check(a.ok && a.polish_s <= NlFitOptions::kPolishResolved && 1.0 - a.polish_rho >= 1e-3 &&
+                          off_by(a) > 1e-6,
+                      "nl_fit_stata fallback slow case: the premise -- s below 1e-7, 1 - rho >= 1e-3, > 1e-6 off");
+                check(a.ok && a.polish_unresolved && a.polish_size == a.polish_s / (1.0 - a.polish_rho),
+                      "nl_fit_stata fallback slow case: est = s / (1 - rho), unresolved (note)");
+                const std::vector<double> y2 = flat_y(0.5);
+                const NlResult f = nl_fit_stata(resid_of(y2), y2.data(), nf, {1.001, 0.999}, {"a", "b"}, fd);
+                std::printf("  fallback, mu .5: steps %d, s %.3g rho %.6f est %.3g, off by %.2e\n", f.polish_steps,
+                            f.polish_s, f.polish_rho, f.polish_size, off_by(f));
+                check(f.ok && f.converged && !f.polish_unresolved && off_by(f) <= 1e-7,
+                      "nl_fit_stata fallback at its floor: resolved, no note, within 1e-7 of the minimum");
+                // float() of a parameter (the shape of review4 fn.do's float model):
+                // its SS is piecewise constant in a, so the run ends at the
+                // difference quotient's floor with ratios that are noise (1 - rho
+                // below 1e-3): est = s, resolved, no note. (est = s / max(1 - rho,
+                // 1e-4) gives it the note.)
+                const expr::Program pa = expr::Program::compile("float({a=2})*exp({b=0.1}*x)", model_opts("t"));
+                const int64_t nfl = 200;
+                std::vector<double> xl(nfl), yl(nfl);
+                for (int64_t i = 0; i < nfl; ++i) {
+                    xl[i] = 5.0 * static_cast<double>(i) / static_cast<double>(nfl - 1);
+                    yl[i] = 3.0 * std::exp(0.2 * xl[i]) + 0.05 * std::sin(2.3 * static_cast<double>(i));
+                }
+                const NlResidFn rl = [&pa, &xl, &yl](const std::vector<double>& b, int64_t i) {
+                    expr::VarSource vs;
+                    vs.values = &xl[static_cast<size_t>(i)];
+                    return yl[i] - pa.eval(b.data(), vs, nullptr);
+                };
+                const NlResult fl = nl_fit_stata(rl, yl.data(), nfl, {2.0, 0.1}, {"a", "b"}, fd);
+                std::printf("  fallback, float({a}): steps %d, s %.3g rho %.9f est %.3g\n", fl.polish_steps,
+                            fl.polish_s, fl.polish_rho, fl.polish_size);
+                check(!pa.differentiable() && fl.ok && fl.converged && 1.0 - fl.polish_rho < 1e-3 &&
+                          fl.polish_size == fl.polish_s,
+                      "nl_fit_stata float() of a parameter: the premise -- the fallback, 1 - rho < 1e-3, est = s");
+                check(fl.ok && !fl.polish_unresolved, "nl_fit_stata float() of a parameter at its floor: no note");
+            }
+        }
+        // nl_post_polished: the polished point unless its SS is above Stata's by
+        // more than the larger noise
+        check(!nl_post_polished(101.0, 1e-9, 100.0, 1e-9),
+              "nl_post_polished: a polished point with a clearly larger residual SS is not posted (Stata's is)");
+        check(nl_post_polished(99.0, 1e-9, 100.0, 1e-9), "nl_post_polished: a smaller residual SS is posted");
+        check(nl_post_polished(100.0 + 5e-10, 1e-9, 100.0, 1e-12),
+              "nl_post_polished: a larger SS within the evaluation noise decides nothing -- the polished point");
+        check(!nl_post_polished(std::nan(""), 1e-9, 100.0, 1e-9), "nl_post_polished: a NaN SS gives Stata's point");
+    }
+
     if (skipped_legs > 0)
         std::printf("  *** %d leg(s) SKIPPED — see the [SKIP] notes above; this run did NOT "
                     "exercise everything. ***\n", skipped_legs);

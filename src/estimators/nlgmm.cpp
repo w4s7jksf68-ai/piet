@@ -9,6 +9,7 @@
 #include <limits>
 
 #include "core/linalg.h"
+#include "estimators/logit.h"  // ml_newton_path: the step shell nl's iteration runs in
 #include "vcov/vcov.h"
 
 namespace cecon {
@@ -255,6 +256,971 @@ NlResult nl_fit(const NlResidFn& resid_in, const double* y, int64_t n,
     } else {
         for (size_t idx = 0; idx < r.vcov.size(); ++idx) r.vcov[idx] = r.sigma2 * A[idx];
     }
+    r.se.assign(static_cast<size_t>(k), 0.0);
+    for (int j = 0; j < k; ++j)
+        r.se[static_cast<size_t>(j)] = std::sqrt(std::max(0.0, r.vcov[static_cast<size_t>(j) * k + j]));
+    r.ok = true;
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// nl, as Stata runs it (nlgmm.h, NlFitOptions)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The derivative Stata's nl iterates and builds its covariance on: central
+// differences with the step h_j = (|b_j| + c) c rounded to single precision, the
+// difference divided by 2 h_j. c is the epsilon() option, by default
+// NlFitOptions::kStataEpsilon. A step that rounds to zero gives a zero column.
+void nl_jacobian_stata(const NlResidFn& resid, const std::vector<double>& b, int64_t n, int k, double c,
+                       std::vector<double>* J) {
+    J->assign(static_cast<size_t>(n) * static_cast<size_t>(k), 0.0);
+    parallel_for(k, [&](int64_t jj_) {
+        const size_t jj = static_cast<size_t>(jj_);
+        thread_local std::vector<double> bp, bm;
+        bp = b;
+        bm = b;
+        const double h = static_cast<double>(static_cast<float>((std::fabs(b[jj]) + c) * c));
+        if (h == 0.0) return;
+        bp[jj] = b[jj] + h;
+        bm[jj] = b[jj] - h;
+        double* col = J->data() + jj * static_cast<size_t>(n);
+        for (int64_t i = 0; i < n; ++i) col[i] = (resid(bp, i) - resid(bm, i)) / (2.0 * h);
+    }, threads_for_work(static_cast<int64_t>(k) * n));
+}
+
+// nl's criterion for the maximizer: the value -sum w r^2, the gradient
+// -sum w r J and A = sum w J J' (Gauss-Newton: the curvature without the
+// residuals' second derivatives). r is the unweighted residual, w the
+// objective's weight (none: 1). A missing residual makes the value missing; a
+// missing derivative makes the point's value missing too (`deriv_missing`).
+class NlCriterion final : public MlObjective {
+public:
+    NlCriterion(const NlResidFn& resid, const double* w, int64_t n, int k, double c)
+        : resid_(resid), w_(w), n_(n), k_(k), c_(c), e_(static_cast<size_t>(n)) {}
+
+    double loglik(const std::vector<double>& b) override {
+        double s = 0.0;
+        for (int64_t i = 0; i < n_; ++i) {
+            const double r = resid_(b, i);
+            if (!std::isfinite(r)) return std::numeric_limits<double>::quiet_NaN();
+            s += w_ ? r * w_[i] * r : r * r;
+        }
+        return -s;
+    }
+
+    double evaluate(const std::vector<double>& b, std::vector<double>& g, std::vector<double>& A) override {
+        const size_t k = static_cast<size_t>(k_), n = static_cast<size_t>(n_);
+        g.assign(k, 0.0);
+        A.assign(k * k, 0.0);
+        double s = 0.0;
+        for (int64_t i = 0; i < n_; ++i) {
+            const double r = resid_(b, i);
+            e_[static_cast<size_t>(i)] = r;
+            s += w_ ? r * w_[i] * r : r * r;
+        }
+        if (!std::isfinite(s)) return std::numeric_limits<double>::quiet_NaN();
+        nl_jacobian_stata(resid_, b, n_, k_, c_, &J_);
+        for (size_t a = 0; a < k; ++a) {
+            const double* ja = J_.data() + a * n;
+            double ga = 0.0;
+            for (size_t i = 0; i < n; ++i) ga += w_ ? e_[i] * w_[i] * ja[i] : e_[i] * ja[i];
+            g[a] = -ga;
+            for (size_t c = a; c < k; ++c) {
+                const double* jc = J_.data() + c * n;
+                double acc = 0.0;
+                for (size_t i = 0; i < n; ++i) acc += w_ ? ja[i] * w_[i] * jc[i] : ja[i] * jc[i];
+                A[a * k + c] = A[c * k + a] = acc;
+            }
+        }
+        for (size_t q = 0; q < k * k; ++q)
+            if (!std::isfinite(A[q])) deriv_missing = true;
+        for (size_t a = 0; a < k; ++a)
+            if (!std::isfinite(g[a])) deriv_missing = true;
+        if (deriv_missing) return std::numeric_limits<double>::quiet_NaN();
+        return -s;
+    }
+
+    bool deriv_missing = false;
+
+private:
+    const NlResidFn& resid_;
+    const double* w_;
+    int64_t n_;
+    int k_;
+    double c_;
+    std::vector<double> e_, J_;
+};
+
+// The polishing stage's residuals and derivative at b. With `grad` (the model's
+// EXACT derivative, NlFitOptions::resid_grad) one pass over the rows gives each
+// residual, its k partials and the size of the terms it is the difference of.
+// Without it (an expression with no exact derivative: float() of a parameter), central
+// differences on the step h_j = 1e-3 fdScale_j (fdScale: the standard errors at
+// Stata's stopping point), shrunk tenfold, at most 8 times, while a column is
+// not finite; `mag` is then |e_i|. `finite`: every residual and partial is.
+struct NlPolishEval {
+    std::vector<double> e, J, mag;  // J column-major, n x k
+    bool finite = true;
+};
+
+void nl_polish_eval(const NlResidFn& resid, const NlResidGradFn& grad, const std::vector<double>& b,
+                    int64_t n, int k, const std::vector<double>& fdScale, NlPolishEval* out) {
+    const size_t nn = static_cast<size_t>(n), kk = static_cast<size_t>(k);
+    out->e.assign(nn, 0.0);
+    out->J.assign(nn * kk, 0.0);
+    out->mag.assign(nn, 0.0);
+    if (grad) {
+        constexpr int64_t kChunk = 2048;
+        const int64_t chunks = (n + kChunk - 1) / kChunk;
+        parallel_for(chunks, [&](int64_t c) {
+            std::vector<double> row(kk);
+            const int64_t lo = c * kChunk, hi = std::min(n, lo + kChunk);
+            for (int64_t i = lo; i < hi; ++i) {
+                double m = 0.0;
+                const size_t ii = static_cast<size_t>(i);
+                out->e[ii] = grad(b, i, row.data(), &m);
+                out->mag[ii] = std::fabs(m);
+                for (size_t j = 0; j < kk; ++j) out->J[j * nn + ii] = row[j];
+            }
+        }, threads_for_work(static_cast<int64_t>(k + 1) * n));
+    } else {
+        for (int64_t i = 0; i < n; ++i) {
+            out->e[static_cast<size_t>(i)] = resid(b, i);
+            out->mag[static_cast<size_t>(i)] = std::fabs(out->e[static_cast<size_t>(i)]);
+        }
+        parallel_for(k, [&](int64_t jj_) {
+            const size_t jj = static_cast<size_t>(jj_);
+            std::vector<double> bp = b, bm = b;
+            double* col = out->J.data() + jj * nn;
+            double h = 1e-3 * fdScale[jj];
+            for (int tries = 0; tries <= 8; ++tries, h *= 0.1) {
+                bp[jj] = b[jj] + h;
+                bm[jj] = b[jj] - h;
+                const double step = bp[jj] - bm[jj];
+                bool ok = step > 0.0;
+                for (int64_t i = 0; ok && i < n; ++i) {
+                    col[i] = (resid(bp, i) - resid(bm, i)) / step;
+                    ok = std::isfinite(col[i]);
+                }
+                if (ok) return;
+            }
+            col[0] = std::numeric_limits<double>::quiet_NaN();
+        }, threads_for_work(static_cast<int64_t>(k) * n));
+    }
+    out->finite = true;
+    for (double v : out->e) out->finite = out->finite && std::isfinite(v);
+    for (double v : out->J) out->finite = out->finite && std::isfinite(v);
+}
+
+// The generalized inverse the optimizer takes of the symmetric k x k A (logit.h
+// invsym_generalized: a dropped column gives a zero row and column) and the
+// number of columns it keeps, the rank.
+int nl_ginv(const std::vector<double>& A, int k, std::vector<double>* out) {
+    const size_t K = static_cast<size_t>(k);
+    if (!invsym_generalized(A, K, *out)) out->assign(K * K, 0.0);
+    const std::vector<char> kept = invsym_kept_columns(A, K);
+    return static_cast<int>(std::count(kept.begin(), kept.end(), 1));
+}
+
+// The residual SS of `resid` at b as a compensated (Neumaier) sum.
+double nl_rss(const NlResidFn& resid, int64_t n, const std::vector<double>& b) {
+    double s = 0.0, carry = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        const double e = resid(b, i), x = e * e, t = s + x;
+        carry += std::fabs(s) >= std::fabs(x) ? (s - t) + x : (x - t) + s;
+        s = t;
+    }
+    return s + carry;
+}
+
+// Stage 2 of nl_fit_stata (NlFitOptions::polish, user ruling R2), a damped
+// Gauss-Newton run from the iterate Stata's rule accepted, judged by the
+// solution rather than by the residual SS:
+//  - at each point b, on the exact derivative J of the sqrt(w)-scaled residual e
+//    (nl_polish_eval), the full Gauss-Newton step d = -(J'J)^- J'e. Its size
+//    s(b) = max_j |d_j| / (|b_j| + se_j), se_j = sqrt((J'J)^-_jj SS/(n-k)) the
+//    Gauss-Newton standard error at b, is the distance to the least-squares
+//    minimum (zero exactly there) relative to the parameter's own size or, when
+//    that is smaller, its statistical scale. A perfect fit (SS = 0, se = 0) falls
+//    back to |b_j|, and to the absolute |d_j| where b_j is 0 too; a parameter the
+//    inverse dropped has d_j = 0. Any non-finite residual, partial, step or ratio
+//    makes s(b) infinite: such a point is never accepted and never "resolved";
+//  - the residual SS is a compensated sum; its evaluation noise is taken as
+//    N(b) = 4 DBL_EPSILON sum_i |e_i| m_i + 4 n DBL_EPSILON SS (m_i: the size of
+//    the terms e_i is the difference of), which near the minimum of a high-R^2
+//    fit is far above the true gain of a step;
+//  - a trial b + lambda d (lambda = 1, 1/2, ... at most kMaxHalve halvings) is
+//    taken when its SS is not above the current one by more than the larger of
+//    the two points' N (the guard against real increases) and either its own s
+//    is smaller (the solution contracts) or its SS is lower by more than that
+//    noise (real progress far from the minimum); none found ends the run;
+//  - the run ends when s falls to 1e-15, when s has not reached a new low in 10
+//    steps (it then only wanders on rounding), or after 200 steps;
+//  - the answer is the point with the smallest s seen (out->s; infinite when no
+//    point had a finite one);
+//  - s bounds the Gauss-Newton step, not the distance to the minimum: where the
+//    residuals' curvature cancels most of J'J (large-residual fits) Gauss-Newton
+//    contracts only linearly, s_new = rho s_old, and the distance is about
+//    s/(1 - rho). So each accepted step records its ratio s_new / s_old along the
+//    path; rho (out->rho) is the largest of the last three ratios on the path to
+//    the answer (0 when it is the start). A step taken for SS progress with
+//    s_new >= s_old records a ratio >= 1, which leaves the run unresolved unless
+//    three later contractions follow. out->est = s / max(1 - rho, kRhoFloor) (0
+//    for s = 0) is the linear-convergence extrapolation of the distance -- an
+//    estimate built on the Gauss-Newton step, not a bound on the true distance in
+//    general. kRhoFloor = 1e-4 (coordinator ruling 2026-12-01, round 5, amended):
+//    contraction factors beyond 1 - 1e-4 cannot be told from rounding by this
+//    estimate -- at the floor of an exact-derivative run the ratios are
+//    1 - 1e-16 noise -- so the estimate is trusted down to 1 - rho = 1e-4 and no
+//    further: the test on s tightens from 1e-7 (rho = 0) to 1e-11 (rho at or
+//    beyond 1 - 1e-4). A model whose s floor lies between 1e-11 and 1e-7 with a
+//    noisy ratio therefore gets the note, which is true of it;
+//  - no accepted step on the path to the answer (round 6, coordinator ruling
+//    2026-12-01): the contraction is unknown, not zero. On the exact-derivative
+//    path, with s above kDone, est = s / kRhoFloor (resolved only for s <= 1e-11):
+//    where one step's contraction 1 - mu is below what s can resolve no trial is
+//    accepted, and rho = 0 would judge the point on raw s;
+//  - the finite-difference fallback (float() of a parameter in the expression):
+//    est = s / (1 - rho) when 1 - rho >= kFdRhoMin = 1e-3, else s (such a model's
+//    SS is piecewise constant in the rounded parameter: at its s floor, 1e-9 to
+//    1e-8 in review4 fn.do's float model, the ratios are noise near 1), and
+//    no-step runs are judged on s (a fit sitting at that floor accepts no step).
+//    This leaves open: a float()-of-a-parameter model whose contraction is slower
+//    than 1 - 1e-3, or which takes no step, is judged on s alone; and s measures
+//    the distance to the point where the differenced J is orthogonal to e, which
+//    in a large-residual fit is not the minimum (on a smooth model with mu = .05
+//    through this path: 1.4e-6 off with s = 1e-10, no note);
+//  - out->perfect: the answer's whole SS is within its evaluation noise
+//    (SS <= N, both finite), a fit perfect to rounding.
+// The caller judges perfect, and est on the finite-difference fallback (coordinator
+// rulings 2026-12-01, rounds 5-6); on the exact-derivative path est is reported
+// and the Hessian certificate decides (nl_newton, round 7).
+constexpr double kRhoFloor = 1e-4;  // the smallest 1 - rho the distance estimate trusts (above)
+constexpr double kFdRhoMin = 1e-3;  // the fallback path's smallest informative 1 - rho (above)
+struct NlPolishOut {
+    double s = std::numeric_limits<double>::infinity();
+    double rho = 0.0;
+    double est = std::numeric_limits<double>::infinity();
+    bool perfect = false;
+    int steps = 0;      // steps accepted in the whole run
+    int pathSteps = 0;  // steps accepted on the path to the answer
+};
+std::vector<double> nl_polish(const NlResidFn& resid, const NlResidGradFn& grad, int64_t n, int k,
+                              std::vector<double> b, const std::vector<double>& fdScale, NlPolishOut* out) {
+    constexpr int kMaxPolish = 200;
+    constexpr int kPatience = 10;
+    constexpr double kDone = 1e-15;
+    constexpr double kEps = std::numeric_limits<double>::epsilon();
+    const double inf = std::numeric_limits<double>::infinity();
+    const double dof = static_cast<double>(n > k ? n - k : 1);
+    struct Point {
+        std::vector<double> b, d;
+        double f = std::numeric_limits<double>::quiet_NaN(), noise = 0.0, s = std::numeric_limits<double>::infinity();
+        std::vector<double> ratios;  // s_new / s_old of the last (at most 3) accepted steps leading here
+        int path = 0;                // accepted steps leading here
+    };
+    int steps = 0;
+    NlPolishEval ev;
+    std::vector<double> A, g, Ainv;
+    auto point_at = [&](const std::vector<double>& bb) {
+        Point p;
+        p.b = bb;
+        p.d.assign(static_cast<size_t>(k), 0.0);
+        nl_polish_eval(resid, grad, bb, n, k, fdScale, &ev);
+        double sum = 0.0, carry = 0.0, noise = 0.0;  // Neumaier's compensated sum
+        for (int64_t i = 0; i < n; ++i) {
+            const double ei = ev.e[static_cast<size_t>(i)], x = ei * ei, t = sum + x;
+            carry += std::fabs(sum) >= std::fabs(x) ? (sum - t) + x : (x - t) + sum;
+            sum = t;
+            noise += std::fabs(ei) * ev.mag[static_cast<size_t>(i)];
+        }
+        p.f = sum + carry;
+        p.noise = 4.0 * kEps * noise + 4.0 * static_cast<double>(n) * kEps * std::fabs(p.f);
+        if (!ev.finite || !std::isfinite(p.f) || !std::isfinite(p.noise)) return p;
+        A.assign(static_cast<size_t>(k) * k, 0.0);
+        la::xtx(ev.J.data(), n, k, A.data());
+        g.assign(static_cast<size_t>(k), 0.0);
+        la::xtv(ev.J.data(), n, k, ev.e.data(), g.data());
+        nl_ginv(A, k, &Ainv);
+        const double sigma2 = p.f / dof;
+        double s = 0.0;
+        for (int i = 0; i < k; ++i) {
+            double acc = 0;
+            for (int j = 0; j < k; ++j) acc -= Ainv[static_cast<size_t>(j) * k + i] * g[static_cast<size_t>(j)];
+            p.d[static_cast<size_t>(i)] = acc;
+            if (acc == 0.0) continue;
+            const double se = std::sqrt(std::max(0.0, Ainv[static_cast<size_t>(i) * k + i]) * sigma2);
+            const double scale = std::fabs(bb[static_cast<size_t>(i)]) + se;
+            const double q = std::fabs(acc) / (scale > 0.0 ? scale : 1.0);
+            if (!(q <= s)) s = q;  // NaN-safe: a NaN q makes s NaN
+        }
+        p.s = std::isfinite(s) ? s : inf;
+        return p;
+    };
+    Point cur = point_at(b), best = cur;
+    int sinceBest = 0;
+    for (int it = 0; it < kMaxPolish; ++it) {
+        if (it > 0) {
+            if (cur.s < best.s) {
+                best = cur;
+                sinceBest = 0;
+            } else if (++sinceBest >= kPatience) {
+                break;
+            }
+        }
+        if (!(cur.s > kDone) || !std::isfinite(cur.s)) break;
+        double lambda = 1.0;
+        bool taken = false;
+        std::vector<double> bt(static_cast<size_t>(k));
+        for (int h = 0; h <= kMaxHalve && !taken; ++h, lambda *= 0.5) {
+            for (int j = 0; j < k; ++j)
+                bt[static_cast<size_t>(j)] = cur.b[static_cast<size_t>(j)] + lambda * cur.d[static_cast<size_t>(j)];
+            Point t = point_at(bt);
+            const double allow = std::max(cur.noise, t.noise);
+            if (std::isfinite(t.f) && std::isfinite(t.s) && t.f <= cur.f + allow &&
+                (t.s < cur.s || t.f < cur.f - allow)) {
+                t.ratios = cur.ratios;
+                t.ratios.push_back(cur.s > 0.0 ? t.s / cur.s : (t.s > 0.0 ? inf : 0.0));
+                if (t.ratios.size() > 3) t.ratios.erase(t.ratios.begin());
+                t.path = cur.path + 1;
+                ++steps;
+                cur = std::move(t);
+                taken = true;
+            }
+        }
+        if (!taken) break;
+    }
+    if (cur.s < best.s) best = cur;
+    out->s = best.s;
+    out->rho = 0.0;
+    for (double q : best.ratios)
+        if (!(q <= out->rho)) out->rho = q;  // NaN-safe
+    out->steps = steps;
+    out->pathSteps = best.path;
+    if (!grad)  // the finite-difference fallback (see above)
+        out->est = 1.0 - out->rho >= kFdRhoMin ? best.s / (1.0 - out->rho) : best.s;
+    else if (best.s == 0.0)
+        out->est = 0.0;
+    else if (best.path == 0 && best.s > kDone)  // no step: the contraction is unknown
+        out->est = best.s / kRhoFloor;
+    else
+        out->est = best.s / std::max(1.0 - out->rho, kRhoFloor);
+    if (!std::isfinite(out->est)) out->est = inf;
+    out->perfect = std::isfinite(best.f) && std::isfinite(best.noise) && best.f <= best.noise;
+    return best.b;
+}
+
+// Stage 2's Hessian certificate and Newton phase (user ruling 2026-12-01, "넣어";
+// coordinator rulings, round 7, rule F; exact-derivative path only). The
+// Gauss-Newton polish's answer is certified only by the true Hessian there: its
+// step size s is about zero at ANY stationary point (a saddle included) and its
+// contraction estimate misses a slow direction whose gradient is near zero
+// (review4 r5/flat5.do, mu 1e-7 started 1e-6 off: both resolved 1e-6 off under
+// the Gauss-Newton estimate alone). So:
+//  - at each point b, with e the sqrt(w)-scaled residual and J = de/db exact
+//    (nl_polish_eval), the gradient of SS/2 is g = J'e and its Hessian is
+//    H = J'J + sum_i e_i d2e_i/db db' (= J'J - sum_i e_i d2f_i/db db', e = y - f).
+//    The second term is a difference of the exact Jacobian along each kept
+//    parameter, column j = sum_i e_i (J_i(b + h_j) - J_i(b - h_j)) / (b_j+ - b_j-),
+//    symmetrized:
+//      - at the Gauss-Newton answer (the certificate, run on every fit of this
+//        path, so its cost counts): FORWARD, J_i(b - h_j) replaced by J_i(b), k
+//        extra Jacobian passes, h_j = sqrt(DBL_EPSILON) (abs(b_j) + se_j): its
+//        truncation (h times the second derivative of J) and rounding
+//        (DBL_EPSILON abs(J) / h) are each ~sqrt(DBL_EPSILON) ~ 1.5e-8 of the
+//        term's size on the parameter's scale abs(b_j) + se_j;
+//      - at the Newton phase's points: CENTRAL, 2k extra passes, h_j =
+//        cbrt(DBL_EPSILON) (abs(b_j) + se_j), truncation (h^2 times the third
+//        derivative) and rounding each ~DBL_EPSILON^(2/3) ~ 4e-11 -- the phase
+//        runs only where the certificate failed, on the slow fits whose Newton
+//        steps need the accuracy;
+//    the Newton step then carries a relative error of about that accuracy / mu
+//    (mu: the smallest eigenvalue of (J'J)^-1 H): 0.15 (forward) or 4e-4
+//    (central) at mu = 1e-7;
+//  - certified at the Gauss-Newton answer (H positive definite undamped, its
+//    scaled Newton step sN <= kPolishResolved): no phase, the answer stands.
+//    Otherwise the Newton phase runs from there:
+//  - the columns the Gauss-Newton generalized inverse of J'J drops stay fixed
+//    (their step is 0); on the kept ones d = -H^-1 g when H factors (Cholesky:
+//    positive definite), else Levenberg-Marquardt H + lambda diag(J'J) with lambda
+//    from kLmStart, times kLmGrow, up to kLmMax; none factors: no direction. The
+//    scaled Newton step sN = max_j abs(d_j) / (abs(b_j) + se_j) (se_j as in s);
+//    with H positive definite UNDAMPED it is the distance to the minimum, to H's
+//    accuracy;
+//  - a trial b + lambda d (lambda = 1, 1/2, ... kMaxHalve halvings) is taken as in
+//    the Gauss-Newton polish: its SS not above the current one by more than the
+//    larger noise N, and either its SS lower by more than N or its sN smaller;
+//  - the run ends at an undamped sN <= 1e-15, when sN has made no new low among
+//    the undamped points in kNewtonPatience steps (counted once an undamped
+//    point was reached: damped steps toward one are bounded by the cap only),
+//    when no step is taken, or after kNewtonMaxSteps steps;
+//  - the answer is the undamped (positive definite) point with the smallest sN
+//    (out->sN, out->pd); without one, the starting point (out->pd false).
+//    out->perfect: the answer's whole SS is within its noise.
+// The caller resolves the fit iff out->pd and out->sN <= kPolishResolved (the
+// same certificate, at the answer), or out->perfect.
+constexpr double kLmStart = 1e-6;    // the first Levenberg-Marquardt lambda (share of diag(J'J))
+constexpr double kLmGrow = 10.0;     // its growth while H + lambda diag(J'J) does not factor
+constexpr double kLmMax = 1e6;       // its cap: beyond it, no direction
+constexpr int kNewtonMaxSteps = 20;  // the Newton phase's step cap
+constexpr int kNewtonPatience = 3;   // steps without a new low of the undamped sN
+struct NlNewtonOut {
+    int steps = 0;  // steps accepted
+    double sN = std::numeric_limits<double>::infinity();
+    bool pd = false;
+    bool perfect = false;
+};
+std::vector<double> nl_newton(const NlResidFn& resid, const NlResidGradFn& grad, int64_t n, int k,
+                              const std::vector<double>& b0, NlNewtonOut* out) {
+    constexpr double kDone = 1e-15;
+    constexpr double kEps = std::numeric_limits<double>::epsilon();
+    const double inf = std::numeric_limits<double>::infinity();
+    const double dof = static_cast<double>(n > k ? n - k : 1);
+    const size_t K = static_cast<size_t>(k), nn = static_cast<size_t>(n);
+    const std::vector<double> noScale(K, 0.0);  // nl_polish_eval's fdScale: unused with grad
+    struct Point {
+        std::vector<double> b, e, J, A, g, se, d;
+        std::vector<char> kept;
+        double f = std::numeric_limits<double>::quiet_NaN(), noise = 0.0;
+        double sN = std::numeric_limits<double>::infinity();
+        bool finite = false, full = false, pd = false;
+    };
+    NlPolishEval ev;
+    // e, J, SS, N, J'J, J'e, the kept columns and se at bb (no Hessian yet)
+    auto base_at = [&](const std::vector<double>& bb) {
+        Point p;
+        p.b = bb;
+        nl_polish_eval(resid, grad, bb, n, k, noScale, &ev);
+        double sum = 0.0, carry = 0.0, noise = 0.0;
+        for (size_t i = 0; i < nn; ++i) {
+            const double ei = ev.e[i], x = ei * ei, t = sum + x;
+            carry += std::fabs(sum) >= std::fabs(x) ? (sum - t) + x : (x - t) + sum;
+            sum = t;
+            noise += std::fabs(ei) * ev.mag[i];
+        }
+        p.f = sum + carry;
+        p.noise = 4.0 * kEps * noise + 4.0 * static_cast<double>(n) * kEps * std::fabs(p.f);
+        p.finite = ev.finite && std::isfinite(p.f) && std::isfinite(p.noise);
+        if (!p.finite) return p;
+        p.e = ev.e;
+        p.J = ev.J;
+        p.A.assign(K * K, 0.0);
+        la::xtx(p.J.data(), n, k, p.A.data());
+        p.g.assign(K, 0.0);
+        la::xtv(p.J.data(), n, k, p.e.data(), p.g.data());
+        std::vector<double> Ainv;
+        nl_ginv(p.A, k, &Ainv);
+        p.kept = invsym_kept_columns(p.A, K);
+        p.se.assign(K, 0.0);
+        for (size_t j = 0; j < K; ++j)
+            p.se[j] = std::sqrt(std::max(0.0, Ainv[j * K + j]) * p.f / dof);
+        return p;
+    };
+    // the Hessian (central or forward differences, above), the Newton (or damped)
+    // direction and sN at a base point
+    std::vector<double> Jp, Jm;
+    auto complete = [&](Point* p, bool central) {
+        p->full = true;
+        p->d.assign(K, 0.0);
+        p->sN = inf;
+        p->pd = false;
+        if (!p->finite) return;
+        std::vector<size_t> ix;
+        for (size_t j = 0; j < K; ++j)
+            if (p->kept[j]) ix.push_back(j);
+        const size_t m = ix.size();
+        if (m == 0) return;
+        std::vector<double> S(K * K, 0.0), col(K);
+        const double c = central ? std::cbrt(kEps) : std::sqrt(kEps);
+        for (size_t j : ix) {
+            const double h = c * (std::fabs(p->b[j]) + p->se[j]);
+            std::vector<double> bp = p->b, bm = p->b;
+            bp[j] += h > 0.0 ? h : c;
+            if (central) bm[j] -= h > 0.0 ? h : c;
+            const double step = bp[j] - bm[j];
+            nl_polish_eval(resid, grad, bp, n, k, noScale, &ev);
+            if (!ev.finite || !(step > 0.0)) return;
+            Jp = ev.J;
+            if (!central) {
+                Jm = p->J;
+            } else {
+                nl_polish_eval(resid, grad, bm, n, k, noScale, &ev);
+                if (!ev.finite) return;
+                Jm = ev.J;
+            }
+            for (size_t q = 0; q < Jp.size(); ++q) Jp[q] -= Jm[q];
+            la::xtv(Jp.data(), n, k, p->e.data(), col.data());
+            for (size_t l = 0; l < K; ++l) S[j * K + l] = col[l] / step;  // S(l, j), column-major
+        }
+        // H on the kept columns, col-major m x m
+        std::vector<double> H(m * m), Ad(m), gk(m);
+        for (size_t a = 0; a < m; ++a) {
+            gk[a] = p->g[ix[a]];
+            Ad[a] = p->A[ix[a] * K + ix[a]];
+            for (size_t c = 0; c < m; ++c)
+                H[c * m + a] = p->A[ix[c] * K + ix[a]] + 0.5 * (S[ix[a] * K + ix[c]] + S[ix[c] * K + ix[a]]);
+        }
+        if (!all_finite(H) || !all_finite(gk)) return;
+        std::vector<double> dk(m), Hinv;
+        bool ok = false;
+        if (la::spd_inverse((Hinv = H).data(), static_cast<int>(m)) == 0) {
+            ok = p->pd = true;
+        } else {
+            for (double lambda = kLmStart; lambda <= kLmMax && !ok; lambda *= kLmGrow) {
+                Hinv = H;
+                for (size_t a = 0; a < m; ++a) Hinv[a * m + a] += lambda * (Ad[a] > 0.0 ? Ad[a] : 1.0);
+                ok = la::spd_inverse(Hinv.data(), static_cast<int>(m)) == 0;
+            }
+        }
+        if (!ok) return;
+        la::matvec(Hinv.data(), static_cast<int>(m), gk.data(), dk.data());
+        double s = 0.0;
+        for (size_t a = 0; a < m; ++a) {
+            const size_t j = ix[a];
+            p->d[j] = -dk[a];
+            if (p->d[j] == 0.0) continue;
+            const double scale = std::fabs(p->b[j]) + p->se[j];
+            const double qv = std::fabs(p->d[j]) / (scale > 0.0 ? scale : 1.0);
+            if (!(qv <= s)) s = qv;  // NaN-safe
+        }
+        p->sN = std::isfinite(s) ? s : inf;
+        if (!std::isfinite(s)) p->pd = false;
+    };
+    // the certificate at the Gauss-Newton answer (forward differences)
+    Point cur = base_at(b0);
+    complete(&cur, false);
+    const double f0 = cur.f, n0 = cur.noise;
+    const bool finite0 = cur.finite;
+    Point best;  // the undamped point with the smallest sN
+    if (cur.pd) best = cur;
+    int steps = 0, since = 0;
+    // certified there: no phase
+    const bool certified = cur.pd && cur.sN <= NlFitOptions::kPolishResolved;
+    for (int it = 0; it < kNewtonMaxSteps && !certified; ++it) {
+        if (cur.pd && !(cur.sN > kDone)) break;
+        if (!std::isfinite(cur.sN)) break;
+        bool taken = false;
+        double lambda = 1.0;
+        std::vector<double> bt(K);
+        for (int h = 0; h <= kMaxHalve && !taken; ++h, lambda *= 0.5) {
+            for (size_t j = 0; j < K; ++j) bt[j] = cur.b[j] + lambda * cur.d[j];
+            Point t = base_at(bt);
+            if (!t.finite) continue;
+            const double allow = std::max(cur.noise, t.noise);
+            if (!(t.f <= cur.f + allow)) continue;
+            complete(&t, true);
+            if (t.f < cur.f - allow || t.sN < cur.sN) {
+                cur = std::move(t);
+                taken = true;
+            }
+        }
+        if (!taken) break;
+        ++steps;
+        if (cur.pd && (!best.pd || cur.sN < best.sN)) {
+            best = cur;
+            since = 0;
+        } else if (best.pd && ++since >= kNewtonPatience) {  // damped steps toward a first
+            break;                                           // positive definite point: the cap only
+        }
+    }
+    out->steps = steps;
+    out->pd = best.pd;
+    out->sN = best.pd ? best.sN : inf;
+    out->perfect = best.pd ? best.f <= best.noise : finite0 && f0 <= n0;
+    return best.pd ? best.b : b0;
+}
+
+// The residual SS of `resid` at b (a compensated sum) and its evaluation noise
+// N, as nl_polish measures them (its point_at); the terms' sizes m_i from `grad`
+// when there is one (its residual is not used), else |e_i|.
+void nl_ss_noise(const NlResidFn& resid, const NlResidGradFn& grad, const std::vector<double>& b, int64_t n,
+                 int k, double* ss, double* noise) {
+    constexpr double kEps = std::numeric_limits<double>::epsilon();
+    std::vector<double> row(static_cast<size_t>(k));
+    double sum = 0.0, carry = 0.0, mag = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        double m = 0.0;
+        const double e = resid(b, i);
+        if (grad)
+            (void)grad(b, i, row.data(), &m);
+        else
+            m = std::fabs(e);
+        const double x = e * e, t = sum + x;
+        carry += std::fabs(sum) >= std::fabs(x) ? (sum - t) + x : (x - t) + sum;
+        sum = t;
+        mag += std::fabs(e) * std::fabs(m);
+    }
+    *ss = sum + carry;
+    *noise = 4.0 * kEps * mag + 4.0 * static_cast<double>(n) * kEps * std::fabs(*ss);
+}
+
+}  // namespace
+
+bool nl_post_polished(double ssPolished, double noisePolished, double ssStata, double noiseStata) {
+    return ssPolished <= ssStata + std::max(noisePolished, noiseStata);  // NaN anywhere: Stata's
+}
+
+NlResult nl_fit_stata(const NlResidFn& resid_in, const double* y, int64_t n,
+                      const std::vector<double>& b0, const std::vector<std::string>& names,
+                      const NlFitOptions& opt) {
+    using WT = NlFitOptions::WType;
+    NlResult r;
+    r.names = names;
+    r.n = n;
+    r.k = static_cast<int>(b0.size());
+    const int k = r.k;
+    if (k == 0) { r.err = "nl: the model has no parameters"; return r; }
+    const double* w = opt.w;
+    std::vector<double> sw;
+    if (w) {
+        sw.resize(static_cast<size_t>(n));
+        for (int64_t i = 0; i < n; ++i) sw[static_cast<size_t>(i)] = std::sqrt(w[i]);
+    }
+    const NlResidFn resid = w ? NlResidFn([&](const std::vector<double>& bb, int64_t i) {
+                                    return sw[static_cast<size_t>(i)] * resid_in(bb, i);
+                                })
+                              : resid_in;
+
+    // ---- stage 1: Stata's iteration -------------------------------------------
+    // Gauss-Newton directions in the general optimizer's step shell (logit.h
+    // ml_newton_path): a step that lowers the residual SS is run on by 1/8, 1/4,
+    // 1/2, ... of itself while that lowers it further; a step that raises it is
+    // halved up to 60 times and, failing that, not taken; a point whose inverse
+    // drops a column that A itself does not have as zero takes the loaded-diagonal
+    // step; the rule (ptol or vtol) and nrtol stops it. e(ic) counts its steps.
+    NlCriterion crit(resid_in, w, n, k, opt.epsilon);
+    if (!std::isfinite(crit.loglik(b0))) {
+        r.err = "initial values not feasible";
+        r.err_rc = 1400;
+        return r;
+    }
+    MlMaxOptions mo;
+    mo.tol = opt.tolerance;
+    mo.ltol = opt.ltolerance;
+    mo.nrtol = opt.nrtolerance;
+    mo.ignore_nrtol = opt.ignore_nrtol;
+    mo.maxiter = opt.maxiter;
+    mo.step_forward = true;
+    mo.stata_invsym = true;
+    const MlPath path = ml_newton_path(crit, b0, mo);
+    if (crit.deriv_missing || path.failed) {
+        r.err = "could not calculate numerical derivatives -- discontinuous region with missing values "
+                "encountered";
+        r.err_rc = 430;
+        return r;
+    }
+    for (const double v : path.ilog) r.iters.push_back({-v, false, false});
+    r.converged = path.converged;
+    r.ic = path.ic;
+
+    // ---- stage 2 (NlFitOptions::polish): to the least-squares minimum ------------
+    std::vector<double> b = path.b;
+    if (opt.polish && r.converged) {
+        // the exact derivative of the sqrt(w)-scaled residual
+        NlResidGradFn grad;
+        if (opt.resid_grad) {
+            if (w)
+                grad = [&](const std::vector<double>& bb, int64_t i, double* gr, double* mag) {
+                    const double s = sw[static_cast<size_t>(i)];
+                    const double ri = opt.resid_grad(bb, i, gr, mag);
+                    for (int j = 0; j < k; ++j) gr[j] *= s;
+                    *mag *= s;
+                    return s * ri;
+                };
+            else
+                grad = opt.resid_grad;
+        }
+        // without it: the finite difference's scale, the standard errors at
+        // Stata's stopping point on Stata's step (Stata's own step where 0)
+        std::vector<double> fdScale(static_cast<size_t>(k), 0.0);
+        if (!grad) {
+            std::vector<double> J0, A0(static_cast<size_t>(k) * k, 0.0), Ai0;
+            nl_jacobian_stata(resid, b, n, k, opt.epsilon, &J0);
+            la::xtx(J0.data(), n, k, A0.data());
+            nl_ginv(A0, k, &Ai0);
+            const double s2 = nl_rss(resid, n, b) / static_cast<double>(n > k ? n - k : 1);
+            for (int j = 0; j < k; ++j) {
+                const double se = std::sqrt(std::max(0.0, Ai0[static_cast<size_t>(j) * k + j]) * s2);
+                fdScale[static_cast<size_t>(j)] =
+                    se > 0.0 && std::isfinite(se) ? se : opt.epsilon * (std::fabs(b[static_cast<size_t>(j)]) + opt.epsilon);
+            }
+        }
+        NlPolishOut po;
+        b = nl_polish(resid, grad, n, k, std::move(b), fdScale, &po);
+        r.polish_size = po.est;
+        r.polish_s = po.s;
+        r.polish_rho = po.rho;
+        r.polish_steps = po.steps;
+        r.polish_path_steps = po.pathSteps;
+        // Resolution (coordinator rulings 2026-12-01 / 02, rounds 5-7). A fit whose
+        // whole residual SS is within its evaluation noise (perfect to rounding,
+        // whose s has no meaning: se = 0) is resolved. Otherwise, on the
+        // exact-derivative path, the Hessian certificate decides (nl_newton, rule
+        // F): resolved iff, at the Gauss-Newton answer or else at the Newton
+        // phase's answer, the Hessian is positive definite undamped with a scaled
+        // Newton step at most kPolishResolved (ten times finer than Stata's own
+        // ptol 1e-6), or that answer's whole SS is within its noise. On the
+        // finite-difference fallback (no exact derivative, no Hessian) the
+        // distance estimate est decides (nl_polish, round 6). Unresolved --
+        // e(converged) / e(ic) stay Stata's (Stata ends this fit rc 0, coordinator
+        // ruling 2026-11-27); the posted point is the polish's best unless its
+        // residual SS is above that of Stata's stopping point by more than the
+        // larger noise (nl_post_polished), which is then posted itself; the caller
+        // attaches a note.
+        bool resolved = po.est <= NlFitOptions::kPolishResolved || po.perfect;
+        if (grad && !po.perfect) {
+            NlNewtonOut no;
+            b = nl_newton(resid, grad, n, k, b, &no);
+            r.newton_ran = true;
+            r.newton_steps = no.steps;
+            r.newton_s = no.sN;
+            r.newton_pd = no.pd;
+            resolved = (no.pd && no.sN <= NlFitOptions::kPolishResolved) || no.perfect;
+        }
+        if (!resolved) {
+            r.polish_unresolved = true;
+            double ssP = 0, nP = 0, ssS = 0, nS = 0;
+            nl_ss_noise(resid, grad, b, n, k, &ssP, &nP);
+            nl_ss_noise(resid, grad, path.b, n, k, &ssS, &nS);
+            if (!nl_post_polished(ssP, nP, ssS, nS)) b = path.b;
+        }
+    }
+
+    // ---- at the estimate ------------------------------------------------------
+    // The residuals, the Jacobian on Stata's step, the normal matrix and its
+    // inverse: what the covariance, the constant-term test and the scores read.
+    std::vector<double> J, A, Ainv, e(static_cast<size_t>(n));
+    nl_jacobian_stata(resid_in, b, n, k, opt.epsilon, &r.jac);
+    r.resid.assign(static_cast<size_t>(n), 0.0);
+    for (int64_t i = 0; i < n; ++i) r.resid[static_cast<size_t>(i)] = resid_in(b, i);
+    // e and J below carry sqrt(w) each, so that J'J = J'WJ.
+    J = r.jac;
+    double f = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const double s = w ? sw[static_cast<size_t>(i)] : 1.0;
+        const double ri = r.resid[static_cast<size_t>(i)];
+        e[static_cast<size_t>(i)] = s * ri;
+        f += w ? ri * w[i] * ri : ri * ri;
+        for (int j = 0; j < k; ++j) J[static_cast<size_t>(j) * static_cast<size_t>(n) + static_cast<size_t>(i)] *= s;
+    }
+    A.assign(static_cast<size_t>(k) * k, 0.0);
+    la::xtx(J.data(), n, k, A.data());
+    const int rankA = nl_ginv(A, k, &Ainv);
+    // g A^- g' at the estimate (g = J'We): the part of the residual SS the last
+    // Gauss-Newton step would still remove.
+    double gAg = 0;
+    // The residual the robust, cluster and hc VCEs read: that of the linear
+    // regression of the residual on the Jacobian, e - J A^- J'e (sqrt(w)-scaled
+    // like e). At the least-squares minimum it is e; at the iterate Stata's rule
+    // accepts it is not (bank f940e7c9 robust, 35dc503e cluster, 811cc8c8 hc3:
+    // with e itself V is 1.2-1.8e-7 off Stata's at Stata's own e(b), with this
+    // residual 4e-15).
+    std::vector<double> ereg = e;
+    {
+        std::vector<double> gv(static_cast<size_t>(k), 0.0), step(static_cast<size_t>(k), 0.0);
+        la::xtv(J.data(), n, k, e.data(), gv.data());
+        for (int a = 0; a < k; ++a)
+            for (int c = 0; c < k; ++c) {
+                gAg += gv[static_cast<size_t>(a)] * Ainv[static_cast<size_t>(c) * k + a] * gv[static_cast<size_t>(c)];
+                step[static_cast<size_t>(a)] += Ainv[static_cast<size_t>(c) * k + a] * gv[static_cast<size_t>(c)];
+            }
+        for (int64_t i = 0; i < n; ++i)
+            for (int j = 0; j < k; ++j)
+                ereg[static_cast<size_t>(i)] -=
+                    J[static_cast<size_t>(j) * static_cast<size_t>(n) + static_cast<size_t>(i)] * step[static_cast<size_t>(j)];
+    }
+    r.beta = b;
+    r.rss = f;
+    r.rank = rankA;
+    // N: the rows; the sum of fweights; the rounded sum of iweights.
+    double sumw = 0, sumw0 = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        sumw += w ? w[i] : 1.0;
+        sumw0 += opt.w0 ? opt.w0[i] : 1.0;
+    }
+    const bool freq = opt.wtype == WT::Fweight || opt.wtype == WT::Iweight;
+    const double N = opt.wtype == WT::Fweight ? sumw
+                   : opt.wtype == WT::Iweight ? std::round(sumw)
+                                              : static_cast<double>(n);
+    r.nobs = N;
+
+    // The constant term.
+    if (opt.noconstant) r.cons_param = -1;
+    else if (opt.hasconstant >= 0) r.cons_param = opt.hasconstant;
+    else if (opt.lf_cons >= 0) r.cons_param = opt.lf_cons;
+    else {
+        const double nEff = freq ? sumw0 : static_cast<double>(n);
+        double best = std::numeric_limits<double>::max();
+        for (int j = 0; j < k; ++j) {
+            const double* col = r.jac.data() + static_cast<size_t>(j) * static_cast<size_t>(n);
+            double m = 0;
+            for (int64_t i = 0; i < n; ++i) m += (opt.w0 ? opt.w0[i] : 1.0) * col[i];
+            m /= sumw0;
+            double ss = 0;
+            for (int64_t i = 0; i < n; ++i) {
+                const double dv = col[i] - m;
+                ss += (opt.w0 ? opt.w0[i] : 1.0) * dv * dv;
+            }
+            const double sd = nEff > 1 ? std::sqrt(ss / sumw0 * nEff / (nEff - 1.0)) : 0.0;
+            if (sd < opt.tolerance * (std::fabs(m) + 1e-3) && sd < best) {
+                best = sd;
+                r.cons_param = j;
+            }
+        }
+    }
+    const bool cons = r.cons_param >= 0;
+
+    // Total sum of squares, as nl.ado's summarize sees the dependent variable.
+    if (!cons) {
+        r.tss = 0;
+        for (int64_t i = 0; i < n; ++i) r.tss += (opt.w0 ? opt.w0[i] : 1.0) * y[i] * y[i];
+        r.df_t = N;
+    } else {
+        double ybar = 0;
+        for (int64_t i = 0; i < n; ++i) ybar += (opt.w0 ? opt.w0[i] : 1.0) * y[i];
+        ybar /= sumw0;
+        double ss = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            const double dv = y[i] - ybar;
+            ss += (opt.w0 ? opt.w0[i] : 1.0) * dv * dv;
+        }
+        if (opt.wtype == WT::Aweight || opt.wtype == WT::Pweight) ss *= static_cast<double>(n) / sumw0;
+        else if (opt.wtype == WT::Iweight && sumw0 != 1.0) ss *= (N - 1.0) / (sumw0 - 1.0);
+        r.tss = ss;
+        r.df_t = N - 1.0;
+    }
+    r.tss *= opt.tss_scale;
+    r.df_m = static_cast<double>(rankA) - (cons ? 1.0 : 0.0);
+    r.df_r = r.df_t - r.df_m;
+    r.sigma2 = r.rss / r.df_r;  // e(msr)
+    r.rmse = std::sqrt(r.sigma2);
+    r.mss = r.tss - r.rss;
+    r.r2 = 1.0 - r.rss / r.tss;
+
+    // ---- the covariance ---------------------------------------------------------
+    // The model-based one, times (J'WJ)^-1: the residual SS less what one more
+    // Gauss-Newton step would remove (g A^- g'), over N - k, as the optimizer
+    // scales its Gauss-Newton variance; nl's own rescaling when the normal matrix
+    // dropped a column, the residual SS over N - rank.
+    const double s2 = rankA < k ? r.rss / (N - static_cast<double>(rankA))
+                                : (r.rss - gAg) / (N - static_cast<double>(k));
+    if (!(N - static_cast<double>(rankA < k ? rankA : k) > 0)) {
+        r.err = "nl: the variance needs more observations (" + std::to_string(static_cast<int64_t>(N)) +
+                ") than parameters (" + std::to_string(k) + ")";
+        r.err_rc = 2001;
+        return r;
+    }
+    const size_t kk = static_cast<size_t>(k) * static_cast<size_t>(k);
+    r.vcov.assign(kk, 0.0);
+    auto sandwich_of = [&](const std::vector<double>& meat, double factor) {
+        std::vector<double> T(kk, 0.0);
+        for (int i = 0; i < k; ++i)
+            for (int j = 0; j < k; ++j) {
+                double acc = 0;
+                for (int l = 0; l < k; ++l)
+                    acc += Ainv[static_cast<size_t>(l) * k + i] * meat[static_cast<size_t>(j) * k + l];
+                T[static_cast<size_t>(j) * k + i] = acc;
+            }
+        for (int i = 0; i < k; ++i)
+            for (int j = 0; j < k; ++j) {
+                double acc = 0;
+                for (int l = 0; l < k; ++l)
+                    acc += T[static_cast<size_t>(l) * k + i] * Ainv[static_cast<size_t>(j) * k + l];
+                r.vcov[static_cast<size_t>(j) * k + i] = factor * acc;
+            }
+    };
+    const double kd = static_cast<double>(k);
+    if (opt.vce == "gnr") {
+        for (size_t q = 0; q < kk; ++q) r.vcov[q] = s2 * Ainv[q];
+    } else if (opt.vce == "robust" || opt.vce == "cluster") {
+        // Scores w e J, e the regression residual `ereg` (it and J carry sqrt(w)
+        // each); a frequency weight counts its row w times, i.e. w (e J)(e J)'.
+        std::vector<double> meat(kk, 0.0), sc(static_cast<size_t>(k));
+        std::vector<std::vector<double>> sums;
+        if (opt.vce == "cluster") {
+            int64_t G = 0;
+            for (int64_t i = 0; i < n; ++i) G = std::max(G, opt.cluster[i] + 1);
+            sums.assign(static_cast<size_t>(G), std::vector<double>(static_cast<size_t>(k), 0.0));
+            r.n_clust = G;
+            // The G/(G-1) factor is undefined for one cluster: refused, as vcov.cpp
+            // refuses it for the linear models (user ruling 2026-07-10).
+            if (G < 2) {
+                r.err = "insufficient clusters: vce(cluster) requires at least 2 clusters, but the cluster "
+                        "variable has " + std::to_string(G);
+                return r;
+            }
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            for (int j = 0; j < k; ++j)
+                sc[static_cast<size_t>(j)] =
+                    ereg[static_cast<size_t>(i)] * J[static_cast<size_t>(j) * static_cast<size_t>(n) + static_cast<size_t>(i)];
+            if (opt.vce == "cluster") {
+                auto& t = sums[static_cast<size_t>(opt.cluster[i])];
+                for (int j = 0; j < k; ++j) t[static_cast<size_t>(j)] += sc[static_cast<size_t>(j)];
+                continue;
+            }
+            const double c = (freq && w) ? 1.0 / w[i] : 1.0;
+            for (int a = 0; a < k; ++a)
+                for (int bq = 0; bq < k; ++bq)
+                    meat[static_cast<size_t>(bq) * k + a] += c * sc[static_cast<size_t>(a)] * sc[static_cast<size_t>(bq)];
+        }
+        double factor = N / (N - kd);
+        if (opt.vce == "cluster") {
+            for (const auto& t : sums)
+                for (int a = 0; a < k; ++a)
+                    for (int bq = 0; bq < k; ++bq)
+                        meat[static_cast<size_t>(bq) * k + a] += t[static_cast<size_t>(a)] * t[static_cast<size_t>(bq)];
+            const double G = static_cast<double>(r.n_clust);
+            factor = G / (G - 1.0) * (N - 1.0) / (N - kd);
+        }
+        sandwich_of(meat, factor);
+    } else if (opt.vce == "hc2" || opt.vce == "hc3") {
+        // regress of the residual on the derivative columns, hc2 / hc3: the
+        // squared residual over (1 - h) or (1 - h)^2, no further factor.
+        const double pw = opt.vce == "hc2" ? 1.0 : 2.0;
+        std::vector<double> meat(kk, 0.0), Ji(static_cast<size_t>(k));
+        for (int64_t i = 0; i < n; ++i) {
+            for (int j = 0; j < k; ++j)
+                Ji[static_cast<size_t>(j)] = J[static_cast<size_t>(j) * static_cast<size_t>(n) + static_cast<size_t>(i)];
+            double h = 0;
+            for (int a = 0; a < k; ++a)
+                for (int bq = 0; bq < k; ++bq)
+                    h += Ji[static_cast<size_t>(a)] * Ainv[static_cast<size_t>(bq) * k + a] * Ji[static_cast<size_t>(bq)];
+            const double ei = ereg[static_cast<size_t>(i)];
+            const double c = ei * ei / std::pow(1.0 - h, pw);
+            for (int a = 0; a < k; ++a)
+                for (int bq = 0; bq < k; ++bq)
+                    meat[static_cast<size_t>(bq) * k + a] += c * Ji[static_cast<size_t>(a)] * Ji[static_cast<size_t>(bq)];
+        }
+        sandwich_of(meat, 1.0);
+    } else {
+        r.err = "nl: unknown vce '" + opt.vce + "'";
+        return r;
+    }
+    if (opt.vce != "gnr") {
+        r.vcov_mb.assign(kk, 0.0);
+        // nl.ado: the optimizer's Gauss-Newton variance ((RSS - g A^- g')/(N-k)
+        // A^-) over the residual variance RSS/df_r, i.e. A^- (RSS - g A^- g')/RSS
+        // (bank f940e7c9, 811cc8c8 at Stata's e(b): 4e-16 with the factor, 6.8e-12
+        // without); 1 at the least-squares minimum.
+        const double mbFactor = r.rss > 0 ? (r.rss - gAg) / r.rss : 1.0;
+        for (size_t q = 0; q < kk; ++q) r.vcov_mb[q] = Ainv[q] * opt.mb_scale * mbFactor;
+    }
+    if (opt.vce == "cluster") {
+        r.df_r = static_cast<double>(r.n_clust) - 1.0;
+        r.df_t = static_cast<double>(r.n_clust);
+    }
+    r.r2_adj = 1.0 - (1.0 - r.r2) * r.df_t / r.df_r;
+
+    double mlw = 0;  // mean log of the weight over its mean
+    if (w) {
+        const double mw = sumw / static_cast<double>(n);
+        for (int64_t i = 0; i < n; ++i) mlw += std::log(w[i] / mw);
+        mlw /= static_cast<double>(n);
+    }
+    r.res_dev = N * (1.0 + std::log(2.0 * kPi * r.rss / N) - mlw);
     r.se.assign(static_cast<size_t>(k), 0.0);
     for (int j = 0; j < k; ++j)
         r.se[static_cast<size_t>(j)] = std::sqrt(std::max(0.0, r.vcov[static_cast<size_t>(j) * k + j]));

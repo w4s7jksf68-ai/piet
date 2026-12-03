@@ -392,6 +392,9 @@ int runSelftest() {
   testD1BS067TwowayCluster();
   testD1BS068Keepsingletons();
   testD1BS066Boottest();
+  testM15S2cIvreghdfeBank();
+  testM15S2cIvreghdfeRound3();
+  testM15S2cIvreghdfeRound4();
   // BETA campaign Phase D batch D2 (MLE-tier verb wirings): BS-069 tobit
   // ll()/ul(), BS-070 heckman two-step, BS-071 qreg quantile()/level(),
   // BS-072 mediate Stata-18 continuous(#L0 #L1) (engine-parity, not
@@ -639,11 +642,15 @@ int runSelftest() {
   testW2Getmata();
   testR150Ivreg2Surface();
   testR150Xtivreg2Fe();
+  testM15Ivreg2Native();
+  testM15S2intIvreg2StoredStages();
+  testM15S2aIvregress();
   testW2Loops();
   testW2ProgCtl();
   testW2MergeAppend();
   testW2EsttabNames();
   testW2BsBootstrap();
+  testM15S6cGmm();
   testW2EgenRename();
   testW2Esample();
   testW2bLinearFe();
@@ -671,7 +678,10 @@ int runSelftest() {
   testW2Ml();
   testW2dEreturn();
   testW2E3Swindex();
+  testMiMultipleImputation();
   testW2E3Qreg2();
+  testNlEstimation();
+  testIvMlEstimation();
   testW2E3Lasso();
   testW2E3Suest();
   testW2E3Ritest();

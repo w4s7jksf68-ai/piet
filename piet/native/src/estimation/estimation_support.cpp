@@ -2,12 +2,15 @@
 // Copyright (C) 2026 M.K. Kim
 // Estimation support.
 #include "piet/handlers/vce_types.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -23,6 +26,7 @@
 #include "piet/translate.h"
 #include "piet/scratch_seq.h"
 #include "matrix/lapack_dsyevr.h"  // BUG-1482: the clustered V's rank (clusteredVRankM4)
+#include "core/distributions.h"  // t_critical / z_critical: levelCritM4
 #include "estimation_internal.h"
 
 #include "estimation_families_internal.h"
@@ -679,6 +683,70 @@ void captureFitFilterM4(LastModel& lm, const std::vector<std::string>& argv) {
   }
 }
 
+// Return the level used by the fit so the table header and intervals agree.
+std::optional<double> appendFitLevel(const eval::ParsedCommand& parsed, int sessionLevel,
+                                     std::vector<std::string>& argv) {
+  for (const auto& [key, opt] : parsed.opts) {
+    if (key != "level") continue;
+    if (opt.isBool) return std::nullopt;
+    const std::string text = strutil::trim(opt.strValue);
+    char* end = nullptr;
+    const double level = std::strtod(text.c_str(), &end);
+    if (text.empty() || *end != '\0' || !(level >= 10.0 && level <= 99.99))
+      return std::nullopt;
+    argv.insert(argv.end(), {"--level", text});
+    return level;
+  }
+  if (sessionLevel != 95)
+    argv.insert(argv.end(), {"--level", std::to_string(sessionLevel)});
+  return sessionLevel;
+}
+
+std::optional<double> typedLevelOr(const std::vector<std::pair<std::string, eval::OptValue>>& opts,
+                                   double fallback) {
+  for (const auto& [key, opt] : opts) {
+    if (key != "level") continue;
+    if (opt.isBool) return std::nullopt;
+    const std::string text = strutil::trim(opt.strValue);
+    char* end = nullptr;
+    const double level = std::strtod(text.c_str(), &end);
+    if (text.empty() || *end != '\0' || !(level >= 10.0 && level <= 99.99)) return std::nullopt;
+    return level;
+  }
+  return fallback;
+}
+
+double levelCritM4(double level, bool tRef, double df) {
+  const double alpha = level == 95.0 ? 0.05 : 1.0 - level / 100.0;
+  return tRef ? cecon::t_critical(alpha, df) : cecon::z_critical(alpha);
+}
+
+void rowLimitsAtLevelM4(ojson& row, double level, bool tRef, double df, const char* bKey) {
+  if (!row.is_object() || !row.contains(bKey) || !row[bKey].is_number() || !row.contains("se") ||
+      !row["se"].is_number())
+    return;
+  // a row that carries no interval (an engine reply's coefs[]: dydx and se) gets none
+  if (!row.contains("ci_lo") && !row.contains("ci_hi")) return;
+  if (tRef && !(df > 0)) return;
+  const double b = row[bKey].get<double>(), se = row["se"].get<double>();
+  if (!(se > 0) || !std::isfinite(b)) return;
+  const double crit = levelCritM4(level, tRef, df);
+  // the limits already at this level (the engine's or the fit's own): kept as built
+  auto at = [&](const char* key, double sign) {
+    if (!row.contains(key) || !row[key].is_number()) return false;
+    const double c = sign * (row[key].get<double>() - b) / se;
+    return std::fabs(c - crit) <= 1e-9 * crit;
+  };
+  if (at("ci_lo", -1.0) && at("ci_hi", 1.0)) return;
+  row["ci_lo"] = b - crit * se;
+  row["ci_hi"] = b + crit * se;
+}
+
+void limitsAtLevelM4(ojson& rows, double level, bool tRef, double df, const char* bKey) {
+  if (!rows.is_array()) return;
+  for (auto& row : rows) rowLimitsAtLevelM4(row, level, tRef, df, bKey);
+}
+
 EstimationArgvResult buildEstimationArgvM4(const std::string& cobraCmd,
                                             const eval::ParsedCommand& parsed, SessionState& session,
                                             const std::optional<std::string>& extraFe) {
@@ -818,40 +886,14 @@ EstimationArgvResult buildEstimationArgvM4(const std::string& cobraCmd,
       argv.push_back("--no-intercept");
     }
   }
-  for (const auto& [k, v] : parsed.opts) {
-    if (k == "level" && !v.isBool) {
-      try {
-        int lv = std::stoi(v.strValue);
-        if (lv < 1 || lv > 99) {
-          res.errored = true;
-          res.errorBlock = engineErrorBlockM4("level(#) must be an integer between 1 and 99.",
-                                              "unsupported_option");
-          return res;
-        }
-        argv.push_back("--level");
-        argv.push_back(std::to_string(lv));
-      } catch (...) {
-        res.errored = true;
-        res.errorBlock = engineErrorBlockM4("level(#) requires an integer argument, e.g. level(90).",
-                                            "unsupported_option");
-        return res;
-      }
-    }
+  const auto level = appendFitLevel(parsed, session.level, argv);
+  if (!level) {
+    res.errored = true;
+    res.errorBlock = engineErrorBlockM4("level() must be between 10 and 99.99 inclusive",
+                                        "unsupported_option");
+    return res;
   }
-  // BS-048 (BETA A4) — NOT extended here: verified that cobra's own
-  // xtreg/logit/probit CLIs never read --level at all (grepped every
-  // apps/cmds/*.cpp `opt(a, "--level", ...)` site — only qreg/sdtest/ttest/
-  // mediate do, and only ttest is wired into PIET's dispatch surface today;
-  // runTtest carries the session.level fallback instead). Sending --level
-  // to a command that never consumes it trips cobra's E6 unconsumed-flag
-  // net (apps/cmds/common.cpp::check_unconsumed_flags) and turns an
-  // otherwise-successful estimation into a hard error — so a session.level
-  // fallback HERE would make an ordinary `set level 90` + subsequent
-  // xtreg/logit/probit call newly error where it worked before (a
-  // regression this fix must not introduce). The pre-existing explicit
-  // `level(#)` handling above has the SAME latent gap (untested by any
-  // freeze fixture — no `level(...)` usage anywhere in debug_all.do) but is
-  // OUT of this phase's 4-mechanism scope to fix; flagged for the operator.
+  res.level = *level;
 
   // P4 / BUG-060: unknown-option rejection net for xtreg(fe/re)/logit/
   // probit. Known-option set is the UNION of what THIS shared builder
@@ -1216,6 +1258,96 @@ const double* f64ColumnM4(SessionState& session, const std::string& name) {
   } catch (const std::exception&) {
     return nullptr;
   }
+}
+
+std::optional<HdfeDofM4> hdfeAbsorbedDofM4(SessionState& session, const LastModel& lm,
+                                           const ojson& rr) {
+  HdfeDofM4 d;
+  bool ok = true;
+  if (lm.fe.empty()) {
+    d = HdfeDofM4{{"_cons"}, {1.0}, {0.0}, {0.0}, {0.0}};
+  } else if (rr.contains("absorbed") && rr["absorbed"].is_object() &&
+             rr["absorbed"].size() == lm.fe.size()) {
+    std::set<std::string> nestedSet;
+    if (rr.contains("nested_fe") && rr["nested_fe"].is_array()) {
+      for (const auto& n : rr["nested_fe"]) {
+        if (n.is_string()) nestedSet.insert(n.get<std::string>());
+        else ok = false;
+      }
+    }
+    // in absorb() order (lm.fe), which the reply's `absorbed` object does not keep
+    for (const std::string& name : lm.fe) {
+      ok = cecon::ident::isValidName(name) && rr["absorbed"].contains(name) &&
+           rr["absorbed"][name].is_number();
+      if (!ok) break;
+      const bool nst = nestedSet.count(name) > 0;
+      d.names.push_back(name);
+      d.K.push_back(rr["absorbed"][name].get<double>());
+      d.M.push_back(nst ? d.K.back() : 0.0);
+      d.inexact.push_back(0.0);
+      d.nested.push_back(nst ? 1.0 : 0.0);
+    }
+    std::vector<size_t> rest;  // the variables not nested in a cluster, in order
+    for (size_t g = 0; ok && g < d.names.size(); ++g)
+      if (d.nested[g] == 0.0) rest.push_back(g);
+    const bool anyNested = rest.size() < d.names.size();
+    for (size_t r = 0; ok && r < rest.size(); ++r) {
+      if (r > 0 || anyNested) d.M[rest[r]] = 1.0;
+      if (r > 1) d.inexact[rest[r]] = 1.0;
+    }
+    if (ok && rest.size() >= 2) {
+      // comp[a][b], a < b: the connected components of rest[a] and rest[b]
+      std::vector<std::vector<double>> comp(rest.size(), std::vector<double>(rest.size(), 0.0));
+      if (d.names.size() == 2 && rr.contains("k_absorbed") && rr["k_absorbed"].is_number()) {
+        comp[0][1] = d.K[0] + d.K[1] - rr["k_absorbed"].get<double>();
+      } else {
+        const auto rows = est_detail::esampleRowsM4(session, lm);
+        const char* rowsKey = rr.contains("n_rows") ? "n_rows" : "n_obs";
+        ok = rows.has_value() && rr.contains(rowsKey) && rr[rowsKey].is_number() &&
+             static_cast<double>(rows->size()) == rr[rowsKey].get<double>();
+        // each variable's categories coded 0..K-1 over e(sample)'s rows
+        std::vector<std::vector<size_t>> codes(rest.size());
+        std::vector<size_t> levels(rest.size(), 0);
+        for (size_t r = 0; ok && r < rest.size(); ++r) {
+          const double* v = est_detail::f64ColumnM4(session, d.names[rest[r]]);
+          ok = v != nullptr;
+          if (!ok) break;
+          std::map<double, size_t> lev;
+          codes[r].reserve(rows->size());
+          for (const int64_t i : *rows)
+            codes[r].push_back(lev.emplace(v[i], lev.size()).first->second);
+          levels[r] = lev.size();
+          ok = static_cast<double>(levels[r]) == d.K[rest[r]];  // the engine's categories
+        }
+        // a pair's components: union-find over its categories, joined by every row
+        for (size_t a = 0; ok && a < rest.size(); ++a) {
+          for (size_t b = a + 1; b < rest.size(); ++b) {
+            std::vector<size_t> parent(levels[a] + levels[b]);
+            std::iota(parent.begin(), parent.end(), size_t{0});
+            const auto find = [&parent](size_t x) {
+              while (parent[x] != x) x = parent[x] = parent[parent[x]];  // path halving
+              return x;
+            };
+            size_t groups = parent.size();
+            for (size_t i = 0; i < codes[a].size(); ++i) {
+              const size_t p = find(codes[a][i]), q = find(levels[a] + codes[b][i]);
+              if (p != q) {
+                parent[p] = q;
+                --groups;
+              }
+            }
+            comp[a][b] = static_cast<double>(groups);
+          }
+        }
+      }
+      for (size_t b = 1; ok && b < rest.size(); ++b)
+        for (size_t a = 0; a < b; ++a) d.M[rest[b]] = std::max(d.M[rest[b]], comp[a][b]);
+    }
+  } else {
+    ok = false;
+  }
+  if (!ok) return std::nullopt;
+  return d;
 }
 
 }  // namespace est_detail

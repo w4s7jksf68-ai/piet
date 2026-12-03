@@ -252,6 +252,8 @@ ojson runDrawnorm(const eval::ParsedCommand& parsed, SessionState& session) {
   // cstorage_given: the option was typed (an empty or absent option reads as none).
   const bool cstorageGiven = optStr(parsed.opts, "cstorage").has_value() &&
                              !strutil::trim(*optStr(parsed.opts, "cstorage")).empty();
+  // The names of a cov()/corr() matrix given by name (else r1.. and c1..).
+  std::vector<std::string> givenRowNames, givenColNames;
   auto squareFrom = [&](const std::string& optName, const std::string& spec,
                         std::vector<std::vector<double>>* outM, ojson* err) -> bool {
     // The matrix as given: a matrix in memory, or a literal read the way `matrix input` reads
@@ -260,6 +262,11 @@ ojson runDrawnorm(const eval::ParsedCommand& parsed, SessionState& session) {
     std::vector<std::vector<double>> given;
     if (const eval::EvalMatrix* m = session.eval.findMatrix(spec)) {
       given = m->data;
+      // a full k x k matrix keeps its own row and column names through _checkpd
+      if (m->data.size() == k && m->rownames.size() == k && m->colnames.size() == k) {
+        givenRowNames = m->rownames;
+        givenColNames = m->colnames;
+      }
     } else {
       std::string rowText;
       std::vector<std::string> rows;
@@ -372,6 +379,7 @@ ojson runDrawnorm(const eval::ParsedCommand& parsed, SessionState& session) {
     std::vector<double> ev;                    // descending, as symeigen returns them
     std::vector<std::vector<double>> vec;      // vec[i][j]: component i of eigenvector j
     std::vector<std::vector<double>> c;        // C, or the PSD repair of it
+    bool repaired = false;                     // C is L*diag(Ev)*L': both axes take L's row names
   };
   std::optional<CheckPd> checkPd;
   const bool forcePsd = hasFlag(parsed.opts, "forcepsd");
@@ -407,6 +415,7 @@ ojson runDrawnorm(const eval::ParsedCommand& parsed, SessionState& session) {
       return rsErrorRc((covOpt.has_value() ? *covOpt : *corrOpt) + " not positive (semi)definite", 506);
     cp.c = given;
     if (forcePsd && cp.nneg + cp.nnzero > 0) {
+      cp.repaired = true;
       for (double& e : cp.ev) e = std::max(0.0, e);
       for (size_t i = 0; i < k; ++i)
         for (size_t j = 0; j < k; ++j) {
@@ -436,7 +445,7 @@ ojson runDrawnorm(const eval::ParsedCommand& parsed, SessionState& session) {
   const std::vector<std::vector<double>>& L = Lfac;
 
   if (checkPd.has_value()) {
-    publishCheckPd = [&session, &checkPd, k]() {
+    publishCheckPd = [&session, &checkPd, k, givenRowNames, givenColNames]() {
       eval::replaceRClass(session.eval);
       const CheckPd& cp = *checkPd;
       session.eval.rValues.set("nneg", cp.nneg);
@@ -467,6 +476,19 @@ ojson runDrawnorm(const eval::ParsedCommand& parsed, SessionState& session) {
       put("L", displayedVec, "e");
       put("Ev", {cp.ev}, "e");
       put("C", cp.c, "c");
+      // L's rows and C's rows carry the given matrix's row names; C's columns
+      // carry its column names, or, once repaired as L*diag(Ev)*L', L's row
+      // names again (vs-stata bank b1ea1dee59063ffe: r(C) columns r1 r2).
+      for (auto& [nm, mat] : session.eval.rMatrices) {
+        if (nm != "L" && nm != "C") continue;
+        if (!givenRowNames.empty()) mat.rownames = givenRowNames;
+        if (nm == "C") {
+          if (cp.repaired)
+            mat.colnames = mat.rownames;
+          else if (!givenColNames.empty())
+            mat.colnames = givenColNames;
+        }
+      }
       eval::declareRPosted(session.eval, "drawnorm",
                            {"nneg", "nnzero", "npzero", "npos", "L", "Ev", "C"});
       (void)k;

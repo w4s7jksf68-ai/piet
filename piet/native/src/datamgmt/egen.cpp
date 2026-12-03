@@ -646,6 +646,37 @@ ojson runEgen(const std::string& exprIn, const std::string& by,
     if (rx::searchFnName(rhs, /*leadingSpace=*/false, &fmName)) fnName = lower(fmName);
   }
   const bool haveBy = !trim(by).empty();
+  // autotype (median / iqr / pctile; _gmedian, _giqr, _gpctile): the result is
+  // generated as a double and then compressed to the smallest type that holds
+  // it (vs-stata bank 6f9b1517ab7b3185 `egen v = iqr(price), autotype`).
+  if (!gtools && (fnName == "median" || fnName == "iqr" || fnName == "pctile")) {
+    std::vector<std::pair<std::string, eval::OptValue>> rest;
+    bool autotype = false;
+    for (const auto& kv : opts) {
+      if (matchEgenOpt(kv.first, {{"autotype", 8, false}}) != nullptr && kv.second.isBool) {
+        autotype = true;
+        continue;
+      }
+      rest.push_back(kv);
+    }
+    if (autotype) {
+      ojson made = runEgen(exprIn, by, ifExpr, rest, session, inRange, "double", fixedTypeOut, gtools);
+      const bool failed = made.is_object() && made.value("type", std::string()) == "error";
+      if (!failed && !newvar.empty()) {
+        const auto savedR = session.eval.rValues;
+        (void)piet::dispatch("quietly compress " + newvar, session);
+        session.eval.rValues = savedR;
+        // compress keeps the display format the double was given (%10.0g)
+        session.varMeta[newvar].format = std::string("%10.0g");
+        if (fixedTypeOut != nullptr) {
+          auto vm = session.varMeta.find(newvar);
+          if (vm != session.varMeta.end() && vm->second.stataType.has_value())
+            *fixedTypeOut = *vm->second.stataType;
+        }
+      }
+      return made;
+    }
+  }
   const bool isRowFn = rowFuns().count(fnName) != 0;
   std::vector<std::pair<std::string, eval::OptValue>> fnOpts;  // canonical, by() excluded
   // An option the ado takes and this build does not compute: refused after the
@@ -695,12 +726,16 @@ ojson runEgen(const std::string& exprIn, const std::string& by,
     // What egen group() and egen tag() also declare, and this build does not
     // compute, is refused after the by-list (BUG-1106: `egen g = tag(x), by(k)
     // missing`, `egen g = group(x), by(k) lname(foo)` are r(190) in StataBE 19.5).
+    // truncate(#) (group with label): served below, where the label is built.
     static const std::vector<EgenOptSpec> kGroupUnimplemented = {
-        {"lname", 2, true}, {"truncate", 1, true}, {"autotype", 8, false},
+        {"lname", 2, true}, {"autotype", 8, false},
         {"qlabel", 6, false}, {"nsort", 5, true}, {"debug", 5, false}};
     std::vector<std::pair<std::string, eval::OptValue>> netted;
     for (const auto& kv : netOpts) {
       const EgenOptSpec* un = nullptr;
+      if (fnName == "group" && !gtools && matchEgenOpt(kv.first, {{"truncate", 1, true}}) != nullptr &&
+          !kv.second.isBool)
+        continue;  // read where the label is built
       if (known.count(kv.first) == 0 && fnName == "group")
         un = matchEgenOpt(kv.first, kGroupUnimplemented);
       if (un == nullptr) {
@@ -710,6 +745,24 @@ ojson runEgen(const std::string& exprIn, const std::string& by,
       }
     }
     if (auto err = eval::rejectUnknownOptions(netted, known)) return *err;
+    if (fnName == "group" && !gtools) {
+      bool hasTrunc = false, hasLabel = false;
+      for (const auto& kv : netOpts) {
+        if (matchEgenOpt(kv.first, {{"truncate", 1, true}}) != nullptr && !kv.second.isBool) {
+          hasTrunc = true;
+          const std::string tv = trim(kv.second.strValue);
+          if (tv.empty() || tv.find_first_not_of("0123456789") != std::string::npos ||
+              std::stoll(tv) < 1)
+            return egenRcError("truncate() invalid -- invalid numlist", 121);
+        }
+        // only the bare `label` counts: label(name, ...) carries its own truncate()
+        // (bank 8fc2688568fa5619 `label(gl, replace) truncate(3)` r(198))
+        if (kv.first == "label" && kv.second.isBool) hasLabel = true;
+      }
+      // (_ggroup refuses a by-list first: BUG-1106 probe `group(x), by(k) truncate(2)` r(190))
+      if (hasTrunc && !hasLabel && !haveBy)
+        return egenRcError("option truncate() requires the label option", 198);
+    }
     for (const auto& kv : netted)
       if (kv.first != "by" && kv.first != "label") fnOpts.push_back(kv);
   } else if (unimplementedIt != unimplementedEgenFns().end()) {
@@ -750,6 +803,97 @@ ojson runEgen(const std::string& exprIn, const std::string& by,
       return egenRcError("egen ... " + noBy + "() may not be combined with by", 190);
   }
   if (unimplementedOpt.has_value()) return *unimplementedOpt;
+  // mtr(year income): _gmtr reads its two arguments itself; anything but two is
+  // r(198) "invalid syntax" (vs-stata bank 0694f9449d134f2d `egen v = mtr(price)`).
+  // The tax schedule itself is not in this build.
+  if (fnName == "mtr") {
+    std::string mFn, mArgs;
+    (void)rx::matchFnCall(rhs, &mFn, &mArgs);
+    std::string spaced = mArgs;
+    for (char& c : spaced)
+      if (c == ',') c = ' ';
+    std::istringstream mw(spaced);
+    int n = 0;
+    for (std::string w; mw >> w;) ++n;
+    if (n != 2) return egenRcError("invalid syntax", 198);
+  }
+  // ma(exp) [in], t(#) nomiss: _gma's centred moving average of span t (odd, >=
+  // 3), run as the ado runs it -- the expression into a double, its window sums
+  // and counts accumulated into the new variable by replace (so a float result
+  // is rounded at every step as Stata's is), divided, and, without nomiss, set
+  // missing where the window is short (vs-stata bank 8c7a8c36ce9b1947 `egen v =
+  // ma(price), t(3)`: 2 missing values, r(N) 2).
+  if (fnName == "ma") {
+    if (ifExpr.has_value() && !trim(*ifExpr).empty())
+      return egenRcError("if not allowed", 101);
+    std::string mFn, maExp;
+    (void)rx::matchFnCall(rhs, &mFn, &maExp);
+    long long t = 3;
+    bool noMiss = false;
+    for (const auto& [k, v] : opts) {
+      if (k == "by") continue;
+      if (matchEgenOpt(k, {{"t", 1, true}}) != nullptr && !v.isBool) {
+        try {
+          size_t used = 0;
+          t = std::stoll(trim(v.strValue), &used);
+          if (used != trim(v.strValue).size()) throw std::invalid_argument("t");
+        } catch (...) {
+          return egenRcError("option t() incorrectly specified", 198);
+        }
+      } else if (matchEgenOpt(k, {{"nomiss", 3, false}}) != nullptr) {
+        noMiss = true;
+      }
+    }
+    if (t < 3 || (t - 1) % 2 != 0) return egenRcError("t() must be odd and >= 3", 198);
+    const long long ht = (t - 1) / 2;
+    const std::string inQ =
+        inRange.has_value() && !trim(*inRange).empty() ? " in " + trim(*inRange) : std::string();
+    const std::string e = "__piet_gma_e", c = "__piet_gma_n";
+    std::optional<ojson> failure;
+    auto run = [&](const std::string& line) {
+      if (failure.has_value()) return;
+      const ojson r = piet::dispatch("quietly " + line, session);
+      for (const auto& b : r)
+        if (b.is_object() && b.value("type", std::string()) == "error") failure = b;
+    };
+    auto cleanup = [&]() {
+      SessionState::TempDropScope quietDrop(session);
+      (void)piet::dispatch("capture drop " + e + " " + c, session);
+    };
+    run("generate double " + e + " = " + maExp + inQ);
+    if (failure.has_value()) {
+      cleanup();
+      return *failure;
+    }
+    run("count if missing(" + e + ")" + inQ);
+    if (const double* nm = session.eval.rValues.find("N"); nm != nullptr && *nm > 0) {
+      cleanup();
+      return egenRcError("missing values encountered", 412);
+    }
+    const std::string type = storeTypeIn.empty() ? std::string() : storeTypeIn + " ";
+    run("generate " + type + newvar + " = " + e);
+    run("generate int " + c + " = 1" + inQ);
+    for (long long i = 1; i <= ht; ++i) {
+      const std::string si = std::to_string(i);
+      run("replace " + newvar + " = " + newvar + " + cond(" + e + "[_n-" + si + "]==.,0," + e +
+          "[_n-" + si + "]) + cond(" + e + "[_n+" + si + "]==.,0," + e + "[_n+" + si + "])" + inQ);
+      run("replace " + c + " = " + c + " + (" + e + "[_n-" + si + "]!=.) + (" + e + "[_n+" + si +
+          "]!=.)" + inQ);
+    }
+    run("replace " + newvar + " = " + newvar + " / " + c + inQ);
+    if (!noMiss) run("replace " + newvar + " = . if " + c + " != " + std::to_string(t) + inQ);
+    cleanup();
+    if (failure.has_value()) return *failure;
+    // egen counts what it left missing (r(N)) and says so
+    run("count if missing(" + newvar + ")");
+    eval::declareRPosted(session.eval, "egen", {"N"});
+    ojson out = mutationResult(session, "egen", {newvar});
+    if (const double* nm = session.eval.rValues.find("N"); nm != nullptr && *nm > 0) {
+      const long long k = static_cast<long long>(*nm);
+      out["note"] = "(" + std::to_string(k) + " missing value" + (k == 1 ? "" : "s") + " generated)";
+    }
+    return out;
+  }
   if (unimplementedIt != unimplementedEgenFns().end()) return unknownEgenFunctionError(fnName);
   auto fnOpt = [&](const char* key) -> const eval::OptValue* {
     for (const auto& kv : fnOpts)
@@ -1288,9 +1432,28 @@ ojson runEgen(const std::string& exprIn, const std::string& by,
       *fixedTypeOut = strTypeOfLongest(*ds, newvar);
   }
   bool groupLabel = false;
+  // truncate(#): each string value and value-label text is cut to # characters
+  // and trimmed before the pieces are joined; plain numbers are not cut
+  // (_ggroup's LabelDefine; vs-stata bank 0410b829f5913d59).
+  size_t truncateAt = std::string::npos;
   if (fnName == "group")
-    for (const auto& kv : opts)
+    for (const auto& kv : opts) {
       if (kv.first == "label") groupLabel = true;
+      if (matchEgenOpt(kv.first, {{"truncate", 1, true}}) != nullptr && !kv.second.isBool)
+        truncateAt = static_cast<size_t>(std::stoll(trim(kv.second.strValue)));
+    }
+  auto cutPiece = [&](std::string s) {
+    if (truncateAt == std::string::npos) return s;
+    // characters, not bytes (usubstr / udsubstr on these labels)
+    size_t bytes = 0, chars = 0;
+    while (bytes < s.size() && chars < truncateAt) {
+      const unsigned char c = static_cast<unsigned char>(s[bytes]);
+      bytes += c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+      ++chars;
+    }
+    s = s.substr(0, std::min(bytes, s.size()));
+    return trim(s);
+  };
   if (groupLabel && !newvar.empty()) {
     // egen group() `label`: each group's label is its grouping variables'
     // values, value labels decoded, joined by a blank; the set is named
@@ -1318,7 +1481,7 @@ ojson runEgen(const std::string& exprIn, const std::string& by,
           std::string piece;
           if (col.dtype == cecon::DType::Factor) {
             const int32_t k = col.codes()[r];
-            piece = k >= 0 ? col.levels[static_cast<size_t>(k)] : std::string();
+            piece = cutPiece(k >= 0 ? col.levels[static_cast<size_t>(k)] : std::string());
           } else {
             const double v = col.f64()[r];
             bool done = false;
@@ -1327,7 +1490,10 @@ ojson runEgen(const std::string& exprIn, const std::string& by,
               auto ld = session.labelDefs.find(lv->second);
               if (ld != session.labelDefs.end()) {
                 auto it = ld->second.find(std::to_string(static_cast<long long>(v)));
-                if (it != ld->second.end()) { piece = it->second; done = true; }
+                if (it != ld->second.end()) {
+                  piece = cutPiece(it->second);
+                  done = !piece.empty();  // an empty cut falls back to the number
+                }
               }
             }
             if (!done) {
@@ -1448,7 +1614,11 @@ void egenPublishResidue(SessionState& session, const std::string& newvar, const 
       "any",   "anycount", "anymatch", "anyvalue", "concat", "cut",   "diff",   "ends",
       "eqany", "neqany",   "fill",     "ma",       "rank",   "seq",   "tag",    "rowfirst",
       "rowlast", "rowmax", "rowmean",  "rowmedian", "rowmin", "rowmiss", "rownonmiss",
-      "rowpctile", "rowsd", "rowtotal"};
+      "rowpctile", "rowsd", "rowtotal",
+      // the pre-9 spellings call the row functions (_grfirst -> _growfirst, ...),
+      // so egen counts their missing values too (vs-stata bank 702609c6ef3e2ac3
+      // `egen v = rfirst(...)` r(N) 0)
+      "rfirst", "rlast", "rmax", "rmean", "rmin", "rmiss", "robs", "rsd", "rsum"};
   if (fn == "group") {
     // group() hands the message duty to egen.ado only for a type that may be too narrow.
     static const std::set<std::string> kWide = {"", "float", "double"};

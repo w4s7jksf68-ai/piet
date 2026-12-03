@@ -113,10 +113,6 @@ ojson runMissings(const eval::ParsedCommand& parsed, SessionState& session) {
   else if (abbr("table", 3)) sub = "table";
   else if (typedSub == "tag" || typedSub == "dropvars" || typedSub == "dropobs") sub = typedSub;
   else return utilErrorRc("illegal missings subcommand", 198);
-  if (sub == "table") {
-    return ojson(eval::unsupportedCommand("missings table", std::nullopt, std::nullopt, "piet_gap",
-                                          eval::UnsupportedCommandKind::kUnknownSubcommand));
-  }
   const std::vector<std::string> asked(parsed.varlist.begin() + 1, parsed.varlist.end());
 
   // missings' own options; every other one is list's (report / breakdown / list
@@ -241,6 +237,101 @@ ojson runMissings(const eval::ParsedCommand& parsed, SessionState& session) {
   for (char t : touse) nUsed += t ? 1 : 0;
   const bool force = hasFlag(parsed.opts, "force");
 
+  // missings table: the tabulation of each observation's number of missing
+  // values (those with at least minimum(), default 0), tabulate's options passed
+  // through; r() is missings' own N and varlist (vs-stata bank fc0610a04e72abb3,
+  // f52a2dec49fd787d, 328653091e2f5e08 `missings table, minimum(1) missing`).
+  if (sub == "table") {
+    if (!identify.empty())
+      return ojson(eval::unsupportedOption("identify()",
+                                           "missings table, identify() is not served in this "
+                                           "version of PIET."));
+    if (nUsed == 0) return utilErrorRc("no observations", 2000);
+    const double minN = minimum.value_or(0.0);
+    std::vector<std::string> misslist;
+    std::string expr;
+    int64_t nm = 0;
+    {
+      std::vector<ColView> views;
+      for (const auto& nm2 : vars) views.push_back(viewOf(ds, nm2));
+      std::vector<int64_t> counts(vars.size(), 0);
+      for (int64_t i = 0; i < n; ++i) {
+        if (!touse[static_cast<size_t>(i)]) continue;
+        bool any = false;
+        for (size_t k = 0; k < vars.size(); ++k) {
+          const bool miss = sysmiss && !views[k].isFactor
+                                ? (std::isnan(views[k].d[i]) && cecon::missing_kind(views[k].d[i]) == 0)
+                                : cellMissing(views[k], i);
+          if (miss) {
+            ++counts[k];
+            any = true;
+          }
+        }
+        if (any) ++nm;
+      }
+      for (size_t k = 0; k < vars.size(); ++k) {
+        if (static_cast<double>(counts[k]) >= minN) misslist.push_back(vars[k]);
+        const bool sys = sysmiss && !views[k].isFactor;
+        expr += (expr.empty() ? "" : " + ") +
+                (sys ? "(" + vars[k] + " == .)" : "missing(" + vars[k] + ")");
+      }
+    }
+    ojson blocks = ojson::array();
+    const std::string head = noheader ? std::string() : "Checking missings in " + vartext + ":\n";
+    blocks.push_back(displayBlock(head + std::to_string(nm) + " " +
+                                  (nm == 1 ? "observation" : "observations") + " with " +
+                                  (sysmiss ? "system " : "") + "missing values"));
+    if (nm > 0) {
+      std::string qual;
+      if (parsed.ifExpr.has_value() && !parsed.ifExpr->empty()) qual += " if " + *parsed.ifExpr;
+      if (parsed.inRange.has_value() && !parsed.inRange->empty()) qual += " in " + *parsed.inRange;
+      ScratchColumns scratch(session);
+      std::string col;
+      if (auto failed = scratch.add(expr, qual, &col)) return *failed;
+      const std::string countLabel =
+          std::string("# of ") + (sysmiss ? "system " : "") + "missing values";
+      session.setVarLabel(col, countLabel);
+      // tabulate heads the table with the count's label, not the working
+      // variable's name: the words wrapped into the 11-column stub, each line
+      // right-aligned (bank fc0610a04e72abb3, f52a2dec49fd787d: "# of" /
+      // "missing" / "values").
+      ojson stubLines = ojson::array();
+      {
+        std::istringstream words(countLabel);
+        std::string line;
+        for (std::string w; words >> w;) {
+          if (!line.empty() && line.size() + 1 + w.size() > 11) {
+            stubLines.push_back(line);
+            line.clear();
+          }
+          line += (line.empty() ? "" : " ") + w;
+        }
+        if (!line.empty()) stubLines.push_back(line);
+      }
+      std::string tabOpts;
+      for (const auto& [k, v] : listOpts)
+        tabOpts += " " + k + (v.isBool ? std::string() : "(" + v.strValue + ")");
+      char minText[64];
+      std::snprintf(minText, sizeof(minText), "%.17g", minN);
+      const ojson tb = dispatch("tabulate " + col + " if " + col + " >= " + minText +
+                                    (tabOpts.empty() ? std::string() : "," + tabOpts),
+                                session);
+      for (auto b : tb) {
+        if (b.is_object() && b.value("type", std::string()) == "echo") continue;
+        if (b.is_object() && b.value("type", std::string()) == "tabulate") {
+          b["vars"] = ojson::array({countLabel});
+          b["stub_lines"] = stubLines;
+        }
+        blocks.push_back(b);
+        if (b.is_object() && b.value("type", std::string()) == "error") return blocks;
+      }
+    }
+    eval::replaceRClass(session.eval);
+    session.eval.rValues.set("N", static_cast<double>(nUsed));
+    session.eval.rStrings.set("varlist", joinWith(misslist, " "));
+    eval::declareRPosted(session.eval, "missings", {"N", "varlist"});
+    return blocks;
+  }
   if (sub == "report" || sub == "breakdown" || sub == "list") {
     if (nUsed == 0) return utilErrorRc("no observations", 2000);
     // Per variable, the missing count over the sample (sysmiss: a number's `.` only).

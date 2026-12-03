@@ -1,3 +1,248 @@
+# PIET A.3.0 / CoBrA 2.0.0 — 35,680 of 39,290 recorded Stata 19.5 cells match; IV, quantile and nonlinear fits reworked
+
+The app reports PIET `A.3.0`, the engine CoBrA `2.0.0`. The engine contract moves from 1.28.0 to
+**2.0.0**, a major step, because one engine reply (`cobra nl`) changed incompatibly (see "If you call
+CoBrA directly" below); the app contract moves from 2.12.0 to 2.13.0, additive. Corresponding source:
+this repository at tag `A.3.0`.
+
+Downloads are available for macOS arm64, Windows x64 and Ubuntu 24.04+ x86-64. The release workflow
+builds each file from this repository at tag `A.3.0`. SHA-256 files are provided alongside the
+downloads. If macOS or Windows shows a security warning the first time you open PIET, the illustrated
+First launch guides walk through it step by step:
+[English](https://w4s7jksf68-ai.github.io/piet/PIET_FIRST_LAUNCH_EN.html) and
+[Korean](https://w4s7jksf68-ai.github.io/piet/PIET_FIRST_LAUNCH_KO.html).
+
+**What this release is.** The 39,290 small do-files recorded from StataBE 19.5 (described under A.1.0
+below) remain the yardstick. A.3.0 matches 35,680 of them; A.2.0 matched 34,888. The comparison rules
+are those of the [compatibility policy](https://github.com/w4s7jksf68-ai/piet/blob/A.3.0/docs/piet/COMPATIBILITY-POLICY.md)
+plus one added since A.2.0: `e(basis)` after `qreg` and `qreg2` is no longer compared, because it lists
+the observations in the final basis of Stata's built-in solver, an undocumented path that another exact
+solver need not repeat. 76 of the new matches come from that rule, not from a code change. The recorded
+Stata comparisons omit graph internals, timestamps, elapsed times and serialization-dependent archive
+sizes as the policy describes.
+
+Three groups of commands were taken through every recorded cell that concerns them: data management
+(374 cells, 329 match), quantile, nonlinear and GMM fits (186 cells, 125 match) and instrumental-variable
+fits (275 cells, 234 match). The cells that still differ are named under "Known gaps" or "Where PIET's
+last digits differ from Stata's on purpose". In the whole-record rerun that closed each of the three
+groups, no cell that had matched stopped matching.
+
+| cells | A.3.0 |
+|---|---|
+| match Stata | **35,680** |
+| Stata runs it, PIET answers "not implemented in this version" | 2,104 |
+| a command PIET does not have | 464 |
+| Stata refuses it, PIET runs it | 285 |
+| whole-do-file replays whose printed output differs | 217 |
+| a stored number differs | 202 |
+| a stored name or text differs | 155 |
+| both refuse, with another return code | 122 |
+| a stored result is missing | 31 |
+| a display-only cell prints something else | 24 |
+| no usable Stata record | 6 |
+
+327 of the 39,290 cells are not counted as targets: their Stata record is an artifact of the recording
+session or a limit only Stata/BE has.
+
+**If you call CoBrA directly.** `cobra nl` changed its JSON reply, which is why CoBrA is now 2.0.0:
+`ms_r`, `ms_m` and `ms_t` are no longer emitted (`nl.msr` and `nl.mms` carry the first two); `vce`
+reads `gnr` where it read `iid` (`iid` is still accepted as input); `n_obs` is the number of
+observations N, which under frequency or importance weights is the weight sum (rounded for
+importance weights); `r2`, `r2_adj` and `mss` can be `null`; and an unknown `--wtype` or `--vce` is
+`bad_input` where it was `unsupported`. PIET itself reads none of the removed fields. Scripts that
+parse `cobra nl` output need updating.
+
+**Estimation: instrumental variables**
+
+- `ivreg2` and `xtivreg2` are now computed by PIET itself and post ivreg2's whole `e()`: LIML, k-class
+  and CUE, kernel and two-way-cluster variances, `partial()`, `bw(auto)`, weights, factor variables,
+  `by:`, the `orthog()`, `endog()` and `redundant()` tests, `saverf`, `savefirst` (also under frequency
+  and importance weights) and `xtivreg2, fd`. The display is ivreg2's own: the reduced-form and
+  first-stage tables, the first-stage summary with the Stock-Yogo critical values, the identification
+  statistics and the variable-list footers. Where ivreg2's own fit cannot be computed, PIET now refuses
+  instead of showing the engine's two-stage least-squares estimate.
+- `ivreghdfe` runs on that fit with the absorbed effects partialled out of every column. It reads
+  `absorb()` as `reghdfe` does (`i.a`, `a#b`, `name=a`, `savefe`, `replace`, any number of terms,
+  unique prefixes of variable names) and serves `savefirst`, `residuals()`, `by:`, `noconstant`,
+  `small`, `in`, `title()`, `eform()` and the display options. It draws the absorbed degrees-of-freedom
+  table and reghdfe's singleton warning.
+- Stored first stages, reduced forms and systems of the `ivreg2` family are kept as postings no refit
+  can reproduce: after `estimates use`, `test`, `lincom`, `nlcom` and `testparm` read their `e(b)`,
+  `e(V)` and `e(df_r)`, while `predict` and `margins` on such a stage are refused by name.
+- `ivregress`: `absorb()` terms (`i.var`, `a#b`, slope terms, `dfabsorb`, weights), `liml` with every
+  weight type, frequency and importance weights as weights (`e(N)` is the rounded weight sum), `in`
+  ranges and `by:`, `vce(jackknife)` and `vce(bootstrap)` through the prefix commands, GMM `wmatrix()`,
+  `igmm` and `vce(unadjusted)`, HAC with a Bartlett kernel, and `e(J)`, `e(W)` and `e(S)`. Collinear
+  regressors and instruments are omitted as Stata omits them, and the specifications Stata refuses
+  (an endogenous regressor among the excluded instruments without `perfect`, a variable both exogenous
+  and endogenous, the dependent variable among the regressors) are refused with Stata's return codes.
+- The official `xtivreg` is computed in PIET: fixed-effects, between-effects, random-effects (G2SLS and
+  EC2SLS) and first-differences estimators, with their `e()`, first stages and display.
+- `ivprobit` and `ivtobit` take frequency, importance and probability weights and post Stata's stored
+  results, including `r(table)`. `ivtobit` gains its two-step form, `first`, `iterate()`, `in` and
+  `by:`. A separated or non-concave fit now runs to its limit and ends r(430), as Stata's does.
+- The `jackknife` prefix defaults to the command's `_b`, takes `cluster()`, `mse`, `double`, `eclass`,
+  `rclass` and `n()`, and deletes from an r-class command's own `if` and `in` rows.
+
+**Estimation: quantile, nonlinear and GMM**
+
+- `qreg` computes every variance estimator natively: the density methods (fitted, residual, kernel),
+  the bandwidth rules (`hsheather`, `bofinger`, `chamberlain`) and the kernels, for `vce(iid)` and
+  `vce(robust)`, with frequency, importance and probability weights, `in` and `by:`. On problems whose
+  optimum is not unique it now lands on the vertex Stata's simplex ends on and prints Stata's
+  "alternate solutions" note under the same conditions. `margins, dydx()` after `qreg` is answered.
+  Its side fits run concurrently within the thread budget.
+- `nl` follows Stata's iteration: its derivative step, its iteration count and convergence rule
+  (`e(ic)`, `e(converged)`), the variance family `gnr`, `robust`, `cluster`, `hc2` and `hc3`, all four
+  weight types, `lnlsq()`, `variables()`, `iterate()`, `noconstant`, `hasconstant()`, `in`, `by:`,
+  `vce(bootstrap)`, Stata's shipped substitutable-expression programs, Stata's `e()` and `r(table)`.
+  The option checks and return codes are Stata's.
+- `gmm`: `vce(bootstrap)` runs through the bootstrap prefix and takes `level()`, `nodots` and the `bs`
+  spellings; `by:` and `bysort:` are served; `e(seed)` and `e(scoreby)` stay hidden as in Stata.
+
+**Stored results, confidence levels and estimates**
+
+- `estimates save` and `estimates use` now carry the whole `e()` as Stata's file does: the fit's stored
+  results and the names posted over them are written with the model and put back on `use`. `regress`
+  now keeps `e(title)`, `e(model)` and `e(ll)` through a round trip. Older saved files still read.
+- `set level` is honoured. It was ignored by `regress`, `logit`, `probit`, `xtreg` and 22 more fits
+  that take `level()`, which printed 95% limits; with `level(90)` typed, most headed their 90% limits
+  "[95% conf. interval]". Every coefficient table now states the level it was built at. `margins`
+  builds its intervals at `level()` (default `set level`) and `r(level)` and `r(table)` carry it;
+  `stcox` passes `level()` on; `prais`, `reg3`, `xtlogit, fe` and `ppmlhdfe` take `level(#)`.
+  `permute` and `jackknife ..., level(90):` no longer overwrite the session's level.
+- `poisson` and `ppmlhdfe` now build their p-values and limits on the normal distribution, as Stata
+  does (they used t(N - k) under the headings `z` and `P>|z|`).
+- `ppmlhdfe` posts what the package posts beside its coefficients (`e(df)`, `e(df_a)`, `e(N_hdfe)`,
+  `e(num_singletons)`, `e(ic)`, `e(rss)`, `e(absvars)`, `e(separation)` and others), keeps `_cons` when
+  an absorbed variable spans a regressor, refuses unknown options with r(3498) and runs the extra
+  iterations the package's stopping rule asks for. `newey` and `prais` take `in` ranges and `newey`
+  takes `noconstant`.
+- `boottest` posts `r(seed)` when no `seed()` is given; the `ivreghdfe` constant is kept in its WRE
+  bootstrap and its confidence set is posted by test inversion.
+
+**Data management and files**
+
+- `mi` is rebuilt: the data styles and subcommands, `mi estimate` with Rubin's rules (unrestricted-FMI
+  test, every equation's model test, the estimation-sample check), `mi impute regress`, `pmm`, `logit`,
+  `ologit`, `chained` and `mvn`, `mi xeq`, `mi passive`, `mi describe, detail` and `mi test`. Counts,
+  `r(rngstate)`, EM results and iteration counts are Stata's; see "Known gaps" for the imputed values.
+- gtools: `gstats` `hdfe` (gtools' conjugate gradient, its stopping rule and `r(iter)`), `summarize`,
+  `tabstat`, `transform`, `moving`, `range` and `winsor`; `gcollapse` and `fcollapse` options (`merge`,
+  `freq`, `double`, `sumcheck`, `pool`, `rawstat()`); `greshape gather` and `spread`; `glevelsof` with
+  `gen()` and its unsorted order; the Gini coefficient; weights in `gegen`; `fasterxtile`.
+- `geonear` runs its own region search and posts what it leaves in `r()`; `spshape2dta` reads point
+  shapefiles and the `spset` query is answered.
+- File formats: `export` and `import sasxport5` and `sasxport8` (on the recorded examples PIET's files
+  match Stata's byte for byte apart from time stamps), `import dbase` and `export dbase`'s limits,
+  `xmlsave` and `xmluse`, `frames save` and `frames use` as a `.dtas` frameset, `export excel` with
+  `cell()`, `locale()`, `keepcellfmt` and a `sheetmodify` that keeps every cell outside the exported
+  range, `save, all` and `save, emptyok`, `filefilter` EBCDIC; `odbc` answers r(680).
+- `reshape` remembers its definitions and takes `i`, `j`, `xij`, `xi`, `query` and `error` and `@`
+  stubs. New or extended: `egen ma()`, `egen group, truncate()`, `missings table`, `misstable nested`,
+  `mkspline` cubic splines, `splitsample, balance()`. `by:` prefixes now run `centile`, `distinct`,
+  `mdesc`, `missings`, `assert` and `sample` per group. `if` and `in` are served by `decode`, `encode`,
+  `sort`, `strdist`, `_pctile` and `sctorezone`.
+
+**Data Browser, console and speed**
+
+- `browse ... if` shows every selected row with its observation number, up to a 2,000,000-cell budget.
+  `browse idx if idx > 100` on 750 rows used to show the first 50 of the 650 matching rows, numbered
+  1 to 50. Also fixed in the grid: a slow or finished earlier browse could overwrite the current table,
+  a selection longer than one page was treated as paged, a string label that looks like a number ("0")
+  was looked up as a code, an empty selection kept the old cells, and horizontal scrolling redrew every
+  row. A filtered result is not editable.
+- `mi set` no longer shows a raw JSON line, and the `mi` subcommands that print nothing in Stata leave
+  no output block.
+- A do-file run no longer waits up to 100 ms after it has finished.
+- Weighted percentiles share one forward pass and `xtile` assigns groups by binary search beyond 8 cut
+  points: a weighted `xtile, nq(512)` went from 347 ms to 97 ms with the same results.
+  `import delimited` of a 160,000-row file peaks at about 95 MB of memory where it peaked at about
+  140 MB.
+- The macOS disk image no longer carries the frontend's test files (15 MB), as the Linux package does.
+
+**Changes that can move results you already have**
+
+- `poisson` and `ppmlhdfe`: tables built on the normal distribution. On `auto.dta`,
+  `poisson rep78 mpg weight` printed `_cons` p = 0.099 with limits [-.2451478, 2.792309]; it now prints
+  0.094 and [-.2173069, 2.764468], which is what Stata prints.
+- `set level`: tables of the fits listed above that you ran after `set level` now show that level.
+- `ivreghdfe`: `e(rmse)` is `sqrt(rss/df_r)` as Stata posts it, not `sqrt(rss/N)`. In one of PIET's own
+  reference runs it moves from 22.3955 to 23.9911 (`df_r` 820). `ivreg2` and `xtivreg2` are refit in
+  PIET; on the same reference runs their coefficients, standard errors, intervals and statistics move
+  by at most 7.5e-13 relative.
+- `ivreg2` and `xtivreg`: base and omitted terms are posted with `b` and `se` 0, so `_b[]` and
+  `_se[]` read 0 for them, as in Stata.
+- `ivregress` and `ivreg` with frequency or importance weights are fitted as weights: `e(N)` is the
+  (rounded) weight sum, non-integer importance weights are accepted, and negative or non-integer
+  frequency weights are refused.
+- `predict` after a stored first stage of `ivreg2`, `xtivreg2` or `ivreghdfe` now refuses by name. It
+  worked in some plain `ivreg2` cases and gave a silently wrong answer in others.
+- `nl` polishes its estimate to the least-squares minimum after Stata's iteration has converged, and
+  builds the `gnr` variance on Stata's numerical derivative. On a linear model in PIET's own
+  reference run the new coefficients equal the exact least-squares solution to the last bit; the old
+  ones were 6.7e-14 and 1.86e-12 relative away. `e(ic)` and `e(converged)` still follow Stata's rule. A fit whose minimum cannot be
+  resolved to full precision ends with a note and the best point reached.
+- `qreg`: on designs with several optimal solutions the coefficients can move to the vertex Stata's
+  simplex ends on.
+- `ppmlhdfe` with weights runs the iterations the package's stopping rule asks for: in a recorded
+  example `_cons` moves from .17564524769 to .17564528851, where Stata prints .1756453.
+- A number stored as macro text rounds an exact decimal tie away from zero, as Stata does
+  (1768.0289306640625 was held as ...062, Stata holds ...063).
+- Seeded random draws: `sample` is drawn from Stata's stream and `rbinomial()` by Stata's inversion draw
+  where the recorded Stata output identifies it (larger means are refused by name); `splitsample` takes
+  a negative seed by its magnitude. A seeded run can select different observations than under A.2.0.
+- `merge` leaves `r(N)` alone in `r()`, so other `r()` names read missing after it.
+- `mi set M` refuses a resulting M below 0 or above 1000 (r(198)) instead of clamping it, and says when
+  M is unchanged; `mi unregister` prints Stata's single note.
+- `save` and `saveold` refuse a read-only existing file with r(608) and a folder that takes no new
+  file with r(603), as Stata does.
+- `gstats winsor` on an integer variable promotes the type (byte or int to float on a fraction, long to
+  double) instead of refusing.
+
+**Where PIET's last digits differ from Stata's on purpose.** When an exact (rational) computation of
+Stata's own definition shows that PIET's stored number is closer to the exact answer than Stata's is,
+PIET keeps its number and the cell is recorded as a named numeric difference; PIET is not made to copy
+Stata's rounding and no tolerance is widened (rule 7 of `tests/eval/TOLERANCE.md`). Cases so far:
+`ivregress gmm` on the `auto` data, where PIET is about 1e-13 from the exact answer and Stata's own
+error is 2e-9 to 5e-9, `ivreg2`'s `e(F)` and two CUE fits; and `gmm`'s `e(V)`, which differs from
+Stata's by 2e-7 to 3e-7 of the matrix maximum because Stata's `e(G)` is a finite-difference derivative
+and PIET's is exact. In `nl` the stricter fit also keeps `e(b)` up to 1.9e-6 relative away from the
+point where Stata's default stopping rule ends. Where Stata's optimizer stops early, PIET targets the
+optimum, as the policy says.
+
+**Known gaps**: 2,104 cells are still answered "not implemented" and 464 use commands PIET does not
+have; the largest remaining refusal counts are in `regress` options (98 cells), `margins` (79),
+`table` (69) and `codebook` (63). The register of differences found and not yet fixed lists 379
+entries: 154 wrong answers, 69 wrong return codes or error texts, 74 refusals, 55 message differences
+and 4 crashes, besides a handful of performance and tooling entries. Examples that matter to results:
+
+- `predict` after `qreg`, `qreg2` and `nl`, and `predict`, `margins` and `estat` after several of the
+  new IV commands, are incomplete.
+- `gmm` and `nl` fail when the model equation comes from a macro (``gmm `e', instruments(x z)``); the
+  same line typed out runs.
+- `bootstrap _b, ...: gmm ...` (the prefix form) leaves `r(table)` with standard errors that are not
+  the bootstrap's, with return code 0. `gmm, vce(bootstrap)` is correct.
+- `heckman ..., noconstant`, and `zinb` with `exposure()`, `vce(cluster)` or an `if`, run all 300
+  iterations and report no convergence although the fit has converged. This has been so since A.2.0.
+- `mi impute` draws its values from PIET's own generator, so imputed values differ from Stata's even
+  where the counts, `r(rngstate)` and the EM results agree.
+- `nl`'s polish stops short of the minimum on a few fits (with a note), and silently 1.5e-7 to 9.8e-7
+  off on fits that apply `float()` to a parameter.
+- Writers other than `save` (`copy`, `outfile`, `filefilter`, `export delimited`, `export excel`,
+  `zipfile`, `zipsave`) replace a read-only existing file where Stata refuses with r(608).
+- `ivprobit` and `ivtobit` two-step forms refuse a regressor collinear with another (r(1)).
+- After `ppmlhdfe` drops an absorbed category with no positive outcome, `e(sample)` is refused.
+
+Stata's own example datasets (`sysuse auto` and others) are not bundled; PIET's own `fatalities` is.
+Some Stata commands and options remain unsupported, and the policy lists its own follow-ups.
+
+**Checks on this tree:** before publication, the full internal gate on the code of this release
+(the application self-test, the ten wave answer books, 364 frozen
+outputs, 112 engine unit tests, 148 correctness gates, 1,228 interface checks, registry, transport and
+probe checks) passed. In GitHub Actions, as before: the build and tests on macOS, Windows and Ubuntu,
+and the downloads built from the commit at this tag by `.github/workflows/release.yml`.
+
 # PIET A.2.0 / CoBrA 1.2.0 — Stata command compatibility update
 
 PIET expands support for GMM, frame management, postestimation, result tables,

@@ -184,9 +184,12 @@ nlohmann::ordered_json runRecode(const std::string& rawLine, SessionState& sessi
 // and `inspect` (the numeric composition of one column). Both are PIET-native:
 // decode reads session.valueLabels and writes ONE column via `cobra setcol`, and
 // inspect is arithmetic over an mmap'd column, the same reason `isid` is native.
+// `ifExpr` / `inRange`: decode's [if] [in] -- rows outside the sample are "".
 nlohmann::ordered_json runDecode(const std::string& varname,
                                  const std::optional<std::string>& genVar, SessionState& session,
-                                 size_t maxLength = 32000);
+                                 size_t maxLength = 32000,
+                                 const std::optional<std::string>& ifExpr = std::nullopt,
+                                 const std::optional<std::string>& inRange = std::nullopt);
 
 // BUG-370 — xtile / ipolate / tssmooth ma. The engine half of all three already
 // shipped (`cobra eval --xtile/--ipolate/--tsma`, Stata-parity tested in
@@ -235,9 +238,9 @@ nlohmann::ordered_json runTssmoothMa(const std::string& newvar, const std::strin
 // unblocks stream-replay depth for near-zero marginal scope.
 // BUG-042: `ifExpr` restricts BOTH which rows get a real encoded value
 // (matching Stata's `encode ... if COND` — rows failing COND come back
-// missing on `newvar`) AND nothing else (the level->code mapping itself
-// still comes from the whole variable — see egen.cpp's runEgen for why the
-// mapping and the per-row gating are legitimately different scopes).
+// missing on `newvar`), and the codes and label count only the strings the
+// sample holds (vs-stata bank e90ddb7e4085386d; m15 S12e corrected the earlier
+// whole-variable numbering). `in` arrives folded into `ifExpr` as inrange(_n,a,b).
 nlohmann::ordered_json runEncode(const std::string& strvar, const std::string& newvar,
                                   const std::optional<std::string>& lblname, SessionState& session,
                                   const std::optional<std::string>& ifExpr = std::nullopt,
@@ -329,9 +332,12 @@ nlohmann::ordered_json runMksplineSegments(
     const std::vector<std::pair<std::string, eval::OptValue>>& opts,
     const std::vector<char>& inSample);
 
+// `inRange` / `fweightVar`: the cubic form's [in] and [fweight=] (m15 S12e).
 nlohmann::ordered_json runMkspline(const std::string& stubIn, const std::string& srcVarIn,
                                     const std::vector<std::pair<std::string, eval::OptValue>>& opts,
-                                    const std::optional<std::string>& ifExpr, SessionState& session);
+                                    const std::optional<std::string>& ifExpr, SessionState& session,
+                                    const std::optional<std::string>& inRange = std::nullopt,
+                                    const std::optional<std::string>& fweightVar = std::nullopt);
 
 //
 // datamgmt/mvdecode.cpp, integ.cpp, sencode.cpp, fillmissing.cpp, astile.cpp -- verbs that write a column.

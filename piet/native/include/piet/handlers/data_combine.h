@@ -118,6 +118,14 @@ nlohmann::ordered_json runFramePost(const std::string& name, const std::vector<s
 nlohmann::ordered_json runFramePutlabel(const std::vector<std::string>& lblnames,
                                         const std::string& into, SessionState& session);
 nlohmann::ordered_json runFramesDescribe(const std::string& args, SessionState& session);
+// m15 S12e: `frames save FILE, frames(LIST) [replace complevel(#)]` writes the
+// frames into a .dtas frameset, `frames use FILE [, frames(LIST) clear replace]`
+// loads them back ([D] frames save; frames.cpp describes the container).
+nlohmann::ordered_json runFramesSave(const std::string& file, const std::string& framesOpt,
+                                     bool replace, std::optional<int> complevel,
+                                     const std::string& saveOpts, SessionState& session);
+nlohmann::ordered_json runFramesUse(const std::string& file, const std::string& framesOpt,
+                                    bool clear, bool replace, bool swf, SessionState& session);
 nlohmann::ordered_json runFrameDrop(const std::string& name, SessionState& session);
 // `frame NAME: CMD` — runs CMD with NAME as the current dataset, then restores.
 // Mutations persist into the frame, as they do in Stata.

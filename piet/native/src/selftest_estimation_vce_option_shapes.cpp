@@ -885,8 +885,13 @@ void testW2bIvFamily() {
       seed(f);
       Reply r = run(f, a.cmd);
       Reply e = run(f, "display \"`e(cmd)'|\"");
+      // ivreghdfe's own message names no token (w2l_vce_shape.log:3575 "vce(robust) does
+      // not support varnames or other options")
+      const bool hdfeMsg = std::string(a.oracle) == "ivreghdfe_vce_robust_x" &&
+                           r.msg.find("vce(robust) does not support varnames or other options") !=
+                               std::string::npos;
       w2check(r.rc == "198" && r.est.is_null() && e.text == "|" &&
-                  r.msg.find("x1") != std::string::npos,
+                  (r.msg.find("x1") != std::string::npos || hdfeMsg),
               std::string("FU-117 ") + a.oracle + ": `" + a.cmd +
                   "` is r(198) naming the extra token, no e(). Got rc " + r.rc + " e(cmd) `" +
                   e.text + "` " + r.msg);

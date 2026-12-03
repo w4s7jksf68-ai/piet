@@ -63,6 +63,13 @@ struct MlMaxOptions {
     // positive definite A stays concave whatever its pivots, and any other A takes the
     // Marquardt step rather than ending the fit (ivprobit / ivtobit).
     bool spd_concavity = false;
+    // A Cholesky factorization of a numerically singular A can pass on rounding noise.
+    // With this set, an iterate where the stop rule fires is a maximum only when the
+    // generalized-inverse sweep (invsym_kept_columns) keeps every column of A; one that
+    // drops a column is not converged and counts as non-concave (its inverse the
+    // generalized one), and so does a last iterate the iteration limit left on such an
+    // A. Set by the IV-ML fits only (ivml.cpp).
+    bool certify_rank = false;
 };
 
 // ---- the maximizer behind binary_ml_fit, for any likelihood ------------------------

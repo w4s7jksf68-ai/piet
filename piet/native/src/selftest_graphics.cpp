@@ -338,6 +338,14 @@ void testAerGraphX() {
           "AER-GRAPHX (iii): ...and `miles` CONVERTS (x 0.621371192) -> 199.596022 statute "
           "miles. A handler that accepted the flag and returned kilometres answers " +
               fullPrec(km) + " here. Got " + fullPrec(mi));
+    const auto iterationProbe = exec("geodist 40.7 -74 34 -118\n"
+                                     "assert r(iterations) == 6\n"
+                                     "geodist 40.7 -74 40.7 -74\n"
+                                     "assert r(distance) == 0 & r(iterations) == 1\n"
+                                     "geodist 40.7 -74 34 -118, sphere\n"
+                                     "assert missing(r(iterations))\n", s);
+    check(firstError(iterationProbe.blocks).is_null(),
+          "geodist reports ellipsoid iterations and clears them for spherical distance");
     // BUG-426's discriminating arm, and the reason a value check alone is not
     // enough: the OLD handler accepted this spelling and wrote a constant
     // column, which looks like a working command. Stata answers r(198).
@@ -527,6 +535,283 @@ void testAerGraphX() {
           "AER-GRAPHX (viii): ...and the frame gains NO column. A refusal that has already "
           "written half a column leaves the user analysing it after the message scrolls away. "
           "Had " + std::to_string(before) + ", now " + std::to_string(varNames(s).size()));
+  }
+
+  // ── (viii-b) geonear leaves r() where the PACKAGE's own last summarize left it.
+  // The vs-stata bank's setup (StataBE 19.5, geonear 2.0.3): 6 neighbors at
+  // (40+n, -74+n/2), 4 bases at (40.5+n, -73.5+n/3), floats. Every number below
+  // is Stata's record for that cell: what the package's last internal r-class
+  // command saw inside its region search, not a summary of the result columns.
+  {
+    const std::string setup =
+        "clear\nset type float\nset obs 6\ngen nid = _n\ngen nlat = 40 + _n\n"
+        "gen nlon = -74 + _n/2\n"
+        "save gnbank, replace\nclear\nset obs 4\ngen id = _n\ngen lat = 40.5 + _n\n"
+        "gen lon = -73.5 + _n/3\n";
+    // ad92e569abeab309 has its own data: 8 neighbors at (35+1.5n, -80+n), 3 bases
+    // at (38+n, -77+n).
+    const std::string setup8x3 =
+        "clear\nset type float\nset obs 8\ngen nid = _n\ngen nlat = 35 + _n*1.5\n"
+        "gen nlon = -80 + _n\nsave gnbank, replace\nclear\nset obs 3\ngen id = _n\n"
+        "gen lat = 38 + _n\ngen lon = -77 + _n\n";
+    struct Arm {
+      const char* opts;
+      const char* cell;
+      double n, min, max, sum, mean;
+      bool own8x3;
+    };
+    // wide, one neighbor: the summarize that picked base 4's nearest -- row 4 of
+    // the region's (id-ordered) neighbors (3cc5f243319c96e4).
+    // wide, nearcount(2): neighbors in midpoint-distance order, row 3
+    // (ad92e569abeab309). nearcount(3): row 1 (3b31166eda1f72f9).
+    // ellipsoid a() f(.0033528107): f() is the RECIPROCAL flattening, every
+    // pair fails to converge, and the tie over missing distances takes all six
+    // rows (6ecb6922979d1f10).
+    // long, nearcount(2): the bases' distances from the region midpoint
+    // (b4acd7acfe991f71); long within(300): the neighbors' (e77e46fdff16c9cb).
+    const Arm arms[] = {
+        {"", "3cc5f243319c96e4", 1, 4, 4, 4, 4, false},
+        {"nearcount(2)", "ad92e569abeab309", 1, 3, 3, 3, 3, true},
+        {"nearcount(3)", "3b31166eda1f72f9", 1, 1, 1, 1, 1, false},
+        {"ellipsoid a(6378137) f(.0033528107)", "6ecb6922979d1f10", 6, 1, 6, 21, 3.5, false},
+        {"long nearcount(2)", "b4acd7acfe991f71", 4, 57.21257106295614, 171.79357557527243,
+         457.80344952814494, 114.45086238203623, false},
+        // r(sum) 0x1.0f15a023ccedep+10, r(mean) 0x1.69722ada66928p+7
+        {"long within(300)", "e77e46fdff16c9cb", 6, 13.553594496627948, 358.7965260498657,
+         1084.3378991605055, 180.72298319341758, false},
+    };
+    for (const auto& a : arms) {
+      piet::SessionState s(workdir);
+      seed(s);
+      (void)exec(a.own8x3 ? setup8x3 : setup, s);
+      auto r = exec(std::string("geonear id lat lon using gnbank, neighbors(nid nlat nlon) ") +
+                        a.opts + "\n",
+                    s);
+      const std::string tag = std::string("AER-GRAPHX (viii-b) geonear ") + a.opts + " [bank " +
+                              a.cell + "]: ";
+      check(firstError(r.blocks).is_null(), tag + "runs clean. Got `" +
+                                                errText(firstError(r.blocks)) + "`");
+      // A missing result never passes: NaN compares false.
+      auto closeTo = [](double x, double y) {
+        return std::fabs(x - y) <= 1e-9 * std::max(1.0, std::fabs(y));
+      };
+      check(rOf(s, "N") == a.n && closeTo(rOf(s, "min"), a.min) &&
+                closeTo(rOf(s, "max"), a.max) && closeTo(rOf(s, "sum"), a.sum) &&
+                closeTo(rOf(s, "mean"), a.mean) && rOf(s, "sum_w") == a.n,
+            tag + "r(N/min/max/sum/mean) = " + fullPrec(a.n) + "/" + fullPrec(a.min) + "/" +
+                fullPrec(a.max) + "/" + fullPrec(a.sum) + "/" + fullPrec(a.mean) +
+                " as Stata recorded. Got " + fullPrec(rOf(s, "N")) + "/" +
+                fullPrec(rOf(s, "min")) + "/" + fullPrec(rOf(s, "max")) + "/" +
+                fullPrec(rOf(s, "sum")) + "/" + fullPrec(rOf(s, "mean")));
+      check(rOf(s, "nt56") == 2,
+            tag + "r(nt56) = 2: the run timer, on once and again after the one region. Got " +
+                fullPrec(rOf(s, "nt56")));
+    }
+    // ignoreself, the bases being the neighbors themselves (4 at (40.5+n,
+    // -73.5+n/3)): as many bases as neighbors, so the sweep's `count` is the
+    // last r-class command: r(N) = 4 and nothing else (68416350deab9f64).
+    {
+      piet::SessionState s(workdir);
+      seed(s);
+      (void)exec("clear\nset type float\nset obs 4\ngen nid = _n\ngen nlat = 40.5 + _n\n"
+                 "gen nlon = -73.5 + _n/3\nsave gnbank, replace\n"
+                 "rename (nid nlat nlon) (id lat lon)\n",
+                 s);
+      (void)exec("geonear id lat lon using gnbank, neighbors(nid nlat nlon) ignoreself\n", s);
+      check(rOf(s, "N") == 4 && std::isnan(rOf(s, "min")),
+            "AER-GRAPHX (viii-b) geonear ignoreself [bank 68416350deab9f64]: r(N) = 4 from the "
+            "sweep's count, no summarize results. Got N=" +
+                fullPrec(rOf(s, "N")) + " min=" + fullPrec(rOf(s, "min")));
+    }
+    // long nearcount(2) replaces the data with 8 rows of (id, nid, km_to_nid)
+    // (bank b4acd7acfe991f71: N=8, K=3).
+    {
+      piet::SessionState s(workdir);
+      seed(s);
+      (void)exec(setup, s);
+      (void)exec("geonear id lat lon using gnbank, neighbors(nid nlat nlon) long nearcount(2)\n",
+                 s);
+      const std::vector<std::string> vn = varNames(s);
+      check(vn.size() == 3 && hasName(vn, "id") && hasName(vn, "nid") &&
+                hasName(vn, "km_to_nid") && runR(s, "count", "N") == 8,
+            "AER-GRAPHX (viii-b) geonear long nearcount(2) [bank b4acd7acfe991f71]: the data "
+            "become 8 rows of id nid km_to_nid. Got " +
+                joinNames(vn) + " N=" + fullPrec(runR(s, "count", "N")));
+    }
+  }
+
+  // ── (viii-c) geonear takes no qualifier. Its syntax line has a varlist, `using`
+  // and options only, so `if` and `in` are Stata's r(101) before any work: no
+  // column is added and r() is not touched. Running with the condition ignored
+  // would hand every row a neighbor the user asked to leave out.
+  {
+    const std::string setup =
+        "clear\nset type float\nset obs 6\ngen nid = _n\ngen nlat = 40 + _n\n"
+        "gen nlon = -74 + _n/2\n"
+        "save gnbank, replace\nclear\nset obs 4\ngen id = _n\ngen lat = 40.5 + _n\n"
+        "gen lon = -73.5 + _n/3\n";
+    const struct {
+      const char* qual;
+      const char* msg;
+    } quals[] = {{"if id > 1", "if not allowed"},
+                 {"in 1/2", "in range not allowed"},
+                 {"[aw=id]", "weights not allowed"}};
+    for (const auto& q : quals) {
+      piet::SessionState s(workdir);
+      seed(s);
+      (void)exec(setup, s);
+      const size_t before = varNames(s).size();  // before the count: it may set r() itself
+      (void)exec("count if id > 2\n", s);
+      auto r = exec(std::string("geonear id lat lon using gnbank ") + q.qual +
+                        ", neighbors(nid nlat nlon)\n",
+                    s);
+      const nlohmann::ordered_json e = firstError(r.blocks);
+      const std::string tag = std::string("AER-GRAPHX (viii-c) geonear ... ") + q.qual + ": ";
+      check(rcOf(e) == "101" && errText(e) == q.msg,
+            tag + "r(101) \"" + q.msg + "\". Got rc " + rcOf(e) + " `" + errText(e) + "`");
+      const double rN = rOf(s, "N");  // read before varNames(), which runs a command
+      const size_t after = varNames(s).size();
+      check(after == before && rN == 2,
+            tag + "...before any work: no column added, r(N) of the earlier count (2) kept. "
+                  "Got " + std::to_string(after) + " vars (had " + std::to_string(before) +
+                "), r(N)=" + fullPrec(rN));
+    }
+  }
+
+  // ── (viii-e) r() after a FAILED geonear. The package is not r-class, so a
+  // failure after its base-location summaries leaves the last of them in r():
+  // the 4 base longitudes (floats -73.5+n/3). Both bank cells record exactly
+  // these six values. A failure before any summary leaves r() untouched.
+  {
+    const std::string setup =
+        "clear\nset type float\nset obs 6\ngen nid = _n\ngen nlat = 40 + _n\n"
+        "gen nlon = -74 + _n/2\n"
+        "save gnbank, replace\nclear\nset obs 4\ngen id = _n\ngen lat = 40.5 + _n\n"
+        "gen lon = -73.5 + _n/3\n";
+    const struct {
+      const char* line;
+      const char* cell;
+      const char* rc;
+    } fails[] = {{"geonear id lat lon using gnbank, neighbors(nid zz nlon)\n", "9502e3b2b091107b",
+                  "111"},
+                 {"geonear id lat lon using nosuchfile, neighbors(nid nlat nlon)\n",
+                  "896f4b21aaa90798", "601"}};
+    for (const auto& f : fails) {
+      piet::SessionState s(workdir);
+      seed(s);
+      (void)exec(setup, s);
+      auto r = exec(f.line, s);
+      const std::string tag = std::string("AER-GRAPHX (viii-e) geonear failure [bank ") + f.cell +
+                              "]: ";
+      check(rcOf(firstError(r.blocks)) == f.rc,
+            tag + "r(" + f.rc + "). Got rc " + rcOf(firstError(r.blocks)));
+      const double N = rOf(s, "N"), sw = rOf(s, "sum_w"), sum = rOf(s, "sum"),
+                   mean = rOf(s, "mean"), mn = rOf(s, "min"), mx = rOf(s, "max");
+      check(N == 4 && sw == 4 && sum == -0x1.22aaaa8p+8 && mean == -0x1.22aaaa8p+6 &&
+                mn == -0x1.24aaaap+6 && mx == -0x1.20aaaap+6 && std::isnan(rOf(s, "t56")),
+            tag + "r(N/sum_w/sum/mean/min/max) = 4/4/-290.66666412353516/-72.66666603088379/"
+                  "-73.16666412353516/-72.16666412353516 and no r(t56), as Stata recorded. "
+                  "Got " + fullPrec(N) + "/" + fullPrec(sw) + "/" + fullPrec(sum) + "/" +
+                fullPrec(mean) + "/" + fullPrec(mn) + "/" + fullPrec(mx));
+    }
+    {
+      piet::SessionState s(workdir);
+      seed(s);
+      (void)exec(setup, s);
+      (void)exec("count if id > 2\n", s);
+      (void)exec("geonear id lat lon using gnbank, neighbors(nid nlat nlon) wide long\n", s);
+      check(rOf(s, "N") == 2 && std::isnan(rOf(s, "sum")),
+            "AER-GRAPHX (viii-e) geonear `wide long` (refused before any summary): r() is the "
+            "earlier count's, r(N) = 2. Got r(N)=" + fullPrec(rOf(s, "N")));
+    }
+  }
+
+  // ── (viii-f) geonear's switches take no argument. `wid(50)` ran as `wide`
+  // with the 50 thrown away; syntax refuses an argument to a switch, r(198)
+  // "option wid() not allowed" (the name as typed).
+  {
+    const std::string setup =
+        "clear\nset type float\nset obs 6\ngen nid = _n\ngen nlat = 40 + _n\n"
+        "gen nlon = -74 + _n/2\n"
+        "save gnbank, replace\nclear\nset obs 4\ngen id = _n\ngen lat = 40.5 + _n\n"
+        "gen lon = -73.5 + _n/3\n";
+    for (const char* opt : {"wid(50)", "miles(2)", "long(1)", "ignoreself(1)", "e(1)"}) {
+      piet::SessionState s(workdir);
+      seed(s);
+      (void)exec(setup, s);
+      const size_t before = varNames(s).size();
+      auto r = exec(std::string("geonear id lat lon using gnbank, neighbors(nid nlat nlon) ") +
+                        opt + "\n",
+                    s);
+      const nlohmann::ordered_json e = firstError(r.blocks);
+      const std::string typed = std::string(opt).substr(0, std::string(opt).find('('));
+      const std::string want = "option " + typed + "() not allowed";
+      check(rcOf(e) == "198" && errText(e) == want && varNames(s).size() == before,
+            std::string("AER-GRAPHX (viii-f) geonear ... ") + opt + ": r(198) \"" + want +
+                "\" and no column added. Got rc " + rcOf(e) + " `" + errText(e) + "`");
+    }
+  }
+
+  // ── (viii-g) a master that already has a result variable. The package merges
+  // its results onto the master with the old merge, which keeps the master's
+  // values for a variable both have ([D] merge, old syntax: "the master dataset
+  // is held inviolate"): `nid` stays 99, km_to_nid is added. A base id named
+  // like a result collides inside the results before the merge: r(110).
+  {
+    const std::string setup =
+        "clear\nset type float\nset obs 6\ngen nid = _n\ngen nlat = 40 + _n\n"
+        "gen nlon = -74 + _n/2\n"
+        "save gnbank, replace\nclear\nset obs 4\ngen id = _n\ngen lat = 40.5 + _n\n"
+        "gen lon = -73.5 + _n/3\n";
+    {
+      piet::SessionState s(workdir);
+      seed(s);
+      (void)exec(setup + "gen nid = 99\n", s);
+      auto r = exec("geonear id lat lon using gnbank, neighbors(nid nlat nlon)\n", s);
+      const std::vector<std::string> vn = varNames(s);
+      const double kept = countIf(s, "nid == 99");
+      const double dist = countIf(s, "!missing(km_to_nid)");
+      check(firstError(r.blocks).is_null() && kept == 4 && dist == 4,
+            "AER-GRAPHX (viii-g) geonear with nid already in the master: runs, nid keeps 99 in "
+            "all 4 rows, km_to_nid is filled. Got `" + errText(firstError(r.blocks)) + "`, " +
+                fullPrec(kept) + " rows nid==99, " + fullPrec(dist) + " distances; vars " +
+                joinNames(vn));
+    }
+    {
+      piet::SessionState s(workdir);
+      seed(s);
+      (void)exec(setup + "rename id nid\n", s);
+      auto r = exec("geonear nid lat lon using gnbank, neighbors(nid nlat nlon)\n", s);
+      const nlohmann::ordered_json e = firstError(r.blocks);
+      check(rcOf(e) == "110" && errText(e) == "variable nid already defined",
+            "AER-GRAPHX (viii-g) geonear with base id nid and the default stem nid: r(110) "
+            "\"variable nid already defined\". Got rc " + rcOf(e) + " `" + errText(e) + "`");
+    }
+  }
+
+  // ── (viii-d) a location file's checks run in the package's order: constant
+  // within id (459), something left (459), and only then numeric (7). A string
+  // latitude that also varies within one id is the 459, not the 7.
+  {
+    const struct {
+      const char* slat;
+      const char* rc;
+      const char* msg;
+    } cases[] = {{"string(40 + _n)", "459", "slat or nlon not constant within nid group"},
+                 {"\"41\"", "7", "lat/lon variables not numeric for nbor locations"}};
+    for (const auto& c : cases) {
+      piet::SessionState s(workdir);
+      seed(s);
+      (void)exec(std::string("clear\nset obs 4\ngen nid = 1\ngen slat = ") + c.slat +
+                     "\ngen double nlon = -74\nsave gnstr, replace\nclear\nset obs 4\n"
+                     "gen id = _n\ngen double lat = 40.5 + _n\ngen double lon = -73.5 + _n/3\n",
+                 s);
+      auto r = exec("geonear id lat lon using gnstr, neighbors(nid slat nlon)\n", s);
+      const nlohmann::ordered_json e = firstError(r.blocks);
+      check(rcOf(e) == c.rc && errText(e) == c.msg,
+            std::string("AER-GRAPHX (viii-d) geonear nbor slat = ") + c.slat + ": r(" + c.rc +
+                ") \"" + c.msg + "\". Got rc " + rcOf(e) + " `" + errText(e) + "`");
+    }
   }
 
   // ── (ix) cdfplot's last point is EXACTLY 1.0. ─────────────────────────────
@@ -2807,13 +3092,12 @@ void testAerW2OptVocabTwoWay() {
     check(beta.first.find("valid Stata option") != std::string::npos,
           "W2 regress: `vce(hc2)` is refused as a real-but-unwired Stata option, not as a typo -- "
           "got " + beta.first);
-    // joinby's update is served now (vs-stata bank 2226af525d223e5c); geonear's
-    // `long` is the real-but-unwired option this leg probes.
-    const auto unm =
-        runOf(kFatal, "geonear state fatal beertax using \"nowhere.dta\", neighbors(a b c) long");
+    // joinby's update is served now (vs-stata bank 2226af525d223e5c), and so is
+    // geonear's `long` (vs-stata bank b4acd7acfe991f71); codebook's `mv` is the
+    // real-but-unwired option this leg probes.
+    const auto unm = runOf(kFatal, "codebook fatal, mv");
     check(unm.first.find("valid Stata option") != std::string::npos,
-          "W2 geonear: `long` is refused as a real-but-unwired Stata option -- got " +
-              unm.first);
+          "W2 codebook: `mv` is refused as a real-but-unwired Stata option -- got " + unm.first);
     // `be` fits since BUG-1515; `pa` is the xtreg estimator the arm still refuses.
     const auto paq = runOf(kPanel, "xtreg fatal beertax, pa");
     check(paq.first.find("not available") != std::string::npos,

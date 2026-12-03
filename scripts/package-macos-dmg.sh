@@ -44,7 +44,9 @@ mkdir -p "$contents/MacOS" "$resources/sample" dist
 
 cp piet/native/build/piet_native "$contents/MacOS/piet_native"
 cp build/cobra "$resources/cobra"
-cp -R piet/frontend "$resources/frontend"
+mkdir -p "$resources/frontend"
+cp piet/frontend/index.html "$resources/frontend/"
+cp -R piet/frontend/css piet/frontend/js "$resources/frontend/"
 cp piet/packaging/sample/fatalities.csv "$resources/sample/"
 cp piet/packaging/native_bundle/CoBrA.icns "$resources/CoBrA.icns"
 cp LICENSE.txt NOTICE.txt "$resources/"

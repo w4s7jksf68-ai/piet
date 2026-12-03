@@ -604,6 +604,12 @@ static ojson runStcoxM4In(const eval::ParsedCommand& parsed, SessionState& sessi
                                 "unsupported_option");
   P7MleArgv b = buildStArgv("stcox", parsed, session);
   if (b.errored) return b.errorBlock;
+  // BUG-1998: level(#) -- the dispatcher supplies `set level` when it is not typed --
+  // sets the coefficient and hazard-ratio intervals the engine builds (`cobra stcox
+  // --level`); it used to be accepted and dropped, so every table was at 95%.
+  if (!typedLevelOr(parsed.opts, 95.0).has_value())
+    return extended_fit_detail::stataRefusalM4b("level() must be between 10 and 99.99 inclusive", 198);
+  pushLevelIfGivenM4(parsed, b.argv);
   const bool sandwich = std::find(b.argv.begin(), b.argv.end(), "--vce") != b.argv.end() &&
                         std::find(b.argv.begin(), b.argv.end(), "iid") == b.argv.end();
   if (sandwich && (ties != "breslow" || !strataVars.empty()))

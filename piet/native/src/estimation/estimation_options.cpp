@@ -12,7 +12,7 @@ const piet::eval::OptVocab& kVocabCsdid = piet::eval::registerOptVocab(
     {"csdid"}, {{"ivar", "time", "gvar", "method", "comparison", "pscoretrim", "window", "cluster", "long2"},
      {}});
 const piet::eval::OptVocab& kVocabReg3 = piet::eval::registerOptVocab(
-    {"reg3"}, {{"sure", "3sls"},
+    {"reg3"}, {{"sure", "3sls", "level"},
      {}});
 const piet::eval::OptVocab& kVocabBoottest = piet::eval::registerOptVocab(
     {"boottest"}, {{"reps", "seed", "weighttype", "null",
@@ -74,7 +74,7 @@ const piet::eval::OptVocab& kVocabDrdid = piet::eval::registerOptVocab(
 // the postestimation_vocab copy (the one actually READ by runMargins) for the
 // full rationale. Three byte-identical copies must move together.
 const piet::eval::OptVocab& kVocabMargins = piet::eval::registerOptVocab(
-    {"margins"}, {{"at", "dydx", "post", "atmeans"},
+    {"margins"}, {{"at", "dydx", "post", "atmeans", "level"},
      {}});
 const piet::eval::OptVocab& kVocabEstatDurbinalt = piet::eval::registerOptVocab(
     {"estat"}, {{"small", "lags"},
@@ -83,10 +83,10 @@ const piet::eval::OptVocab& kVocabEstatEvent = piet::eval::registerOptVocab(
     {"estat"}, {{"window", "post"},
      {}});
 const piet::eval::OptVocab& kVocabNewey = piet::eval::registerOptVocab(
-    {"newey"}, {{"lag", "force", "level"},
+    {"newey"}, {{"lag", "force", "level", "noconstant"},
      {}});
 const piet::eval::OptVocab& kVocabPrais = piet::eval::registerOptVocab(
-    {"prais"}, {{"corc", "twostep", "rhotype"},
+    {"prais"}, {{"corc", "twostep", "rhotype", "level"},
      {}});
 const piet::eval::OptVocab& kVocabWntestq = piet::eval::registerOptVocab(
     {"wntestq"}, {{"lags"},
@@ -168,7 +168,7 @@ const piet::eval::OptVocab& kVocabCsdid = piet::eval::registerOptVocab(
      // below the prefix floor (and `l` also prefixes long2), so it is declared.
      {{"l", "level"}}});
 const piet::eval::OptVocab& kVocabReg3 = piet::eval::registerOptVocab(
-    {"reg3"}, {{"sure", "3sls"},
+    {"reg3"}, {{"sure", "3sls", "level"},
      {}});
 // sureg's syntax: the options this build does not forward to the fit
 // (iterated SUR, dfk/small corrections, constraints, the corr/BP test) are
@@ -231,7 +231,7 @@ const piet::eval::OptVocab& kVocabDrdid = piet::eval::registerOptVocab(
 // the postestimation_vocab copy (the one actually READ by runMargins) for the
 // full rationale. Three byte-identical copies must move together.
 const piet::eval::OptVocab& kVocabMargins = piet::eval::registerOptVocab(
-    {"margins"}, {{"at", "dydx", "post", "atmeans"},
+    {"margins"}, {{"at", "dydx", "post", "atmeans", "level"},
      {}});
 const piet::eval::OptVocab& kVocabEstatDurbinalt = piet::eval::registerOptVocab(
     {"estat"}, {{"small", "lags"},
@@ -244,10 +244,10 @@ const piet::eval::OptVocab& kVocabEstatEvent = piet::eval::registerOptVocab(
       "estore"},
      {}});
 const piet::eval::OptVocab& kVocabNewey = piet::eval::registerOptVocab(
-    {"newey"}, {{"lag", "force", "level"},
+    {"newey"}, {{"lag", "force", "level", "noconstant"},
      {}});
 const piet::eval::OptVocab& kVocabPrais = piet::eval::registerOptVocab(
-    {"prais"}, {{"corc", "twostep", "rhotype"},
+    {"prais"}, {{"corc", "twostep", "rhotype", "level"},
      {}});
 const piet::eval::OptVocab& kVocabWntestq = piet::eval::registerOptVocab(
     {"wntestq"}, {{"lags"},
@@ -283,7 +283,7 @@ const piet::eval::OptVocab& kVocabIvFirst = piet::eval::registerOptVocab(
 // ppmlhdfe_d, :1336 ppmlhdfe_absorb_d_named). ppmlhdfe's slot only: plain
 // `poisson` has no such option.
 const piet::eval::OptVocab& kVocabPpmlD = piet::eval::registerOptVocab(
-    {"ppmlhdfe"}, {{"d"}, {}});
+    {"ppmlhdfe"}, {{"d", "irr", "eform"}, {}});
 const piet::eval::OptVocab& kVocabPoisson = piet::eval::registerOptVocab(
     {"poisson", "ppmlhdfe", "fepois"}, {{"vce", "vcov", "robust", "cluster", "absorb",
       "offset", "exposure", "noconstant", "nocons", "level"},
@@ -322,7 +322,7 @@ const piet::eval::OptVocab& kVocabCsdid = piet::eval::registerOptVocab(
     {"csdid"}, {{"ivar", "time", "gvar", "method", "comparison", "pscoretrim", "window", "cluster", "long2"},
      {}});
 const piet::eval::OptVocab& kVocabReg3 = piet::eval::registerOptVocab(
-    {"reg3"}, {{"sure", "3sls"},
+    {"reg3"}, {{"sure", "3sls", "level"},
      {}});
 const piet::eval::OptVocab& kVocabBoottest = piet::eval::registerOptVocab(
     {"boottest"}, {{"reps", "seed", "weighttype", "null",
@@ -379,7 +379,7 @@ const piet::eval::OptVocab& kVocabDrdid = piet::eval::registerOptVocab(
 // two would silently drift (IDIOMS Duplication). `atmeans` (FU-94,
 // w2b_estim.log:499/:558/:588) joins the same way, exact spelling only.
 const piet::eval::OptVocab& kVocabMargins = piet::eval::registerOptVocab(
-    {"margins"}, {{"at", "dydx", "post", "atmeans"},
+    {"margins"}, {{"at", "dydx", "post", "atmeans", "level"},
      {}});
 const piet::eval::OptVocab& kVocabEstatDurbinalt = piet::eval::registerOptVocab(
     {"estat"}, {{"small", "lags"},
@@ -388,10 +388,10 @@ const piet::eval::OptVocab& kVocabEstatEvent = piet::eval::registerOptVocab(
     {"estat"}, {{"window", "post"},
      {}});
 const piet::eval::OptVocab& kVocabNewey = piet::eval::registerOptVocab(
-    {"newey"}, {{"lag", "force", "level"},
+    {"newey"}, {{"lag", "force", "level", "noconstant"},
      {}});
 const piet::eval::OptVocab& kVocabPrais = piet::eval::registerOptVocab(
-    {"prais"}, {{"corc", "twostep", "rhotype"},
+    {"prais"}, {{"corc", "twostep", "rhotype", "level"},
      {}});
 const piet::eval::OptVocab& kVocabWntestq = piet::eval::registerOptVocab(
     {"wntestq"}, {{"lags"},

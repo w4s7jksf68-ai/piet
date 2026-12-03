@@ -32,8 +32,10 @@
 // ordered by DESCENDING count, the nested split of the sample by missing /
 // non-missing on each in turn (first 7 variables), as percentages of the sample
 // or counts; r(vars) only.
-// `generate()`, `bypatterns`, `replace` and `clear` are refused by name;
-// `misstable nested` is refused as not implemented.
+// `misstable nested [varlist] [if] [in] [, exok nopreserve]`: the statements of
+// nesting among the missing values (see misstableNested); r(K), r(stmt#),
+// r(stmt1wc), r(vars).
+// `generate()`, `bypatterns`, `replace` and `clear` are refused by name.
 
 #include <algorithm>
 #include <cmath>
@@ -48,6 +50,7 @@
 #include "data/missing.h"  // cecon::missing_kind: `.` versus `.a`-`.z`
 #include "engine/scratch_columns.h"
 #include "language/command_reply_support.h"
+#include "piet/cclass.h"  // resolveCValue: c(linesize)
 #include "piet/datastore.h"
 #include "piet/eval/errors.h"
 #include "piet/eval/exprfns.h"  // applyStataFmt
@@ -104,6 +107,45 @@ struct MtCol {
   long long count = 0;
   const std::vector<char>* d = nullptr;
 };
+
+// reduce_and_sort's order: by count (ascending, or descending for tree and
+// nested), each run of equal counts reordered greedily so that neighbours share
+// missing observations (the first of a run that starts the list is the one
+// sharing most with any other of the run, every later one the one sharing most
+// with its predecessor, ties to the alphabetically first name).
+void orderMissingColumns(std::vector<MtCol>& cols, size_t rows, bool descending) {
+  const auto shared = [rows](const MtCol& a, const MtCol& b) {
+    long long k = 0;
+    for (size_t r = 0; r < rows; ++r) k += (*a.d)[r] && (*b.d)[r];
+    return k;
+  };
+  std::stable_sort(cols.begin(), cols.end(), [descending](const MtCol& a, const MtCol& b) {
+    return descending ? a.count > b.count : a.count < b.count;
+  });
+  for (size_t i0 = 0; i0 + 1 < cols.size();) {
+    size_t i1 = i0;
+    while (i1 + 1 < cols.size() && cols[i1 + 1].count == cols[i0].count) ++i1;
+    for (size_t at = i0; at < i1; ++at) {
+      size_t best = at;
+      long long bestRuns = -1;
+      for (size_t i = at; i <= i1; ++i) {
+        long long runs = -1;
+        if (at == 0) {  // the list's first: most shared with any other of the run
+          for (size_t j = at; j <= i1; ++j)
+            if (j != i) runs = std::max(runs, shared(cols[j], cols[i]));
+        } else {  // later: most shared with the one before
+          runs = shared(cols[i], cols[at - 1]);
+        }
+        if (runs > bestRuns || (runs == bestRuns && cols[i].name < cols[best].name)) {
+          best = i;
+          bestRuns = runs;
+        }
+      }
+      std::swap(cols[at], cols[best]);
+    }
+    i0 = i1 + 1;
+  }
+}
 
 // misstable.ado's mt_tree: one line per leaf of the missing/non-missing split,
 // each column `%10.0f` percent of the sample (`<1` below one, `%` on the first
@@ -293,41 +335,9 @@ ojson misstablePatterns(const eval::ParsedCommand& parsed, SessionState& session
     for (size_t r = 0; r < rows; ++r) c += miss[j][r];
     if (c > 0) cols.push_back({numeric[j], c, &miss[j]});
   }
-  const auto shared = [rows](const Col& a, const Col& b) {
-    long long k = 0;
-    for (size_t r = 0; r < rows; ++r) k += (*a.d)[r] && (*b.d)[r];
-    return k;
-  };
-  if (!asis) {
-    // patterns orders by ascending count, tree by descending (mt_std_parse's
-    // `desire` 1 / -1).
-    std::stable_sort(cols.begin(), cols.end(), [tree](const Col& a, const Col& b) {
-      return tree ? a.count > b.count : a.count < b.count;
-    });
-    for (size_t i0 = 0; i0 + 1 < cols.size();) {
-      size_t i1 = i0;
-      while (i1 + 1 < cols.size() && cols[i1 + 1].count == cols[i0].count) ++i1;
-      for (size_t at = i0; at < i1; ++at) {
-        size_t best = at;
-        long long bestRuns = -1;
-        for (size_t i = at; i <= i1; ++i) {
-          long long runs = -1;
-          if (at == 0) {  // the list's first: most shared with any other of the run
-            for (size_t j = at; j <= i1; ++j)
-              if (j != i) runs = std::max(runs, shared(cols[j], cols[i]));
-          } else {  // later: most shared with the one before
-            runs = shared(cols[i], cols[at - 1]);
-          }
-          if (runs > bestRuns || (runs == bestRuns && cols[i].name < cols[best].name)) {
-            best = i;
-            bestRuns = runs;
-          }
-        }
-        std::swap(cols[at], cols[best]);
-      }
-      i0 = i1 + 1;
-    }
-  }
+  // patterns orders by ascending count, tree by descending (mt_std_parse's
+  // `desire` 1 / -1).
+  if (!asis) orderMissingColumns(cols, rows, tree);
 
   // The distinct missing-value patterns of the incomplete rows, with counts.
   std::map<std::vector<char>, long long> patterns;
@@ -424,26 +434,274 @@ ojson misstablePatterns(const eval::ParsedCommand& parsed, SessionState& session
   return displayBlock(text);
 }
 
+// `misstable nested [varlist] [if] [in] [, exok nopreserve]`: the statements of
+// nesting among the missing values. The variables with a missing value among
+// the sample's incomplete observations are ordered as for `tree` (descending
+// count); C[i][j] is the number of incomplete observations where both i and j
+// are missing. A variable i is nested in an earlier j when C[i][j] == C[i][i]
+// (every missing i is a missing j); its statements are i prefixed to each of
+// j's statements, for every such j not already reached through another, and
+// the single statement (i) when there is none. Statements of a variable that a
+// later variable's chain already covers are dropped. They are listed from the
+// last variable's to the first's, each name joined to the next by " <-> " when
+// the two counts are equal and " -> " otherwise; any variable that ends up in
+// no statement is listed alone after them. r(K) is the number of statements,
+// r(stmt#) each one, r(stmt1wc) the first with every name followed by its
+// count in parentheses, r(vars) the ordered variables.
+ojson misstableNested(const eval::ParsedCommand& parsed, SessionState& session,
+                      const std::vector<std::string>& words) {
+  // nested takes exok and nopreserve only (the other subcommands' options are
+  // refused as Stata's syntax refuses them: "option generate() not allowed")
+  for (const char* no : {"showzeros", "all", "frequency", "asis", "bypatterns", "replace", "clear"})
+    if (hasOpt(parsed.opts, no)) return envError(std::string("option ") + no + " not allowed", 198);
+  if (hasOpt(parsed.opts, "generate")) return envError("option generate() not allowed", 198);
+  const bool exok = hasOpt(parsed.opts, "exok");
+  // nopreserve: the statements are computed without touching the data, so the
+  // data are the same with or without it.
+
+  eval::replaceRClass(session.eval);
+  std::vector<std::string> posted;
+  auto done = [&](const std::string& note) {
+    session.eval.rValues.set("K", 0);
+    eval::declareRPosted(session.eval, "misstable", {"K"});
+    return note.empty() ? ojson::array() : displayBlock(note);
+  };
+  if (!session.hasData()) return done("");
+
+  ScratchColumns scratch(session);
+  std::string qualifier;
+  if (parsed.ifExpr.has_value() && !strutil::trim(*parsed.ifExpr).empty())
+    qualifier += " if " + *parsed.ifExpr;
+  if (parsed.inRange.has_value() && !strutil::trim(*parsed.inRange).empty())
+    qualifier += " in " + *parsed.inRange;
+  const size_t rows = static_cast<size_t>(session.datastore()->nRows());
+  std::vector<char> inSample(rows, 1);
+  if (!qualifier.empty()) {
+    std::string mark;
+    if (auto e = scratch.add("1", qualifier, &mark)) return *e;
+    const auto m = scratch.values(mark);
+    for (size_t r = 0; r < rows; ++r) inSample[r] = std::isnan(m[r]) ? 0 : 1;
+  }
+  double n = 0;
+  for (char c : inSample) n += c ? 1 : 0;
+
+  std::string spec;
+  for (size_t i = 1; i < words.size(); ++i) spec += (spec.empty() ? "" : " ") + words[i];
+  std::vector<std::string> vars;
+  if (spec.empty()) {
+    for (const auto& v : session.datastore()->names())
+      if (!isHiddenColumn(v)) vars.push_back(v);
+  } else {
+    auto vr = loops::expandVarlist(spec, session);
+    if (vr.isError) return vr.error;
+    if (auto e = loops::checkKnownVarlist(vr.tokens, session)) return *e;
+    for (const auto& v : vr.tokens)
+      if (std::find(vars.begin(), vars.end(), v) == vars.end()) vars.push_back(v);
+  }
+  if (vars.empty()) return done("");
+  Datastore* ds = session.datastore();
+  std::vector<std::string> numeric;
+  for (const auto& v : vars)
+    if (ds->dtype(v) != "factor") numeric.push_back(v);
+  if (numeric.empty()) return done("(no numeric variables)");
+  if (n == 0) return done("(no observations)");
+  const auto isMissing = [exok](double x) {
+    return std::isnan(x) && (!exok || cecon::missing_kind(x) == 0);
+  };
+  std::vector<std::vector<char>> miss;
+  for (const auto& v : numeric) {
+    const double* cells = ds->col(v).f64();
+    std::vector<char> col(rows, 0);
+    for (size_t r = 0; r < rows; ++r) col[r] = inSample[r] && isMissing(cells[r]) ? 1 : 0;
+    miss.push_back(std::move(col));
+  }
+  std::vector<MtCol> cols;
+  for (size_t j = 0; j < numeric.size(); ++j) {
+    long long c = 0;
+    for (size_t r = 0; r < rows; ++r) c += miss[j][r];
+    if (c > 0) cols.push_back({numeric[j], c, &miss[j]});
+  }
+  if (cols.empty()) return done("(no missing values)");
+  orderMissingColumns(cols, rows, true);
+
+  const size_t k = cols.size();
+  std::vector<std::string> names;
+  std::vector<std::vector<long long>> C(k, std::vector<long long>(k, 0));
+  for (size_t i = 0; i < k; ++i) {
+    names.push_back(cols[i].name);
+    for (size_t j = 0; j < k; ++j)
+      for (size_t r = 0; r < rows; ++r) C[i][j] += (*cols[i].d)[r] && (*cols[j].d)[r];
+  }
+  std::string varsText;
+  for (size_t i = 0; i < k; ++i) varsText += (i ? " " : "") + names[i];
+  // Within a run of equal counts, the variable right after i should be one
+  // whose missing values coincide with i's; bring the first such one forward.
+  for (size_t i = 0; i + 1 < k; ++i) {
+    const long long target = C[i][i];
+    if (C[i + 1][i + 1] < target || C[i + 1][i] == target) continue;
+    for (size_t c = i + 2; c < k && C[c][c] == target; ++c) {
+      if (C[i][c] != target) continue;
+      std::swap(C[i + 1], C[c]);
+      for (auto& row : C) std::swap(row[i + 1], row[c]);
+      std::swap(names[i + 1], names[c]);
+      break;
+    }
+  }
+
+  // The statements, as chains of variable indices (each chain descending).
+  struct Rule {
+    std::vector<size_t> chain;
+    bool live = true;
+  };
+  std::vector<Rule> rules;
+  std::vector<size_t> first(k, 0), count(k, 0);
+  std::vector<std::vector<size_t>> reached(k);
+  const auto addUnique = [](std::vector<size_t>& into, const std::vector<size_t>& add) {
+    for (size_t v : add)
+      if (std::find(into.begin(), into.end(), v) == into.end()) into.push_back(v);
+  };
+  const auto contains = [](const std::vector<size_t>& list, size_t v) {
+    return std::find(list.begin(), list.end(), v) != list.end();
+  };
+  first[0] = 0;
+  rules.push_back({{0}});
+  count[0] = 1;
+  for (size_t i = 1; i < k; ++i) {
+    first[i] = rules.size();
+    std::vector<size_t> mine;
+    for (size_t jj = i; jj-- > 0;) {
+      if (C[i][jj] != C[i][i] || contains(mine, jj)) continue;
+      for (size_t r = first[jj]; r < first[jj] + count[jj]; ++r) {
+        std::vector<size_t> chain = {i};
+        chain.insert(chain.end(), rules[r].chain.begin(), rules[r].chain.end());
+        rules.push_back({chain});
+        ++count[i];
+      }
+      std::vector<size_t> via = {jj};
+      via.insert(via.end(), reached[jj].begin(), reached[jj].end());
+      addUnique(mine, via);
+    }
+    if (mine.empty()) {
+      rules.push_back({{i}});
+      ++count[i];
+    } else {
+      reached[i] = mine;
+    }
+  }
+  {
+    std::vector<size_t> used;
+    for (size_t i = k; i-- > 0;) {
+      if (contains(used, i)) {
+        for (size_t r = first[i]; r < first[i] + count[i]; ++r) rules[r].live = false;
+      } else {
+        addUnique(used, reached[i]);
+      }
+    }
+  }
+
+  int linesize = 80;
+  if (auto ls = resolveCValue("linesize", session); ls.has_value() && !ls->isString) {
+    try {
+      linesize = std::stoi(ls->text);
+    } catch (...) {
+    }
+  }
+  std::vector<std::string> out;
+  std::vector<std::string> stmts;
+  std::string stmt1wc;
+  // One numbered paragraph: the number right-aligned in 6 columns, then the
+  // statement, wrapped at blanks with continuation lines indented 10 columns.
+  const auto emit = [&](const std::vector<std::string>& pieces) {
+    const std::string num = std::to_string(stmts.size());
+    std::string line(static_cast<size_t>(std::max<int>(0, 6 - static_cast<int>(num.size()))), ' ');
+    line += num + ".  ";
+    const size_t width = static_cast<size_t>(std::max(20, linesize - 2));
+    bool lead = true;
+    for (const auto& p : pieces) {
+      if (!lead && line.size() + 1 + p.size() > width) {
+        out.push_back(line);
+        line = std::string(10, ' ') + p;
+      } else {
+        line += (lead ? "" : " ") + p;
+      }
+      lead = false;
+    }
+    out.push_back(line);
+  };
+  std::vector<char> inStatement(k, 0);
+  for (size_t r = rules.size(); r-- > 0;) {
+    if (!rules[r].live) continue;
+    const auto& ch = rules[r].chain;
+    std::string plain, withCounts;
+    std::vector<std::string> pieces;
+    for (size_t c = 0; c < ch.size(); ++c) {
+      const size_t v = ch[c];
+      inStatement[v] = 1;
+      const std::string vc = names[v] + "(" + std::to_string(C[v][v]) + ")";
+      if (c > 0) {
+        const std::string arrow = C[v][v] == C[ch[c - 1]][ch[c - 1]] ? "<->" : "->";
+        plain += " " + arrow + " ";
+        withCounts += " " + arrow + " ";
+        pieces.push_back(arrow);
+      }
+      plain += names[v];
+      withCounts += vc;
+      pieces.push_back(vc);
+    }
+    stmts.push_back(plain);
+    if (stmts.size() == 1) stmt1wc = withCounts;
+    emit(pieces);
+  }
+  for (size_t v = 0; v < k; ++v) {
+    if (inStatement[v]) continue;
+    stmts.push_back(names[v]);
+    emit({names[v] + "(" + std::to_string(C[v][v]) + ")"});
+  }
+
+  session.eval.rValues.set("K", static_cast<double>(stmts.size()));
+  posted.push_back("K");
+  for (size_t i = 0; i < stmts.size(); ++i) {
+    const std::string key = "stmt" + std::to_string(i + 1);
+    session.eval.rStrings.set(key, stmts[i]);
+    posted.push_back(key);
+  }
+  if (!stmt1wc.empty()) {
+    session.eval.rStrings.set("stmt1wc", stmt1wc);
+    posted.push_back("stmt1wc");
+  }
+  session.eval.rStrings.set("vars", varsText);
+  posted.push_back("vars");
+  eval::declareRPosted(session.eval, "misstable", posted);
+  std::string text;
+  for (const auto& l : out) text += "\n" + l;
+  return displayBlock(text);
+}
+
 }  // namespace
 
 ojson runMisstable(const eval::ParsedCommand& parsed, SessionState& session) {
-  if (auto err = eval::rejectUnknownOptions(parsed.opts, kVocabMisstable.known,
-                                            kVocabMisstable.unimplemented))
-    return ojson(*err);
   std::vector<std::string> words = splitWs(parsed.argText);
   const std::string sub = words.empty() ? std::string() : words.front();
   const auto isAbbrevOf = [&sub](const std::string& full, size_t minLen) {
     return sub.size() >= minLen && sub.size() <= full.size() && full.compare(0, sub.size(), sub) == 0;
   };
+  // nested has no generate() / bypatterns / replace / clear at all: they
+  // reach misstableNested, which refuses them r(198) as Stata's syntax does,
+  // not as options not yet implemented
+  static const std::unordered_set<std::string> kNestedSeen = [] {
+    std::unordered_set<std::string> k = kVocabMisstable.known;
+    k.insert(kVocabMisstable.unimplemented.begin(), kVocabMisstable.unimplemented.end());
+    return k;
+  }();
+  if (auto err = isAbbrevOf("nested", 4)
+                     ? eval::rejectUnknownOptions(parsed.opts, kNestedSeen)
+                     : eval::rejectUnknownOptions(parsed.opts, kVocabMisstable.known, kVocabMisstable.unimplemented))
+    return ojson(*err);
   if (sub.empty())
     return envError("misstable subcommand not specified\nvalid misstable subcommands are "
                     "summarize, patterns, tree, and nested",
                     198);
-  if (isAbbrevOf("nested", 4))
-    return ojson(eval::engineError("`misstable " + sub +
-                                       "` is not implemented in this version of PIET (only "
-                                       "`misstable summarize`, `patterns` and `tree`).",
-                                   "unimplemented"));
+  if (isAbbrevOf("nested", 4)) return misstableNested(parsed, session, words);
   if (isAbbrevOf("patterns", 3)) return misstablePatterns(parsed, session, words, false);
   if (sub == "tree") return misstablePatterns(parsed, session, words, true);
   if (!isAbbrevOf("summarize", 3))

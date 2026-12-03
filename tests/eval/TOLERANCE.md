@@ -84,6 +84,17 @@ never relaxed for engine convenience).
    - **Paperwork per row**: like T4, every T5 manifest row carries a one-line `tolnote` naming the mechanism
      (resampling draws differ between two correct implementations) and
      `ratified_by: T5-RULING 2026-10-13 (User)`.
+7. **Exact arithmetic settles a tie in PIET's favour (User ruling R9, 2026-12-02).** When a stored
+   number differs from Stata's beyond its tier, and an exact (rational or otherwise exact-arithmetic)
+   computation of Stata's own definition shows PIET's value is closer to the exact answer than
+   Stata's, the difference is left as it is: PIET is not degraded to imitate Stata's rounding and no
+   tolerance is widened. The cell is recorded as a named numeric difference with (a) the exact value
+   and the script that computes it, (b) PIET's and Stata's distances from it, (c) a statement that
+   the definition is the same on both sides. The exact computation must be independent of PIET's
+   code path and confirmed by someone other than the implementer. If PIET is the farther side, it is
+   a defect to fix. First cases: nine instrumental-variables cells of the Stata truth bank
+   (`ivregress gmm` on auto, `ivreg2` e(F), two CUE fits) and the fifteen `gmm` cells left on
+   2026-12-01.
 
 ## 4. Process law (User ruling 2026-08-06)
 

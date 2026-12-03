@@ -8,6 +8,7 @@
 #include "pipeline.h"
 #include "options.h"
 #include "handler_declarations.h"
+#include "estimation/ivreghdfe_residuals.h"  // ivreghdfe residuals() / residuals2
 namespace piet::dispatch_detail {
 bool route_estimation(std::string& cmd,
     std::string& cmdTyped,
@@ -93,6 +94,10 @@ bool route_estimation(std::string& cmd,
 
   if (cmd == "ivreg2" || cmd == "xtivreg2") {
     blocks.push_back(ojson(handlers::runIvreg2(parsed, session, cmd)));
+    return true;
+  }
+  if (cmd == "xtivreg") {
+    blocks.push_back(ojson(handlers::runXtivreg(parsed, session)));
     return true;
   }
 
@@ -347,7 +352,12 @@ bool route_estimation(std::string& cmd,
         ojson(handlers::runIvRegress(method, rest, /*allowAbsorb=*/true, "ivregress", session,
                                      /*smallDefault=*/false, /*forceSmall=*/false, &firstReport));
     if (firstReport.is_object() && !firstReport.empty()) blocks.push_back(firstReport);
-    blocks.push_back(std::move(ivBlock));
+    // vce(bootstrap) answers with the bootstrap prefix's blocks (several)
+    if (ivBlock.is_array()) {
+      for (auto& b : ivBlock) blocks.push_back(std::move(b));
+    } else {
+      blocks.push_back(std::move(ivBlock));
+    }
     return true;
   }
 
@@ -364,9 +374,13 @@ bool route_estimation(std::string& cmd,
     // e(df_r) = N-K (G-1 under cluster()), the robust/cluster meat scaled as
     // regress scales it (bank af8d994e: se[mpg] 1131.81 = the asymptotic
     // 1108.63 x sqrt(74/71), df 71).
-    blocks.push_back(
+    // Its notes ("(sum of wgt is 149)" under [aweight=]) print above the table.
+    ojson ivregReport;
+    ojson ivregBlock =
         ojson(handlers::runIvRegress("2sls", parsed, /*allowAbsorb=*/false, "ivregress", session,
-                                     /*smallDefault=*/true, /*forceSmall=*/false)));
+                                     /*smallDefault=*/true, /*forceSmall=*/false, &ivregReport));
+    if (ivregReport.is_object() && !ivregReport.empty()) blocks.push_back(ivregReport);
+    blocks.push_back(std::move(ivregBlock));
     return true;
   }
 
@@ -379,9 +393,18 @@ bool route_estimation(std::string& cmd,
     // plain `ivregress`) but left to the handler's own absorb() reader to
     // enforce/ignore, matching how `reghdfe` itself doesn't hard-require
     // `absorb()` at the dispatch layer either.
-    blocks.push_back(
-        ojson(handlers::runIvRegress("2sls", parsed, /*allowAbsorb=*/true, "ivreghdfe", session,
-                                     /*smallDefault=*/true, /*forceSmall=*/false)));
+    // residuals() / residuals2: the saved variable is announced after the fit
+    handlers::IvreghdfeResidRequest residReq;
+    (void)handlers::parseIvreghdfeResidOption(parsed.opts, residReq);
+    const Datastore* before = session.datastore();
+    const bool residExisted = !residReq.name.empty() && before != nullptr && before->has(residReq.name);
+    // ivreg2's fit computed in PIET, on the engine's absorbed sample (runIvreg2)
+    ojson fit = ojson(handlers::runIvreg2(parsed, session, "ivreghdfe"));
+    const bool fitOk = fit.is_object() && fit.value("type", std::string()) == "estimation";
+    blocks.push_back(std::move(fit));
+    if (fitOk && !residReq.name.empty() &&
+        session.eval.eStrings.get("resid", std::string()) == residReq.name)
+      blocks.push_back(handlers::ivreghdfeResidMutation(session, residReq.name, residExisted));
     return true;
   }
 
@@ -439,7 +462,13 @@ bool route_estimation(std::string& cmd,
 
 
   if (cmd == "mi") {
-    blocks.push_back(ojson(handlers::runMi(parsed, session)));
+    // mi xeq / estimate / passive answer several blocks (their commands' own output)
+    ojson r = handlers::runMi(parsed, session);
+    if (r.is_array()) {
+      for (auto& b : r) blocks.push_back(std::move(b));
+    } else {
+      blocks.push_back(std::move(r));
+    }
     return true;
   }
 
@@ -520,7 +549,12 @@ bool route_estimation(std::string& cmd,
       blocks.push_back(ojson(*err));
       return true;
     }
-    blocks.push_back(ojson(handlers::runIvMl(cmd, parsed, session)));
+    ojson r = ojson(handlers::runIvMl(cmd, parsed, session));
+    if (r.is_array()) {
+      for (auto& b : r) blocks.push_back(std::move(b));  // a fit's table, then r(430)
+    } else {
+      blocks.push_back(std::move(r));
+    }
     return true;
   }
 

@@ -273,6 +273,11 @@ std::string boottestReportM4b(const std::string& preNotes, long long repsAsked, 
     std::snprintf(buf, sizeof(buf), "\n\n%g%% confidence set for null hypothesis expression: ",
                   level);
     out += buf + ciStr;
+    // an unbounded side (a missing bound in r(CI)) gets boottest's note (ado; bank
+    // 6e1240e2 `(−∞, ∞)`)
+    if (ciStr.find("∞") != std::string::npos)
+      out += "\n(A confidence set could not be bounded. Try widening the search range with the "
+             "gridmin() and gridmax() options.)";
   }
   return out;
 }
@@ -769,7 +774,13 @@ ojson runBoottest(const eval::ParsedCommand& parsed, SessionState& session, ojso
       // count for the one absorbed set: its levels less those nested in a
       // cluster variable (the fit reply's `absorbed` / `nested_fe`).
       directSmall = true;
-      directNoCons = true;
+      // ...except that boottest also counts a constant when e(partialcons) is 1
+      // (`cons | e(partialcons)==1`, ado), which ivreghdfe posts when every absorbed
+      // level is nested in a cluster variable (e(df_a) 0, the constant the only thing
+      // partialled out): then the bootstrapped 2SLS keeps its constant (bank 6e1240e2
+      // `absorb(rep78) cluster(rep78)` + `boottest mpg, reps(99)`: r(t) 1.6676274103050213).
+      const double* pc = session.eval.eScalars.find("partialcons");
+      directNoCons = !(pc != nullptr && *pc == 1.0);
       double dfA = 0.0;
       if (lm.result.has_value() && lm.result->is_object() && lm.result->contains("absorbed") &&
           (*lm.result)["absorbed"].is_object() && (*lm.result)["absorbed"].size() == 1) {
@@ -1050,6 +1061,7 @@ ojson runBoottest(const eval::ParsedCommand& parsed, SessionState& session, ojso
       session.eval.rValues.set("df_r", raw["df_r"].get<double>());
     if (raw.contains("p_symmetric") && raw["p_symmetric"].is_number())
       session.eval.rValues.set("p", raw["p_symmetric"].get<double>());
+    std::optional<double> directV;  // r(V), the variance the confidence set is searched on
     if (haveT && raw.contains("se") && raw["se"].is_number() && raw.contains("beta") &&
         raw["beta"].is_number() && raw.contains("null_beta") && raw["null_beta"].is_number()) {
       const double nObs = raw["n_obs"].get<double>();
@@ -1059,6 +1071,7 @@ ojson runBoottest(const eval::ParsedCommand& parsed, SessionState& session, ojso
       const double dfres = nObs - kModel - feDofAdj;
       const double se = raw["se"].get<double>();
       if (!directSmall || dfres > 0) {
+        directV = directSmall ? se * se * (nObs - 1.0) / dfres : se * se;
         eval::EvalMatrix rb;
         rb.rownames = {"r1"};
         rb.colnames = {h0text};
@@ -1069,6 +1082,58 @@ ojson runBoottest(const eval::ParsedCommand& parsed, SessionState& session, ojso
         rv.data.push_back({directSmall ? se * se * (nObs - 1.0) / dfres : se * se});
         session.eval.rMatrices.emplace_back("V", std::move(rv));
         session.eval.rMatrices.emplace_back("b", std::move(rb));
+      }
+    }
+    // r(CI), r(CIstr) and r(plot) after ivreghdfe's WRE bootstrap: the test inversion
+    // of the one-way path (boottestCiM4b), each p-value the same WRE bootstrap re-run
+    // with the null at r on the same draws (bank 6e1240e2: 2^5 enumerated draws,
+    // r(CIstr) "(−∞, ∞)", r(plot) 25 x 2 from -7.0039e12 at p .8125).
+    std::string directCiStr;
+    if (ivWre && lm.stataCmd == "ivreghdfe" && directV.has_value() && raw.contains("reps") &&
+        raw["reps"].is_number()) {
+      auto pAt = [&](double r) -> double {
+        std::vector<std::string> a = args;
+        char rb17[64];
+        std::snprintf(rb17, sizeof(rb17), "%.17g", r);
+        bool replaced = false;
+        for (size_t i = 0; i + 1 < a.size(); ++i)
+          if (a[i] == "--null") {
+            a[i + 1] = rb17;
+            replaced = true;
+          }
+        if (!replaced) {
+          a.push_back("--null");
+          a.push_back(rb17);
+        }
+        try {
+          const ojson rr = runCobraJsonM4(a);
+          if (rr.contains("p_symmetric") && rr["p_symmetric"].is_number() &&
+              rr.contains("n_obs") && rr["n_obs"] == raw["n_obs"])
+            return rr["p_symmetric"].get<double>();
+        } catch (const CobraError&) {
+        }
+        return std::nan("");
+      };
+      if (const auto ci = boottestCiM4b(pAt, raw["beta"].get<double>(), *directV,
+                                        raw["null_beta"].get<double>(),
+                                        static_cast<double>(session.level),
+                                        raw["reps"].get<double>())) {
+        eval::EvalMatrix cm;
+        cm.colnames = {"lo", "hi"};
+        for (const auto& [l, h] : ci->sets) {
+          cm.rownames.push_back(h0text);
+          cm.data.push_back({l, h});
+        }
+        eval::EvalMatrix pm;
+        pm.colnames = {"c1", "c2"};
+        for (size_t k = 0; k < ci->plotX.size(); ++k) {
+          pm.rownames.push_back("r" + std::to_string(k + 1));
+          pm.data.push_back({ci->plotX[k], ci->plotY[k]});
+        }
+        directCiStr = boottestCiStrM4b(*ci);
+        session.eval.rMatrices.emplace_back("CI", std::move(cm));
+        session.eval.rMatrices.emplace_back("plot", std::move(pm));
+        session.eval.rStrings.set("CIstr", directCiStr);
       }
     }
     session.eval.rValues.set("df", 1.0);
@@ -1087,6 +1152,7 @@ ojson runBoottest(const eval::ParsedCommand& parsed, SessionState& session, ojso
     for (const auto& [k, v] : parsed.opts)
       if (k == "seed" && !v.isBool && !trimM4(v.strValue).empty())
         session.eval.rStrings.set("seed", trimM4(v.strValue));
+    if (!bootSeed.has_value()) session.eval.rStrings.set("seed", bootStream.state_string());
     std::vector<std::string> posted = {"NH0s", "reps", "null", "ptol", "level", "p", "df",
                                        "clustvars", "boottype", "weighttype", "statistic",
                                        "robust", "CIstr", "seed", "CI", "plot", "V", "b"};
@@ -1101,7 +1167,7 @@ ojson runBoottest(const eval::ParsedCommand& parsed, SessionState& session, ojso
                raw.contains("df_r") && raw["df_r"].is_number()
                    ? std::optional<double>(raw["df_r"].get<double>())
                    : std::nullopt,
-               std::string());
+               directCiStr);
     return block;
   }
   if (!scoreModel.empty()) {
@@ -1123,6 +1189,7 @@ ojson runBoottest(const eval::ParsedCommand& parsed, SessionState& session, ojso
     session.eval.rStrings.set("boottype", "score"); session.eval.rStrings.set("statistic", "z");
     session.eval.rStrings.set("robust", "robust"); session.eval.rStrings.set("weighttype", raw["weights"].get<std::string>());
     for (const auto& [k, v] : parsed.opts) if (k == "seed" && !v.isBool) session.eval.rStrings.set("seed", trimM4(v.strValue));
+    if (!bootSeed.has_value()) session.eval.rStrings.set("seed", bootStream.state_string());
     eval::declareRPosted(session.eval, "boottest", {"z", "chi2", "p", "df", "reps", "NH0s", "null", "ptol", "level",
       "clustvars", "boottype", "statistic", "robust", "weighttype", "seed", "CI", "CIstr", "plot", "b", "V"});
     ojson block = cobraToEstimationM4(raw, "boottest", &session);
@@ -1161,7 +1228,9 @@ ojson runBoottest(const eval::ParsedCommand& parsed, SessionState& session, ojso
   //    command's vocabulary);
   //  - clustvars, boottype wild, weighttype (the engine's draw type), statistic
   //    t, robust robust (ado, a cluster is set), seed (ado: the seed()
-  //    text; without seed() it is c(seed), which PIET does not have).
+  //    text; without seed() it is c(seed) as the command found it, the generator
+  //    state string the draws start from: vs-stata bank 3c250149 `boottest union,
+  //    nograph` r(seed) XAA00000000013528f6679527f... after `set seed 20261110`).
   //  - b and V (ado, boottest): the numerator R*b - r and
   //    the denominator with boottest's small-sample factor _df/(N-1) divided
   //    OUT (getV: statDenom / smallsample^2, boottest), so
@@ -1346,6 +1415,7 @@ ojson runBoottest(const eval::ParsedCommand& parsed, SessionState& session, ojso
       session.eval.rStrings.set("seed", trimM4(v.strValue));
     }
   }
+  if (!bootSeed.has_value()) session.eval.rStrings.set("seed", bootStream.state_string());
   eval::declareRPosted(session.eval, "boottest",
                        {"NH0s", "reps", "null", "ptol", "level", "p", "df", "df_r", "F", "t",
                         "clustvars", "boottype", "weighttype", "statistic", "robust", "CIstr",

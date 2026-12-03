@@ -98,6 +98,25 @@ ojson runExportExcel(const std::vector<std::string>& varlist, const std::string&
   Datastore* ds = session.datastore();
   const bool replace = hasFlagOpt(opts, "replace");
   const bool noLabel = hasFlagOpt(opts, "nolabel");
+  // `cell(start)`: the upper-left cell of what is written, the first-row names
+  // included (bank 5379733c99ef62f3 cell(C3) fills C3:G76; 0a6250c19d6abcaf
+  // cell(B2) firstrow(variables) puts the names in row 2). `locale()` names the
+  // workbook locale; the bank's en_US export holds the same cells as the
+  // default one (8c9d110b3fab1cd0), and an .xlsx carries its text as UTF-8.
+  xlsx::CellOrigin origin;
+  for (const auto& kv : opts) {
+    if (kv.first == "locale" && (kv.second.isBool || trim(kv.second.strValue).empty()))
+      return eval::errorBlock("syntax_error", "option locale() incorrectly specified", std::nullopt,
+                              std::nullopt, std::nullopt, "r(198)");
+    if (kv.first != "cell") continue;
+    int col = 0, row = 0;
+    const std::string spec = kv.second.isBool ? std::string() : trim(kv.second.strValue);
+    if (!parseCellAddr(spec, &col, &row) || col == 0 || row == 0)
+      return eval::errorBlock("syntax_error", "invalid cell(" + spec + ")", std::nullopt,
+                              std::nullopt, std::nullopt, "r(198)");
+    origin.row = row;
+    origin.col = col - 1;
+  }
   // `firstrow(variables|varlabels)` writes row 1: the names, or each
   // variable's label (its name when it has none). The value takes the
   // abbreviations `var` and `varl` (w2ar dx_exx_first_var `first(var)` rc 0,
@@ -312,8 +331,14 @@ ojson runExportExcel(const std::vector<std::string>& varlist, const std::string&
     // a sheet name that the workbook does not have yet simply gets created
     // ([D] import excel), and there is no
     // workbook to preserve.
-    if (sheetMerge && workbookExists) xlsx::writeSheetInto(path, sheetName, out, header);
-    else xlsx::write(path, out, header, sheetName);
+    // modify keeps the cells outside the exported range; replace rewrites the
+    // whole sheet ([D] import excel, export excel's sheet(, modify|replace)).
+    const bool modify = sheetMergeWord == "modify" || sheetMergeWord == "sheetmodify";
+    // keepcellfmt: the cells written over keep their style and number format.
+    if (sheetMerge && workbookExists)
+      xlsx::writeSheetInto(path, sheetName, out, header, origin, modify,
+                           hasFlagOpt(opts, "keepcellfmt"));
+    else xlsx::write(path, out, header, sheetName, origin);
   } catch (const std::exception& e) {
     return reEchoPath(engineErrorBlock(std::string("export excel: ") + e.what(), "data_io"), path,
                       typed);

@@ -115,11 +115,12 @@ const eval::OptVocab& kVocabGlm = eval::registerOptVocab(
 
 // margins after glm: the two options the covered form uses; the rest of
 // margins' syntax is real Stata this path does not implement.
-// at()/atmeans and a marginlist are answered by the margins grid (runMarginsGrid).
-const std::unordered_set<std::string> kGlmMarginsKnown = {"dydx", "post", "at", "atmeans"};
+// at()/atmeans and a marginlist are answered by the margins grid (runMarginsGrid);
+// level(#) sets every interval (BUG-1997).
+const std::unordered_set<std::string> kGlmMarginsKnown = {"dydx", "post", "at", "atmeans", "level"};
 const std::unordered_set<std::string> kGlmMarginsUnimplemented = {
     "over",       "within",     "predict",  "expression", "eyex",
-    "dyex",   "eydx",      "vce",        "level",      "noestimcheck", "asobserved",
+    "dyex",   "eydx",      "vce",        "noestimcheck", "asobserved",
     "contrast", "pwcompare", "grand",    "nose",       "coeflegend", "noatlegend",
     "asbalanced", "emptycells", "noweights", "continuous", "nochainrule", "mcompare"};
 
@@ -2177,7 +2178,7 @@ ojson runGlmMargins(const eval::ParsedCommand& parsed, SessionState& session) {
     // different answer. `margins, dydx()` without at() keeps the landed path.
     const bool viaGrid = interacted || hasAt || atmeans || !parsed.varlist.empty();
     if (!viaGrid) {
-        static const std::unordered_set<std::string> kLandedKnown = {"dydx", "post"};
+        static const std::unordered_set<std::string> kLandedKnown = {"dydx", "post", "level"};
         std::unordered_set<std::string> landedUnimplemented = kGlmMarginsUnimplemented;
         landedUnimplemented.insert("at");
         landedUnimplemented.insert("atmeans");
@@ -2190,6 +2191,10 @@ ojson runGlmMargins(const eval::ParsedCommand& parsed, SessionState& session) {
     if ((parsed.ifExpr && !parsed.ifExpr->empty()) || (parsed.inRange && !parsed.inRange->empty()) ||
         parsed.weightType.has_value())
         return ojson(eval::refusedCommand("margins", "glm_margins_qualifier"));
+    // BUG-1997: margins' level(#), default c(level) (the grid reads the same option)
+    const std::optional<double> marginsLevel =
+        est_detail::typedLevelOr(parsed.opts, static_cast<double>(session.level));
+    if (!marginsLevel.has_value()) return errRc("level() must be between 10 and 99.99 inclusive", 198);
     std::string dydxRaw;
     bool post = false;
     for (const auto& [k, v] : parsed.opts) {
@@ -2382,6 +2387,7 @@ ojson runGlmMargins(const eval::ParsedCommand& parsed, SessionState& session) {
     for (size_t m = 0; m < M; ++m) {
         if (isBase[m]) continue;
         ojson row = coefRow(names[m], est[m], std::sqrt(MV[m * M + m]));
+        est_detail::rowLimitsAtLevelM4(row, *marginsLevel, false, 0.0);  // BUG-1997
         ct.push_back(row);
         coefs.push_back(ojson{{"name", names[m]}, {"dydx", est[m]}, {"se", row["se"]}});
     }
@@ -2430,6 +2436,7 @@ ojson runGlmMargins(const eval::ParsedCommand& parsed, SessionState& session) {
                                           {"p", nullptr}, {"ci_lo", nullptr}, {"ci_hi", nullptr}});
             } else {
                 tableRows.push_back(coefRow(names[a], est[a], std::sqrt(MV[a * M + a])));
+                est_detail::rowLimitsAtLevelM4(tableRows.back(), *marginsLevel, false, 0.0);
             }
         }
         std::string xvars;
@@ -2442,7 +2449,8 @@ ojson runGlmMargins(const eval::ParsedCommand& parsed, SessionState& session) {
             if (tok.rfind("i.", 0) == 0 || tok.rfind("c.", 0) == 0) tok = tok.substr(2);
             xvars += (xvars.empty() ? "" : " ") + tok;
         }
-        postGlmDydxRClass(session, block, names, est, Vrows, tableRows, xvars, !spec.clusterVar.empty(), &G);
+        postGlmDydxRClass(session, block, names, est, Vrows, tableRows, xvars, !spec.clusterVar.empty(),
+                          *marginsLevel, &G);
     }
     return blocks;
 }

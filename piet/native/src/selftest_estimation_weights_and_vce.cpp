@@ -9,6 +9,7 @@
 // read through a 9-digit `display`. JSON access goes through is_object()/
 // contains()/try-catch so a wrong shape is a FAIL, never an abort.
 #include "selftest_feature_cases.h"
+#include "selftest_support.h"  // selftestValidateDir
 
 #include <cmath>
 #include <cstdio>
@@ -1619,11 +1620,227 @@ void testW2EstimOpts() {
               "q75_iid :238; quantile(25) -> .25), and the block's `tau` key stays (main: `.`). "
               "Got `" + q25s.text + "` `" + q50s.text + "` `" + q75s.text + "` `" + qps.text + "`");
     }
-    // A vce() qreg does not implement is refused at rc 198, never run as iid.
+    // qreg's kernel density VCE (m15 S6a; it was refused before): `vce(robust,
+    // kernel)` is the epanechnikov kernel with the hsheather bandwidth (bank
+    // 7c8f0eab / c0b76408: e(denmethod) kernel, e(kernel), e(kbwidth)); its values
+    // are pinned on the bank's own data below.
     Reply qk = run(s, "qreg y x1 x2, vce(robust, kernel)");
-    w2check(qk.rc == "198" && !qk.est.is_object(),
-            "w2b qreg vce(robust, kernel): refused rc 198 (only fitted/hsheather is "
-            "implemented). Got rc " + qk.rc + " " + qk.msg);
+    Reply qkStr = run(s, "display \"`e(denmethod)'|`e(kernel)'|`e(bwmethod)'|`e(vce)'\"");
+    w2check(qk.rc == "0" && qkStr.text == "kernel|epanechnikov|hsheather|robust" &&
+                coefOf(qk.est, "x1", "se") > 0 && std::isnan(sessionValue(s, "e(sparsity)")) &&
+                sessionValue(s, "e(kbwidth)") > 0,
+            "w2b qreg vce(robust, kernel): rc 0, `kernel|epanechnikov|hsheather|robust`, "
+            "e(sparsity) missing, e(kbwidth) > 0. Got rc " + qk.rc + " `" + qkStr.text + "` " +
+                qk.msg);
+
+    // ── m15 S6a: qreg on the vs-stata bank's data, from tests/validate/: auto.hbin
+    // (Stata's auto.dta) and nlsw88.hbin (the bank's nlsw88.dta through `cobra
+    // import-dta`; git-ignored like every .hbin); a declared skip where a fixture is
+    // absent. Each value is Stata's recorded one, cell id beside it.
+    const std::string autoFix = selftestValidateDir() + "/auto.hbin";
+    const std::string nlswFix = selftestValidateDir() + "/nlsw88.hbin";
+    const bool haveAuto = std::ifstream(autoFix).good(), haveNlsw = std::ifstream(nlswFix).good();
+    if (!haveAuto)
+      w2skip("m15 S6a qreg auto.dta arms (need tests/validate/auto.hbin)", "fixture not found at " + autoFix);
+    if (!haveNlsw)
+      w2skip("m15 S6a qreg nlsw88.dta arms (need tests/validate/nlsw88.hbin)",
+             "fixture not found at " + nlswFix);
+    {
+      piet::SessionState b(workdir);
+      auto useFix = [&](const std::string& file) { (void)run(b, "use \"" + file + "\", clear"); };
+      auto num = [&](const std::string& expr) { return sessionValue(b, expr); };
+      auto str = [&](const std::string& macro) { return run(b, "display \"`" + macro + "'\"").text; };
+      // The vertex qreg's simplex ends on when the optimum is not unique: its start
+      // (rows sorted by the WLS fit's check loss), the last of equally steep edges,
+      // the near end of a flat line search (qregStartOrder, solveQuantileLp).
+      // Every density method, bandwidth rule and kernel family the bank holds.
+      struct VceArm {
+        const char* cell;
+        const char* line;
+        double v11, sparsity, kbwidth;  // NaN: missing in Stata's record / not posted
+      };
+      auto checkVce = [&](const VceArm& v, double rtolV) {
+        Reply r = run(b, v.line);
+        const double v11 = num("el(e(V),1,1)"), sp = num("e(sparsity)"), kb = num("e(kbwidth)");
+        const bool spOk = std::isnan(v.sparsity) ? std::isnan(sp) : close(sp, v.sparsity, 1e-10);
+        const bool kbOk = std::isnan(v.kbwidth) ? std::isnan(kb) : close(kb, v.kbwidth, 1e-10);
+        w2check(r.rc == "0" && close(v11, v.v11, rtolV) && spOk && kbOk,
+                std::string("m15 S6a qreg VCE (bank ") + v.cell + ") `" + v.line + "`: e(V)[1,1] " +
+                    fmt(v.v11) + ", e(sparsity) " + fmt(v.sparsity) + ", e(kbwidth) " +
+                    fmt(v.kbwidth) + ". Got rc " + r.rc + " " + fmt(v11) + " " + fmt(sp) + " " +
+                    fmt(kb) + " " + r.msg);
+      };
+      if (haveNlsw) {
+        useFix(nlswFix);
+        Reply a = run(b, "qreg wage tenure ttl_exp union, vce(iid)");
+        w2check(a.rc == "0" && close(num("_b[union]"), 1.5022329645359762, 1e-10) &&
+                    str("e(basis)") == "1807 877 432 1522" &&
+                    close(num("e(sum_adev)"), 2474.0162811992072, 1e-12),
+                "m15 S6a qreg vertex (bank 16d5ee8b): _b[union] 1.5022329645359762, e(basis) "
+                "`1807 877 432 1522`, e(sum_adev) 2474.0162811992072. Got rc " + a.rc + " " +
+                    fmt(num("_b[union]")) + " `" + str("e(basis)") + "`");
+        Reply a1 = run(b, "qreg wage tenure ttl_exp union, quantile(.1)");
+        Reply a2 = run(b, "qreg wage tenure ttl_exp union, quantile(.25) vce(robust)");
+        const double bu25 = num("_b[union]");
+        w2check(a1.rc == "0" && a2.rc == "0" && close(bu25, 1.1188589675136156, 1e-10),
+                "m15 S6a qreg vertex (bank 944b8e8a): q(.25) vce(robust) _b[union] "
+                "1.1188589675136156. Got " + fmt(bu25));
+        const VceArm big[] = {
+            {"949b9dfe", "qreg wage tenure ttl_exp union, vce(robust, kernel(parzen))",
+             0.00048423024554615474, kNaN, 1.1953415498285087},
+            {"2d9798b9", "qreg wage tenure ttl_exp union, vce(iid, kernel(epanechnikov) bofinger)",
+             0.000577061268972516, 9.41258284868052, 2.2102087066477223},
+            {"2abac6e6", "qreg wage tenure ttl_exp [fw=grade], quantile(.5) vce(robust)",
+             3.595864123246676e-05, kNaN, kNaN},
+        };
+        for (const VceArm& v : big) checkVce(v, 1e-9);
+        // qreg's own vce() rules (qreg.ado VCEParse): residual is iid-only (r(184)).
+        Reply rr = run(b, "qreg wage tenure ttl_exp, vce(robust, residual)");
+        w2check(rr.rc == "184",
+                "m15 S6a qreg vce(robust, residual) is r(184). Got rc " + rr.rc + " " + rr.msg);
+      }
+      if (haveAuto) {
+        useFix(autoFix);
+        Reply f = run(b, "qreg price i.rep78 mpg");
+        w2check(f.rc == "0" && close(num("_b[4.rep78]"), 923.7142857142862, 1e-10) &&
+                    str("e(basis)") == "61 24 36 65 22 40",
+                "m15 S6a qreg vertex (bank f862c65a): `qreg price i.rep78 mpg` _b[4.rep78] "
+                "923.7142857142862, e(basis) `61 24 36 65 22 40` (two edges tie on the start "
+                "vertex; the later one). Got " + fmt(num("_b[4.rep78]")) + " `" + str("e(basis)") + "`");
+        // Stata's log stops on a flat line search there and prints "note: alternate
+        // solutions exist." (bank f862c65a); nolog prints no log and no note. The
+        // block carries the text once, without the "note: " the renderer adds.
+        Reply fq = run(b, "qreg price i.rep78 mpg, nolog");
+        const ojson fw = f.est.is_object() ? f.est.value("warnings", ojson()) : ojson();
+        w2check(fw == ojson::array({"alternate solutions exist."}) && fq.rc == "0" &&
+                    fq.est.is_object() && !fq.est.contains("warnings"),
+                "m15 S6a qreg note (bank f862c65a): warnings [\"alternate solutions exist.\"], none "
+                "under nolog. Got " + fw.dump() + " / " + (fq.est.is_object() ? fq.est.value("warnings", ojson()).dump() : std::string("-")));
+        // `set iterlog off` drops the log, and with it the note, as nolog does; an
+        // explicit `log` overrides it (_parse_iterlog). `log nolog` is r(198).
+        auto noted = [](const Reply& r) { return r.est.is_object() && r.est.contains("warnings"); };
+        (void)run(b, "set iterlog off");
+        Reply ilOff = run(b, "qreg price i.rep78 mpg");
+        Reply ilLog = run(b, "qreg price i.rep78 mpg, log");
+        (void)run(b, "set iterlog on");
+        Reply ilOn = run(b, "qreg price i.rep78 mpg");
+        Reply ln = run(b, "qreg price i.rep78 mpg, log nolog");
+        w2check(ilOff.rc == "0" && !noted(ilOff) && noted(ilLog) && noted(ilOn) && ln.rc == "198" &&
+                    ln.msg.find("log or nolog") != std::string::npos,
+                "m15 S6a qreg iteration log: no note under `set iterlog off`, the note with `log` and "
+                "after `set iterlog on`; `log nolog` r(198). Got " + std::to_string(noted(ilOff)) +
+                    std::to_string(noted(ilLog)) + std::to_string(noted(ilOn)) + " rc " + ln.rc + " " + ln.msg);
+        // The side fits at tau -/+ h obey the core budget (CECON_NUM_THREADS; 1 = run
+        // them on the calling thread); e(b) and e(V) do not depend on it, bit for bit.
+        {
+          const char* prior = std::getenv("CECON_NUM_THREADS");
+          const std::string priorValue = prior ? prior : "";
+#ifndef _WIN32
+          setenv("CECON_NUM_THREADS", "1", 1);
+#else
+          _putenv_s("CECON_NUM_THREADS", "1");
+#endif
+          auto eMat = [&b](const char* nm) {
+            const auto* m = b.eval.findClassMatrix('e', nm);
+            return m ? m->data : std::vector<std::vector<double>>();
+          };
+          Reply one = run(b, "qreg price mpg weight, vce(robust)");
+          const auto b1 = eMat("b"), v1 = eMat("V");
+#ifndef _WIN32
+          if (prior) setenv("CECON_NUM_THREADS", priorValue.c_str(), 1);
+          else unsetenv("CECON_NUM_THREADS");
+#else
+          _putenv_s("CECON_NUM_THREADS", priorValue.c_str());
+#endif
+          Reply all = run(b, "qreg price mpg weight, vce(robust)");
+          const bool same = !b1.empty() && !v1.empty() && b1 == eMat("b") && v1 == eMat("V");
+          w2check(one.rc == "0" && all.rc == "0" && same,
+                  "m15 S6a qreg side fits under CECON_NUM_THREADS=1 (on the calling thread): e(b) "
+                  "and e(V) equal the unlimited run's bit for bit. Got rc " + one.rc + "/" + all.rc +
+                      " same " + std::to_string(same));
+        }
+        const VceArm arms[] = {
+            {"b140a6f8", "qreg price mpg weight, vce(robust)", 3164.58896758268, kNaN, kNaN},
+            {"7c8f0eab", "qreg price mpg weight, vce(iid, kernel(epanechnikov))", 20944.822788451842,
+             8446.034024378638, 2299.804483351137},
+            {"aa4b1aff", "qreg price mpg weight, vce(iid, residual)", 8313.173734913631,
+             5321.056984638124, kNaN},
+            {"d40fe9cd", "qreg price mpg weight, vce(robust, kernel(gaussian) bofinger)",
+             25555.89470118152, kNaN, 2801.1012806631866},
+            {"c0b76408", "qreg price mpg weight, vce(robust, kernel(biweight) hsheather)",
+             8386.441516451083, kNaN, 2299.804483351137},
+            {"51974bdf", "qreg price mpg weight, vce(iid, kernel(epan2))", 6488.091725736313,
+             4700.812966799338, 2299.804483351137},
+        };
+        for (const VceArm& v : arms) checkVce(v, 1e-10);
+        (void)run(b, "generate w = 1 + mod(_n,3)");
+        Reply pw = run(b, "qreg price mpg weight [pweight=w]");
+        w2check(pw.rc == "0" && close(num("el(e(V),1,1)"), 5625.028477567417, 1e-10) &&
+                    num("e(sum_w)") == 149.0 && str("e(vce)") == "robust" && std::isnan(num("e(f_r)")),
+                "m15 S6a qreg pweight (bank 77f96049): pweights imply vce(robust), e(V)[1,1] "
+                "5625.028477567417, e(sum_w) 149, e(f_r) missing. Got rc " + pw.rc + " " +
+                    fmt(num("el(e(V),1,1)")) + " " + pw.msg);
+        // `in`, `if` and the line's own e(cmdline) and r(table) (no nested command line)
+        Reply in3 = run(b, "qreg price mpg weight in 1/3");
+        Reply inq = run(b, "qreg price mpg weight if foreign==0 in 1/60, quantile(.4)");
+        w2check(in3.rc == "498" && inq.rc == "0" && num("e(N)") == 52.0 &&
+                    close(num("_b[mpg]"), 145.81985294117646, 1e-10) &&
+                    close(num("el(e(V),1,1)"), 8447.271742034583, 1e-10) &&
+                    close(num("el(r(table),1,1)"), 145.81985294117646, 1e-10) &&
+                    str("e(cmdline)") == "qreg price mpg weight if foreign==0 in 1/60, quantile(.4)",
+                "m15 S6a qreg if/in (bank 9755776f r(498) on 3 rows; eb509d00: e(N) 52, _b[mpg] "
+                "145.81985294117646, e(V)[1,1] 8447.271742034583, r(table) and e(cmdline) as typed). "
+                "Got rc " + in3.rc + "/" + inq.rc + " " + fmt(num("_b[mpg]")) + " `" +
+                    str("e(cmdline)") + "`");
+        Reply q2 = run(b, "qreg2 price mpg weight if foreign==0");
+        w2check(q2.rc == "0" && close(num("el(r(table),1,1)"), 252.77906976744106, 1e-10) &&
+                    str("e(cmdline)") == "qreg2 price mpg weight if foreign==0",
+                "m15 S6a qreg2 if (bank 191f5cef): r(table)[1,1] 252.77906976744106 and e(cmdline) "
+                "`qreg2 price mpg weight if foreign==0`. Got rc " + q2.rc + " " +
+                    fmt(num("el(r(table),1,1)")) + " `" + str("e(cmdline)") + "`");
+        Reply fv = run(b, "qreg price i.foreign##c.mpg weight");
+        Reply lab = run(b, "display \"`r(label1)'|`r(label4)'\"");
+        (void)run(b, "local q_cn : colnames r(table)");
+        const std::string cn = run(b, "display \"`q_cn'\"").text;
+        w2check(fv.rc == "0" && cn.find("0b.foreign#co.mpg") != std::string::npos &&
+                    lab.text == "(base)|(base)",
+                "m15 S6a qreg fv names (bank 65e3eb97): the base cell `0b.foreign#co.mpg`, r(table) "
+                "posted with r(label1) r(label4) `(base)`. Got rc " + fv.rc + " `" + cn + "` `" +
+                    lab.text + "`");
+        Reply by = run(b, "by foreign, sort: qreg price mpg weight");
+        w2check(by.rc == "0" && num("e(N)") == 22.0 && str("e(cmdline)") == "qreg price mpg weight" &&
+                    str("e(basis)") == "57 65 64",
+                "m15 S6a by: qreg (bank 0ba52338): the last group's e(N) 22, e(cmdline) `qreg price "
+                "mpg weight`, e(basis) `57 65 64`. Got rc " + by.rc + " " + fmt(num("e(N)")) + " `" +
+                    str("e(cmdline)") + "` `" + str("e(basis)") + "` " + by.msg);
+        // margins after qreg: dydx() is served from e(b)/e(V); every other form keeps
+        // its own r(198) refusal (not the generic r(199) "margins is not supported").
+        (void)run(b, "quietly qreg price mpg weight i.foreign");
+        Reply mAll = run(b, "margins");
+        (void)run(b, "quietly qreg price mpg weight i.foreign");
+        Reply mFor = run(b, "margins foreign");
+        (void)run(b, "quietly qreg price mpg weight i.foreign");
+        Reply mDy = run(b, "margins, dydx(mpg)");
+        w2check(mAll.rc == "198" && mAll.msg.find("marginlist") != std::string::npos &&
+                    mFor.rc == "198" && mFor.msg.find("margins foreign") != std::string::npos &&
+                    mDy.rc == "0",
+                "m15 S6a margins after qreg: `margins` and `margins foreign` r(198) with their own "
+                "reason, `margins, dydx(mpg)` rc 0. Got " + mAll.rc + " `" + mAll.msg + "` / " +
+                    mFor.rc + " `" + mFor.msg + "` / " + mDy.rc);
+        // qreg.ado VCEParse: an empty kernel() is a string option left unset, so the
+        // density method stays fitted.
+        Reply ek = run(b, "qreg price mpg weight, vce(iid, kernel())");
+        w2check(ek.rc == "0" && str("e(denmethod)") == "fitted" && str("e(kernel)").empty(),
+                "m15 S6a qreg vce(iid, kernel()): an empty kernel() is not given, e(denmethod) "
+                "fitted. Got rc " + ek.rc + " `" + str("e(denmethod)") + "` `" + str("e(kernel)") + "`");
+        // an option qreg does not take is the one the refusal names
+        Reply nh = run(b, "qreg price mpg weight, vce(iid, kernel) noheader");
+        w2check(nh.rc == "198" && nh.msg.find("noheader") != std::string::npos &&
+                    nh.msg.find("vce(") == std::string::npos,
+                "m15 S6a qreg ..., vce(iid, kernel) noheader: r(198) naming noheader, not vce(). "
+                "Got rc " + nh.rc + " `" + nh.msg + "`");
+      }
+    }
 
     // probit_r_nocons, w2b_estim.log:706 `|.4484790120538529|.1031705727505295|2|`
     // (T3). Main: rc 1 "[bad_input] unrecognized option '--no-intercept'".

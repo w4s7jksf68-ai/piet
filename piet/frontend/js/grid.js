@@ -237,6 +237,8 @@ export class VirtualizedGrid {
     this._editable = false;       // toggled by setEditable(); `edit` vs `browse`
     this._editingCell = null;     // {row, col} currently open in an input, or null
     this._windowed = false;       // `browse … in f/l` or `… if` → window fully seeded, never fetch
+    this._rowOffset = 0;          // observation number of a contiguous selection's first row, less one
+    this._obs = null;             // observation number of each row of an `if` selection
 
     this._headerEl = null;
     this._bodyEl   = null;
@@ -248,15 +250,19 @@ export class VirtualizedGrid {
                                    // pool is torn down and rebuilt if this changes
     this._rowH     = ROW_H_FALLBACK; // measured from a real .browser-cell in _build()
     this._modeEl   = null;        // mode badge in the bar
+    this._noteEl   = null;        // "showing the first N of M" when a selection is cut short
 
     this._scrollRaf = null;
+    this._lastScrollTop = 0;
 
     this._build();
   }
 
   /** Enable/disable cell editing (the `edit` command sets true; `browse` false). */
   setEditable(on) {
-    this._editable = !!on && !!this._commitCell;
+    // A filtered result carries display positions, while a write takes a row
+    // in the original dataset. Only an unfiltered result maps them directly.
+    this._editable = !!on && !!this._commitCell && !this._windowed;
     this._container.classList.toggle('grid-editable', this._editable);
     if (this._modeEl) {
       this._modeEl.textContent = this._editable ? 'EDIT' : 'BROWSE';
@@ -276,8 +282,23 @@ export class VirtualizedGrid {
     // rows from the full dataset — set on every load() so a later plain browse
     // clears it and resumes normal lazy paging.
     this._windowed = !!browseResult.windowed;
+    this._rowOffset = this._windowed ? browseResult.offset ?? 0 : 0;
+    // The rows of an `if` selection are not contiguous: the block names each one.
+    this._obs = this._windowed && Array.isArray(browseResult.obs) ? browseResult.obs : null;
+    // A selection too large for one block arrives cut short, with its full size.
+    const matched = this._windowed ? browseResult.n_rows_matched ?? this._nRows : this._nRows;
+    this._noteEl.hidden = !(matched > this._nRows);
+    this._noteEl.textContent = this._noteEl.hidden ? '' :
+      `Showing the first ${this._nRows.toLocaleString('en-US')} of ` +
+      `${matched.toLocaleString('en-US')} selected observations`;
+    this.setEditable(browseResult.editable);
     this._cache.clear();
-    this._pending.clear();
+    // A previous browse can still be waiting on the same offset. Its callbacks
+    // belong to its own request set and must not populate this result's cache.
+    this._pending = new Set();
+    this._editingCell = null;
+    this._bodyEl.scrollTop = 0;
+    this._emptyEl.hidden = this._nRows !== 0;
     // The `browse`/`edit` command embeds only a preview (the first 50 rows) in
     // this block, whereas window 0 spans up to PAGE_SIZE rows. Seeding the cache
     // with a partial preview would make _ensureWindow(0) treat window 0 as fully
@@ -334,6 +355,11 @@ export class VirtualizedGrid {
     this._modeEl.textContent = this._editable ? 'EDIT' : 'BROWSE';
     closeBar.appendChild(this._modeEl);
 
+    this._noteEl = document.createElement('span');
+    this._noteEl.className = 'browser-note';
+    this._noteEl.hidden = true;
+    closeBar.appendChild(this._noteEl);
+
     // Header
     this._headerEl = document.createElement('div');
     this._headerEl.className = 'browser-header';
@@ -342,6 +368,8 @@ export class VirtualizedGrid {
     this._bodyEl = document.createElement('div');
     this._bodyEl.className = 'browser-body';
     this._bodyEl.setAttribute('role', 'grid');
+    this._bodyEl.setAttribute('aria-label', 'Observations');
+    this._bodyEl.tabIndex = 0;
 
     this._spacerT = document.createElement('div');
     this._spacerT.className = 'browser-spacer';
@@ -349,6 +377,11 @@ export class VirtualizedGrid {
     this._spacerB = document.createElement('div');
     this._spacerB.className = 'browser-spacer';
 
+    this._emptyEl = document.createElement('p');
+    this._emptyEl.className = 'browser-empty';
+    this._emptyEl.textContent = 'No observations';
+    this._emptyEl.hidden = true;
+    this._bodyEl.appendChild(this._emptyEl);
     this._bodyEl.appendChild(this._spacerT);
     this._bodyEl.appendChild(this._spacerB);
 
@@ -375,7 +408,7 @@ export class VirtualizedGrid {
       // a simple property set; deferring it causes a visible 1-frame desync).
       this._headerEl.scrollLeft = this._bodyEl.scrollLeft;
 
-      if (this._scrollRaf) return;
+      if (this._bodyEl.scrollTop === this._lastScrollTop || this._scrollRaf !== null) return;
       this._scrollRaf = requestAnimationFrame(() => {
         this._scrollRaf = null;
         this._syncScroll();
@@ -407,7 +440,7 @@ export class VirtualizedGrid {
     if (!column) return;
     this._editingCell = { row, col };
 
-    const winStart = Math.floor(row / PAGE_SIZE) * PAGE_SIZE;
+    const winStart = this._windowStart(row);
     const win = this._cache.get(winStart);
     const raw = win?.rows?.[row - winStart]?.[col];
 
@@ -423,8 +456,9 @@ export class VirtualizedGrid {
     input.select();
 
     let done = false;
+    const pending = this._pending;
     const finish = (commit) => {
-      if (done) return;
+      if (done || pending !== this._pending) return;
       done = true;
       this._editingCell = null;
       const newText = input.value;
@@ -462,14 +496,16 @@ export class VirtualizedGrid {
       value = num;
     }
 
+    const pending = this._pending;
     try {
       const res = await this._commitCell(column.name, row, value);
+      if (pending !== this._pending) return;
       if (res && res.type === 'error') {
         this._syncScroll();
         return;
       }
       // Optimistically update the cached cell, then re-render.
-      const winStart = Math.floor(row / PAGE_SIZE) * PAGE_SIZE;
+      const winStart = this._windowStart(row);
       const win = this._cache.get(winStart);
       if (win && win.rows[row - winStart]) {
         win.rows[row - winStart][col] = value;
@@ -499,6 +535,7 @@ export class VirtualizedGrid {
     const gutter = document.createElement('div');
     gutter.className = 'browser-cell browser-gutter browser-header-cell';
     gutter.textContent = '#';
+    gutter.title = 'Observation number';
     row.appendChild(gutter);
 
     for (const col of this._columns) {
@@ -514,15 +551,27 @@ export class VirtualizedGrid {
 
   // ── Scroll sync ────────────────────────────────────────────────────────────
 
-  _syncScroll() {
-    if (!this._nRows || !this._columns.length) return;
+  _windowStart(row) {
+    // A qualified browse supplies all selected rows as one block, regardless
+    // of size. Only an unqualified browse uses pages from /api/browse.
+    return this._windowed ? 0 : Math.floor(row / PAGE_SIZE) * PAGE_SIZE;
+  }
 
+  _syncScroll() {
     const scrollTop = this._bodyEl.scrollTop;
+    this._lastScrollTop = scrollTop;
+    if (!this._nRows || !this._columns.length) {
+      this._spacerT.style.height = '0px';
+      this._spacerB.style.height = '0px';
+      this._renderRows(0, -1);
+      return;
+    }
+
     const clientH   = this._bodyEl.clientHeight;
     const visibleRows = Math.ceil(clientH / this._rowH);
-    const totalH      = this._nRows * this._rowH;
 
-    const topRow    = Math.floor(scrollTop / this._rowH);
+    // WebKit's elastic scrolling can report offsets outside the data extent.
+    const topRow    = Math.max(0, Math.min(this._nRows - 1, Math.floor(scrollTop / this._rowH)));
     const renderTop = Math.max(0, topRow - VISIBLE_BUFFER);
     const renderBot = Math.min(this._nRows - 1, topRow + visibleRows + VISIBLE_BUFFER);
 
@@ -531,12 +580,10 @@ export class VirtualizedGrid {
     this._spacerB.style.height = `${(this._nRows - renderBot - 1) * this._rowH}px`;
 
     // Fetch required window(s)
-    const winStart = Math.floor(renderTop / PAGE_SIZE) * PAGE_SIZE;
-    this._ensureWindow(winStart);
-    if (winStart + PAGE_SIZE <= this._nRows) {
-      // prefetch depth = PREFETCH windows ahead (each one, not only the farthest)
-      for (let k = 1; k <= PREFETCH; k++) {
-        const ws = winStart + PAGE_SIZE * k;
+    if (!this._windowed) {
+      const first = this._windowStart(renderTop);
+      for (let k = 0; k <= PREFETCH; k++) {
+        const ws = first + PAGE_SIZE * k;
         if (ws < this._nRows) this._ensureWindow(ws);
       }
     }
@@ -548,24 +595,20 @@ export class VirtualizedGrid {
   _ensureWindow(winStart) {
     if (winStart < 0 || winStart >= this._nRows) return;
     if (this._cache.has(winStart) || this._pending.has(winStart)) return;
-    // A windowed result (`browse … in f/l` or `… if`) has its complete window
-    // already seeded in window 0; GET /api/browse can't honor in/if and would
-    // return wrong rows from the full dataset. Never fetch — any uncached row
-    // renders blank/"." (explicit-missing beats silent-wrong, Doctrine ①).
-    if (this._windowed) return;
-
-    this._pending.add(winStart);
+    const pending = this._pending;
+    pending.add(winStart);
     // Request exactly the browsed columns, in the browsed order — otherwise the
     // backend returns every column in dataset order and the rows misalign with
     // this._columns (e.g. `beertax`/`fatal` would read the wrong cells).
     const vars = this._columns.map(c => c.name);
     this._fetchPage(winStart, PAGE_SIZE, vars).then(result => {
-      this._pending.delete(winStart);
+      if (pending !== this._pending) return;
+      pending.delete(winStart);
       this._cacheWindow(winStart, result);
       this._evictOldWindows();
       this._syncScroll();
     }).catch(() => {
-      this._pending.delete(winStart);
+      pending.delete(winStart);
     });
   }
 
@@ -614,9 +657,9 @@ export class VirtualizedGrid {
 
   /** Refresh a pooled row <div> in place to show absolute row index `i`. */
   _updateRowEl(rowEl, i) {
-    rowEl._gutterEl.textContent = String(i + 1);
+    rowEl._gutterEl.textContent = String(this._obs ? this._obs[i] : this._rowOffset + i + 1);
 
-    const winStart = Math.floor(i / PAGE_SIZE) * PAGE_SIZE;
+    const winStart = this._windowStart(i);
     const win = this._cache.get(winStart);
     const rowData = win ? win.rows[i - winStart] : undefined;
 
@@ -646,7 +689,9 @@ export class VirtualizedGrid {
         cell.classList.add('cell-missing');
       } else if (col.dtype === 'factor') {
         const levels = col.levels ?? win.columns[c]?.levels ?? [];
-        cell.textContent = levels[val] ?? String(val);
+        // The native bridge sends decoded strings. Only a numeric code from a
+        // client that supplies codes needs a lookup (a literal "0" is a label).
+        cell.textContent = typeof val === 'number' ? levels[val] ?? String(val) : val;
       } else {
         // A15: render through the variable's Stata display format instead of
         // the raw JS double (e.g. "1.3700000000...") — never crash, never

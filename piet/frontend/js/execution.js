@@ -131,8 +131,6 @@ export function createExecutionController({ getClient, getGrid, editor, layout, 
           // other three — close them first (registry-driven, same as every
           // other openX()).
           closeAllOverlays('browser-overlay');
-          // editable iff the backend flagged it (the `edit` command); browse = read-only
-          getGrid().setEditable(!!browseBlock.editable);
           await getGrid().load(browseBlock);
           getGrid().show();
         } else {

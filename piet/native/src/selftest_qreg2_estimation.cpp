@@ -183,23 +183,23 @@ void testW2E3Qreg2() {
   {
     // A non-unique median optimum (two groups of 20, each median anywhere between
     // its 10th and 11th value): qreg posts its fit with the vertex-invariant iid
-    // e(V) and e(sum_adev) (w2j M10/F05), and notes the non-uniqueness.
+    // e(V) and e(sum_adev) (w2j M10/F05). Whether the final vertex is flat does not
+    // decide the "alternate solutions" note: Stata prints it inside its iteration
+    // log when a line search stops on a flat stretch (bank f862c65a prints it twice;
+    // 6eaac02b ends on a flat optimum and prints none), so it is pinned below on
+    // f862c65a's own fit, not here (m15 S6a round 2).
     piet::SessionState s(workdir);
     for (const char* c : {"clear", "set obs 40", "generate double y = _n", "generate double d = _n > 20"})
       (void)piet::dispatch(c, s);
     std::string rc = "0";
-    bool noted = false;
-    for (const auto& b : piet::dispatch("qreg y d", s)) {
+    for (const auto& b : piet::dispatch("qreg y d", s))
       if (b.is_object() && b.value("type", std::string()) == "error") rc = piet::eval::coarseRc(b);
-      if (b.is_object() && b.contains("warnings") && b["warnings"].is_array() && !b["warnings"].empty())
-        noted = true;
-    }
     const double* adev = s.eval.eScalars.find("sum_adev");
     bool hasV = false;
     for (const auto& kv : s.eval.eMatrices)
       if (kv.first == "V") hasV = true;
-    w2check(rc == "0" && hasV && adev != nullptr && std::fabs(*adev - 100.0) < 1e-9 && noted,
-            "qreg: a non-unique median optimum posts e(V), e(sum_adev) 100 and a note. Got rc " + rc);
+    w2check(rc == "0" && hasV && adev != nullptr && std::fabs(*adev - 100.0) < 1e-9,
+            "qreg: a non-unique median optimum posts e(V) and e(sum_adev) 100. Got rc " + rc);
   }
   struct Arm {
     const char* line;

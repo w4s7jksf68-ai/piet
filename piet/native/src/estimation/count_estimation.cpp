@@ -334,6 +334,90 @@ bool esampleInstallMlMask(SessionState& session, LastModel& lm, ojson& raw) {
   return esampleInstallMlMask(session, lm, raw, nullptr);
 }
 
+// See the call in runPoisson. The package's options as its syntax line and manual list
+// them, each from its shortest accepted spelling (capital letters of the syntax line;
+// `nocon` and `save` measured in the bank); `implemented` marks the ones this build
+// runs. A typed key arrives either as a full name (the dispatcher resolves the
+// spellings Stata accepts) or as typed.
+std::optional<ojson> ppmlhdfeOptionRefusalM4(const eval::ParsedCommand& parsed,
+                                             const std::string& absorbRaw) {
+  struct Opt {
+    const char* name;
+    size_t min;
+    bool implemented;
+  };
+  static const Opt kOptions[] = {
+      {"vce", 3, true},          {"cluster", 2, true},     {"exposure", 3, true},
+      {"offset", 3, true},       {"absorb", 1, true},      {"d", 1, true},
+      {"level", 1, true},        {"noconstant", 5, true},  {"nocons", 5, true},
+      {"vcov", 4, true},  // this build's own spelling of vce()
+      {"eform", 2, true},        {"irr", 2, true},         {"guess", 5, false},
+      {"tolerance", 3, false},   {"maxiterations", 5, false}, {"separation", 3, false},
+      {"d2", 2, false},          {"noabsorb", 3, false},   {"itolerance", 4, false},
+      {"timeit", 4, false},      {"verbose", 1, false},    {"nolog", 5, false},
+      {"log", 3, false},         {"tagsep", 6, false},     {"zvarname", 4, false},
+      {"r2", 2, false},          {"keepsingletons", 7, false}, {"acceleration", 5, false},
+      {"transform", 3, false},   {"prune", 5, false},      {"poolsize", 4, false},
+      {"dofadjustments", 3, false}, {"groupvar", 6, false}, {"rre", 3, false},
+      {"residuals", 3, false},   {"algorithm", 3, false},  {"slopemethod", 5, false},
+      {"precondition", 7, false}, {"condition", 4, false},
+      {"noci", 4, false},        {"nopvalues", 4, false},  {"noomitted", 6, false},
+      {"vsquish", 3, false},     {"noemptycells", 7, false}, {"baselevels", 4, false},
+      {"allbaselevels", 7, false}, {"nofvlabel", 7, false}, {"fvwrap", 6, false},
+      {"fvwrapon", 8, false},    {"cformat", 7, false},    {"pformat", 7, false},
+      {"sformat", 7, false},     {"nolstretch", 5, false}, {"coeflegend", 5, false},
+  };
+  const auto match = [](const std::string& typed) -> const Opt* {
+    for (const Opt& o : kOptions) {
+      const std::string name = o.name;
+      if (typed.size() >= o.min && typed.size() <= name.size() &&
+          name.compare(0, typed.size(), typed) == 0)
+        return &o;
+    }
+    return nullptr;
+  };
+  const auto invalid = [](const std::string& what) {
+    return stataRefusalM4b("Invalid options: " + what, 3498);
+  };
+  for (const auto& [k0, v] : parsed.opts) {
+    std::string k = k0;
+    for (auto& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    // robust with an argument is r(198) "option robust not allowed" (oracle
+    // w2l_vce_shape_det.log:2913 ppmlhdfe_robust_val `absorb(id) robust(x1)`); bare, it
+    // is one more unknown word (bank afc3be82).
+    if (k == "robust" && !v.isBool) return stataRefusalM4b("option robust not allowed", 198);
+    const Opt* o = match(k);
+    if (o == nullptr) return invalid(k0);
+    if (std::string(o->name) == "verbose" && !v.isBool) {
+      const std::string arg = trimM4(v.strValue);
+      char* end = nullptr;
+      (void)std::strtol(arg.c_str(), &end, 10);
+      if (arg.empty() || end == nullptr || *end != '\0')
+        return stataRefusalM4b("verbose() invalid -- invalid number", 3598);
+    }
+    if (!o->implemented)
+      return ojson(eval::errorBlock(
+          "unsupported_option",
+          std::string("Option `") + o->name + "` is a valid ppmlhdfe option that this version of "
+              "PIET does not implement.",
+          std::nullopt, std::nullopt, std::nullopt, "r(198)"));
+  }
+  if (const size_t comma = absorbRaw.find(','); comma != std::string::npos) {
+    for (const std::string& word : splitTokensM4(absorbRaw.substr(comma + 1))) {
+      const std::string name = word.substr(0, word.find('('));
+      const bool savefe = name.size() >= 4 && name.size() <= 6 &&
+                          std::string("savefe").compare(0, name.size(), name) == 0;
+      if (!savefe) return invalid(word);
+      return ojson(eval::errorBlock(
+          "unsupported_option",
+          "absorb(..., savefe) is a valid ppmlhdfe option that this version of PIET does not "
+          "implement.",
+          std::nullopt, std::nullopt, std::nullopt, "r(198)"));
+    }
+  }
+  return std::nullopt;
+}
+
 // `dMutationOut` (BUG-1251): ppmlhdfe's d/d() adds a column to the live frame after
 // the fit; the handler still returns the one estimation block and writes the
 // data_mutation announcing the column here, for the caller to push as its own block
@@ -364,6 +448,20 @@ ojson runPoisson(const std::string& stataCmd, const eval::ParsedCommand& parsed,
         "option `absorb` not allowed — real Stata's `poisson` has no absorb() option; use "
         "`ppmlhdfe` for a fixed-effects Poisson (PPML) fit.",
         "unsupported_option");
+  }
+
+  // ppmlhdfe's own parser ends an option it does not know with r(3498) "Invalid
+  // options: <opt>", not r(198) (vs-stata bank 0515b663 `zznotanoption`, b581d515 `n`
+  // and its siblings `no` `noc` `noco` -- noconstant starts at `nocon` --, b0f382e0
+  // `vc(cluster sid)`, afc3be82 `robust`, which the package does not have), and the same
+  // for a word after absorb()'s comma (0f4bb263 `absorb(sid, s)`, `sa`, `sav`; `save`
+  // and longer are its savefe). verbose() with something that is not a number is
+  // r(3598) (98b1e87c `v(cluster sid)`). An option the package has and this build does
+  // not implement keeps its r(198) by name.
+  if (stataCmd == "ppmlhdfe") {
+    if (auto refusal = ppmlhdfeOptionRefusalM4(parsed, feRaw)) return *refusal;
+    if (const size_t comma = feRaw.find(','); comma != std::string::npos)
+      feRaw = trimM4(feRaw.substr(0, comma));
   }
 
   // ppmlhdfe `d` / `d(newvar)`: save the sum of the fixed effects
@@ -540,7 +638,7 @@ ojson runPoisson(const std::string& stataCmd, const eval::ParsedCommand& parsed,
           "forwarded).",
           "unsupported_option");
     }
-    if (k == "level" && !v.isBool && stataCmd != "poisson") {
+    if (k == "level" && !v.isBool && stataCmd != "poisson" && stataCmd != "ppmlhdfe") {
       return engineErrorBlockM4(
           "Option `level` is a valid Stata option that this version of PIET does not yet "
           "implement for `" + stataCmd + "` (same stdout/exit-code masking gap as noconstant "
@@ -551,9 +649,21 @@ ojson runPoisson(const std::string& stataCmd, const eval::ParsedCommand& parsed,
   // poisson's level(#), iterate(#) and irr (bank e140142b `poisson ..., level(90)`,
   // 2ca6271a `iterate(0)`, 990889c5 `irr`). level(#) and irr set how the table is
   // reported (the engine is never given --level, above); iterate(#) is ml's.
+  // ppmlhdfe's level(#) likewise (BUG-1999: it was refused, while `set level` already
+  // reached its table below).
   std::optional<double> poissonLevel;
   std::optional<int> poissonIterate;
   bool poissonIrr = false;
+  if (stataCmd == "ppmlhdfe") {
+    for (const auto& [k, v] : parsed.opts) {
+      if (k != "level" || v.isBool) continue;
+      const std::optional<double> lv = typedLevelOr({{k, v}}, 95.0);
+      if (!lv.has_value())
+        return ojson(eval::errorBlock("engine_error", "level() must be between 10 and 99.99 inclusive",
+                                      std::nullopt, std::nullopt, std::nullopt, std::string("r(198)")));
+      poissonLevel = *lv;
+    }
+  }
   if (stataCmd == "poisson") {
     for (const auto& [k, v] : parsed.opts) {
       if (k == "level" && !v.isBool) {
@@ -579,6 +689,13 @@ ojson runPoisson(const std::string& stataCmd, const eval::ParsedCommand& parsed,
     }
     if (poissonIterate.has_value() && sawAbsorb) poissonIterate.reset();
   }
+  // ppmlhdfe's irr (eform is its other name): the same table in the incidence-rate
+  // metric, the constant included (bank b843e2d8 `ppmlhdfe fatal beertax unemp,
+  // absorb(sid) ir`: r(table) beertax .78454103, _cons 1867.0273, eform 1; e(b) stays
+  // in the coefficient metric).
+  if (stataCmd == "ppmlhdfe")
+    for (const auto& [k, v] : parsed.opts)
+      if ((k == "irr" || k == "eform") && v.isBool && v.boolValue) poissonIrr = true;
 
   // kVocabPpmlD is ppmlhdfe's own slot: the shared count-model set plus `d`.
   const std::unordered_set<std::string>& known =
@@ -814,17 +931,25 @@ ojson runPoisson(const std::string& stataCmd, const eval::ParsedCommand& parsed,
     }
   }
   // (after e(b) is cached from the block above: the table only)
-  // level(#): the interval b -/+ invnormal(1 - (1 - level/100)/2) se; irr: exp() of
-  // b, se scaled by exp(b), and of the interval (z and p unchanged), the row marked
-  // eform so r(table) carries eform 1. e(b) stays in the coefficient metric.
-  if ((poissonLevel.has_value() || poissonIrr) && block.contains("coeftable") &&
-      block["coeftable"].is_array()) {
-    const double zc = poissonLevel.has_value() ? cecon::z_critical(1.0 - *poissonLevel / 100.0) : 0.0;
+  // poisson and ppmlhdfe head their tables `z` / `P>|z|` and build the interval on
+  // the normal (bank 7e0e14c8 `poisson rep78 mpg weight`: _cons P>|z| 0.094,
+  // [-.2173069, 2.764468]; a87098f1 ppmlhdfe: hours [.001126, .0069158]). The
+  // engine's fit is fixest's fepois, whose p-values and limits are t(N - k) ones
+  // (0.099, [-.2451478, 2.792309] for that _cons), so the table's are rebuilt here
+  // at the level in force: level(#), else `set level`. fepois keeps the engine's.
+  // irr: exp() of b, se scaled by exp(b), and of the interval (z and p unchanged),
+  // the row marked eform so r(table) carries eform 1. e(b) stays in the
+  // coefficient metric.
+  const bool stataTable = stataCmd == "poisson" || stataCmd == "ppmlhdfe";
+  if (stataTable && block.contains("coeftable") && block["coeftable"].is_array()) {
+    const double tableLevel = poissonLevel.value_or(static_cast<double>(session.level));
+    const double zc = cecon::z_critical(1.0 - tableLevel / 100.0);
     for (auto& row : block["coeftable"]) {
       if (!row.is_object() || !row.contains("b") || !row["b"].is_number()) continue;
       const double b = row["b"].get<double>();
       const double se = row.contains("se") && row["se"].is_number() ? row["se"].get<double>() : 0.0;
-      if (poissonLevel.has_value() && se > 0) {
+      if (se > 0) {
+        row["p"] = normalPvalue(b / se);
         row["ci_lo"] = b - zc * se;
         row["ci_hi"] = b + zc * se;
       }
@@ -837,6 +962,7 @@ ojson runPoisson(const std::string& stataCmd, const eval::ParsedCommand& parsed,
         row["eform"] = true;
       }
     }
+    if (tableLevel != 95.0) block["level"] = tableLevel;
     // the whole table is in the IRR metric: a base column too is 1 with eform 1
     // (bank a7d4526c `poisson ... i.year, vce(cluster sid) irr`)
     if (poissonIrr) block["coef_metric"] = "irr";
@@ -1822,6 +1948,7 @@ ojson runXtPoissonLogit(const std::string& cobraCmd, const std::string& stataCmd
     argv.push_back("robust");
   }
 
+  std::optional<double> xtlogitLevel;  // xtlogit, fe: level(#), applied to the table below
   for (const auto& [k, v] : parsed.opts) {
     if ((k == "noconstant" || k == "nocons") && v.isBool && v.boolValue) {
       return engineErrorBlockM4(
@@ -1846,12 +1973,14 @@ ojson runXtPoissonLogit(const std::string& cobraCmd, const std::string& stataCmd
         argv.push_back(v.strValue);
         continue;
       }
-      return engineErrorBlockM4(
-          "Option `level` is a valid Stata option that this version of PIET does not yet "
-          "implement for `" + stataCmd + "` (the engine's xtlogit CLI has no --level surface — "
-          "live-verified: `cobra xtlogit --level` hard-errors 'unrecognized option', exit 3, "
-          "with a clean empty stdout).",
-          "unsupported_option");
+      // BUG-1999: xtlogit, fe (clogit) takes level(#) -- the dispatcher supplies `set
+      // level` when it is not typed. The engine has no --level, so its normal 95% table
+      // is rebuilt at the level below.
+      xtlogitLevel = typedLevelOr({{k, v}}, 95.0);
+      if (!xtlogitLevel.has_value())
+        return ojson(eval::errorBlock("engine_error", "level() must be between 10 and 99.99 inclusive",
+                                      std::nullopt, std::nullopt, std::nullopt, std::string("r(198)")));
+      continue;
     }
   }
 
@@ -1884,6 +2013,8 @@ ojson runXtPoissonLogit(const std::string& cobraCmd, const std::string& stataCmd
   block["estimator"] = stataCmd + "_fe";
   block["depvar"] = y;
   fillCoeftableStatsM4(block);
+  if (xtlogitLevel.has_value() && block.contains("coeftable"))
+    limitsAtLevelM4(block["coeftable"], *xtlogitLevel, false, 0.0);
   static const char* kXtFields[] = {"n_groups", "n_dropped_const", "n_dropped_missing",
                                     "n_dropped_size"};
   for (const char* k : kXtFields) {

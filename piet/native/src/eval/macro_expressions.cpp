@@ -27,6 +27,7 @@
 #include "piet/eval/exprfns.h"
 #include "piet/eval/pyeval.h"
 #include "piet/eval/pyvalue.h"
+#include "piet/stata_format.h"  // fmt::fixedHalfAway
 #include "piet/strutil.h"
 #include "piet/regex_scans.h"
 #include "core/ident.h"  // Unicode names: the shared identifier byte tests
@@ -402,9 +403,12 @@ std::string stataLocalRealText(double d) {
     eText = buf;
   }
   const int eDigits = static_cast<int>(eText.find('e')) - 1;  // mantissa digits (minus the '.')
+  // Fixed point rounds an exact decimal tie away from zero, as Stata's formats do
+  // (vs-stata bank 1cd46f49 `binscatter price weight, controls(i.rep78)`: e(graphcmd)
+  // writes the bin mean 1768.0289306640625 as 1768.028930664063, and f38245fe writes
+  // 5242.3331298828125 as 5242.333129882813; printf's ties go to even: ...062, ...812).
   if (a < 1.0) {
-    std::snprintf(buf, sizeof(buf), "%.16f", a);
-    std::string f(buf);  // "0.dddddddddddddddd" or "1.0000000000000000" after rounding
+    std::string f = piet::fmt::fixedHalfAway(a, 16);  // "0.dddddddddddddddd" or "1.0000000000000000"
     if (f[0] == '0') {
       const size_t firstNz = f.find_first_not_of('0', 2);
       const int fixedSig = firstNz == std::string::npos ? 0 : static_cast<int>(f.size() - firstNz);
@@ -419,8 +423,7 @@ std::string stataLocalRealText(double d) {
   std::snprintf(buf, sizeof(buf), "%.0f", std::floor(a));
   const int k = static_cast<int>(std::strlen(buf));
   if (k > 16) return sign + eText;
-  std::snprintf(buf, sizeof(buf), "%.*f", 16 - k, a);
-  std::string f(buf);
+  std::string f = piet::fmt::fixedHalfAway(a, 16 - k);
   const size_t dot = f.find('.');
   if ((dot == std::string::npos ? f.size() : dot) > 16) return sign + eText;
   if (dot != std::string::npos) {

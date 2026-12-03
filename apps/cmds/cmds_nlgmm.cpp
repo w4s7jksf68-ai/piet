@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <limits>
 #include <map>
 
 // P7 wave — nl, gmm.
@@ -100,7 +102,8 @@ expr::Program compile_body(const std::string& body, const char* cmd) {
     o.allow_params = true;
     o.allow_vars = true;
     o.allow_coefs = false;  // _b[...] refers to a FITTED model; there is none here yet
-    o.allow_eq_params = std::string(cmd) == "gmm";  // {eq:var} reaches gmm already expanded
+    // {eq:var} reaches gmm, and nl's linear combinations, already expanded
+    o.allow_eq_params = std::string(cmd) == "gmm" || std::string(cmd) == "nl";
     try {
         return expr::Program::compile(body, o);
     } catch (const std::runtime_error& ex) {
@@ -153,6 +156,104 @@ std::vector<double> initial_values(const expr::Program& prog) {
     return b0;
 }
 
+// The weighted least-squares line of Y on X over the rows where Y is finite, as
+// `regress Y X [w]` fits it (the missing logarithms drop out): {intercept, slope}.
+std::pair<double, double> wls_line(const std::vector<double>& Y, const std::vector<double>& X,
+                                   const std::vector<double>& w) {
+    double sw = 0, mx = 0, my = 0;
+    for (size_t i = 0; i < Y.size(); ++i) {
+        if (!std::isfinite(Y[i])) continue;
+        const double wi = w.empty() ? 1.0 : w[i];
+        sw += wi;
+        mx += wi * X[i];
+        my += wi * Y[i];
+    }
+    if (!(sw > 0)) throw EngineError("no_obs", "no observations", "r(2000)");
+    mx /= sw;
+    my /= sw;
+    double sxy = 0, sxx = 0;
+    for (size_t i = 0; i < Y.size(); ++i) {
+        if (!std::isfinite(Y[i])) continue;
+        const double wi = w.empty() ? 1.0 : w[i];
+        sxy += wi * (X[i] - mx) * (Y[i] - my);
+        sxx += wi * (X[i] - mx) * (X[i] - mx);
+    }
+    const double slope = sxy / sxx;
+    return {my - slope * mx, slope};
+}
+
+// A number as a Stata macro holds the result of `=exp` (16 significant digits).
+std::string macro_num(double v) {
+    char b[64];
+    std::snprintf(b, sizeof b, "%.16g", v);
+    return b;
+}
+
+// Stata's shipped substitutable-expression programs nlexp3, nlexp2, nlexp2a,
+// nllog4, nllog3, nlgom4 and nlgom3: each computes its initial values from the
+// sample (the asymptotes as 1.1 times the extreme value, outward, and a
+// regression line of a linearizing transform on X) and returns the equation
+// `Y = ...` with {name=initial} parameters and its title. {eq, title}.
+std::pair<std::string, std::string> nl_builtin_sexp(const std::string& name, const std::string& y,
+                                                    const std::string& x, const std::vector<double>& Yv,
+                                                    const std::vector<double>& Xv,
+                                                    const std::vector<double>& w) {
+    if (Yv.empty()) throw EngineError("no_obs", "no observations", "r(2000)");
+    constexpr double kFac = 1.1;
+    const double mn = *std::min_element(Yv.begin(), Yv.end());
+    const double mx = *std::max_element(Yv.begin(), Yv.end());
+    const double upper = mx < 0 ? mx / kFac : mx * kFac;  // the asymptote above the data
+    const double lower = mn < 0 ? mn * kFac : mn / kFac;  // and below it
+    auto transformed = [&](auto fn) {
+        std::vector<double> T(Yv.size());
+        for (size_t i = 0; i < Yv.size(); ++i) T[i] = fn(Yv[i]);
+        return T;
+    };
+    auto p = [](const char* nm, double v) { return std::string("{") + nm + "=" + macro_num(v) + "}"; };
+    if (name == "exp2") {
+        const auto [c, s] = wls_line(transformed([](double v) { return std::log(v); }), Xv, w);
+        return {y + " = " + p("b1", std::exp(c)) + "*" + p("b2", std::exp(s)) + "^" + x,
+                "2-parameter exp. growth curve, " + y + " = b1*b2^" + x};
+    }
+    if (name == "exp2a" || name == "exp3") {
+        const bool rising = wls_line(Yv, Xv, w).second > 0;
+        const double asym = rising ? upper : lower;
+        const auto [c, s] = wls_line(transformed([&](double v) {
+                                         return std::log(rising ? asym - v : v - asym);
+                                     }), Xv, w);
+        if (name == "exp2a")
+            return {y + " = " + p("b1", asym) + "*(1 - " + p("b2", std::exp(s)) + "^" + x + ")",
+                    "2-parameter asymptotic regression, " + y + " = b1*(1 - b2^" + x + ")"};
+        const double b1 = rising ? -std::exp(c) : std::exp(c);
+        return {y + " = " + p("b0", asym) + " + " + p("b1", b1) + "*" + p("b2", std::exp(s)) + "^" + x,
+                "3-parameter asymptotic regression, " + y + " = b0 + b1*b2^" + x};
+    }
+    // The logistic and Gompertz curves hold the two asymptotes in macros.
+    const double b = std::stod(macro_num(upper)), a = std::stod(macro_num(lower));
+    if (name == "log4" || name == "log3") {
+        const auto [c, s] = wls_line(transformed([&](double v) { return std::log((v - a) / (b - v)); }), Xv, w);
+        const std::string tail = p("b1", b - a) + "/(1 + exp(-" + p("b2", s) + "*(" + x + " - " +
+                                 p("b3", -c / s) + ")))";
+        if (name == "log4")
+            return {y + " = " + p("b0", a) + " + " + tail,
+                    "4-parameter logistic function, " + y + " = b0 + b1/(1 + exp(-b2*(" + x + " - b3)))"};
+        return {y + " = " + tail,
+                "3-parameter logistic function, " + y + " = b1/(1 + exp(-b2*(" + x + " - b3)))"};
+    }
+    if (name == "gom4" || name == "gom3") {
+        const auto [c, s] = wls_line(transformed([&](double v) { return -std::log(-std::log((v - a) / b)); }),
+                                     Xv, w);
+        const std::string tail = p("b1", b - a) + "*exp(-exp(-" + p("b2", s) + "*(" + x + "-" +
+                                 p("b3", -c / s) + ")))";
+        if (name == "gom4")
+            return {y + " = " + p("b0", a) + " + " + tail,
+                    "4-parameter Gompertz function, " + y + " = b0 + b1*exp(-exp(-b2*(" + x + " - b3)))"};
+        return {y + " = " + tail,
+                "3-parameter Gompertz function, " + y + " = b1*exp(-exp(-b2*(" + x + " - b3)))"};
+    }
+    throw EngineError("bad_input", "nl: --sexpprog must be exp3, exp2, exp2a, log4, log3, gom4 or gom3");
+}
+
 json iteration_log(const std::vector<NlIter>& its, const char* key) {
     json a = json::array();
     for (const NlIter& it : its) a.push_back({{key, it.obj}, {"backed_up", it.backed_up}});
@@ -162,45 +263,85 @@ json iteration_log(const std::vector<NlIter>& its, const char* key) {
 }  // namespace
 
 int cmd_nl(const std::vector<std::string>& a) {
-    const std::string spec = opt(a, "--expr");
+    // --sexpprog NAME --vars Y,X: one of Stata's shipped substitutable-expression
+    // programs (exp3 exp2 exp2a log4 log3 gom4 gom3). This call only computes the
+    // program's initial values on the estimation sample and replies with its
+    // equation and title (nl_builtin_sexp); the fit is a second call with --expr.
+    const std::string sexpprog = opt(a, "--sexpprog");
+    const std::vector<std::string> sexpVars = split_csv(opt(a, "--vars"));
+    if (!sexpprog.empty() && sexpVars.size() != 2)
+        throw EngineError("bad_input", "nl: --sexpprog needs --vars Y,X");
+    const std::string spec = sexpprog.empty() ? opt(a, "--expr")
+                                              : "(" + sexpVars[0] + " = {b1}*" + sexpVars[1] + ")";
     std::string data = opt(a, "--data");
-    const std::string vce = opt(a, "--vce", "iid");
+    std::string vce = opt(a, "--vce", "gnr");
+    if (vce == "iid") vce = "gnr";
+    const EsampleRequest esreq = esample_request(a, "nl");
     if (data_missing(data) || spec.empty()) {
         std::fprintf(stderr,
-                     "usage: cobra nl --data f.hbin --expr \"(Y = <expr in {params} and vars>)\" "
-                     "[--vce iid] [--weight W --wtype aw|pw] [--level P] [--keepif EXPR] "
-                     "[--out f.json]\n"
+                     "usage: cobra nl --data f.hbin --expr \"(Y = <expr in {params} and vars>)\"\n"
+                     "  [--vce gnr|robust|cluster|hc2|hc3] [--cluster V] [--weight W --wtype aw|pw|fw|iw]\n"
+                     "  [--lnlsq K] [--markout V1,V2] [--iterate N] [--noconstant | --hasconstant P]\n"
+                     "  [--tolerance T] [--ltolerance T] [--nrtolerance T] [--nonrtolerance]\n"
+                     "  [--epsilon C] [--polish on|off]\n"
+                     "  [--level P] [--keepif EXPR] [--out f.json]\n"
                      "  nonlinear least squares (Stata `nl`). Parameters are written {name=init}\n"
-                     "  and are solved for; every other identifier is a variable in the data.\n"
+                     "  (or {eq:name=init}) and are solved for; every other identifier is a variable.\n"
                      "  e.g. --expr \"(y = {b0=2}+{b1=.5}*x1+{b2=-.2}*x2)\"\n"
-                     "  --weight W --wtype aw|pw  Stata [aweight=]/[pweight=]: normalized to sum to\n"
-                     "               the row count; pw takes the robust sandwich (vce robust).\n");
+                     "  Gauss-Newton as Stata's nl runs it (src/estimators/nlgmm.h, NlFitOptions);\n"
+                     "  --polish off stops where Stata's rule stops (default on: to the minimum);\n"
+                     "  aweights and pweights are normalized to the row count, a pweight takes the\n"
+                     "  robust VCE; --markout drops the rows where any listed variable is missing.\n");
         return 2;
     }
-    // --vce: only the model-based (iid) covariance is pinned against Stata. A
-    // robust NLS sandwich differs from Stata's only in the small-sample factor,
-    // which is exactly the part no oracle here fixes — so it is rejected rather
-    // than emitted as a number nothing verified.
-    // BUG-1283: Stata's [aweight=] / [pweight=]. A pweight implies the robust sandwich,
-    // whose n/(n-k) factor the pweight oracle pins (StataBE `nl (y = {b0} + {b1}*x1 +
-    // {b2}*x2) [pw=w]`: _se[/b1] .071775268345285762); fw/iw would make N the sum of
-    // the weights and are not served here.
+    using WT = NlFitOptions::WType;
     const std::string weight_var = opt(a, "--weight"), wtype = opt(a, "--wtype");
-    bool pweight = false;
+    WT wt = WT::None;
     if (!weight_var.empty() || !wtype.empty()) {
         if (weight_var.empty()) throw EngineError("bad_input", "nl: --wtype requires --weight");
-        if (wtype.empty() || wtype == "aw" || wtype == "aweight") pweight = false;
-        else if (wtype == "pw" || wtype == "pweight") pweight = true;
-        else
-            throw EngineError("unsupported",
-                "nl: --wtype must be aw or pw (got '" + wtype + "'); fweight and iweight are "
-                "not implemented for nl");
+        if (wtype.empty() || wtype == "aw" || wtype == "aweight") wt = WT::Aweight;
+        else if (wtype == "pw" || wtype == "pweight") wt = WT::Pweight;
+        else if (wtype == "fw" || wtype == "fweight") wt = WT::Fweight;
+        else if (wtype == "iw" || wtype == "iweight") wt = WT::Iweight;
+        else throw EngineError("bad_input", "nl: --wtype must be aw, pw, fw or iw (got '" + wtype + "')");
     }
-    if (vce != "iid" && !(pweight && vce == "robust"))
-        throw EngineError("unsupported",
-            "nl: --vce " + vce + " is not implemented; only the model-based (iid) covariance "
-            "sigma2*(J'J)^-1, and a pweight's robust sandwich, are pinned against Stata in this "
-            "build");
+    if (vce != "gnr" && vce != "robust" && vce != "cluster" && vce != "hc2" && vce != "hc3")
+        throw EngineError("bad_input", "nl: --vce must be gnr, robust, cluster, hc2 or hc3 (got '" + vce + "')");
+    const std::string cluster_var = opt(a, "--cluster");
+    if ((vce == "cluster") != !cluster_var.empty())
+        throw EngineError("bad_input", "nl: --vce cluster and --cluster VAR go together");
+    // Numbers the caller has already validated (PIET's nl handler evaluates
+    // lnlsq() and checks the optimizer options as nl.ado does); a malformed one
+    // here is a usage error.
+    auto num_arg = [&a](const char* flag, double dflt) {
+        if (!has(a, flag)) return dflt;
+        const std::string s = opt(a, flag);
+        char* end = nullptr;
+        const double v = std::strtod(s.c_str(), &end);
+        if (s.empty() || end == s.c_str() || *end != '\0' || !std::isfinite(v))
+            throw EngineError("bad_input", std::string("nl: ") + flag + " needs a number (got '" + s + "')");
+        return v;
+    };
+    const bool lnlsq_set = has(a, "--lnlsq");
+    const double lnlsq_k = num_arg("--lnlsq", 0.0);
+    const double maxiter_d = num_arg("--iterate", 300.0);
+    if (maxiter_d < 0 || maxiter_d != std::floor(maxiter_d) || maxiter_d > 2147483647.0)
+        throw EngineError("bad_input", "nl: --iterate needs a nonnegative integer");
+    const int maxiter = static_cast<int>(maxiter_d);
+    NlFitOptions fo;
+    fo.tolerance = num_arg("--tolerance", 1e-6);
+    fo.ltolerance = num_arg("--ltolerance", 1e-7);
+    fo.nrtolerance = num_arg("--nrtolerance", 1e-5);
+    fo.ignore_nrtol = has(a, "--nonrtolerance");
+    fo.epsilon = num_arg("--epsilon", NlFitOptions::kStataEpsilon);
+    if (!(fo.epsilon > 0)) throw EngineError("bad_input", "nl: --epsilon must be positive");
+    {
+        // --polish on|off: stage 2 of nl_fit_stata (nlgmm.h); the default is on.
+        const std::string p = opt(a, "--polish", "on");
+        if (p != "on" && p != "off") throw EngineError("bad_input", "nl: --polish must be on or off");
+        fo.polish = p == "on";
+    }
+    const std::vector<std::string> markout = split_csv(opt(a, "--markout"));
     const bool level_set = has(a, "--level");
     const double level = std::stod(opt(a, "--level", "95"));
     if (level_set && (level < 10.0 || level > 99.99)) {
@@ -225,15 +366,42 @@ int cmd_nl(const std::vector<std::string>& a) {
         throw EngineError("bad_input",
             "nl: the model has no {parameters} to estimate — write them as {name} or {name=init}");
 
-    data = maybe_keepif(data, opt(a, "--keepif"));
+    const std::string original_data = data;
+    const std::string keepif = opt(a, "--keepif");
+    data = maybe_keepif(data, keepif);
     const Dataset& ds = acquire_data(data);
     const double* depcol = require_num(ds, "nl", dep);
+    // nl.ado's markout: the dependent variable, the expression's variables, the
+    // weight, the cluster variable and variables().
+    // A string cluster variable marks out its empty values (nl.ado's markout
+    // takes string cluster variables).
+    if (!cluster_var.empty() && !ds.has(cluster_var))
+        throw EngineError("missing_column", "nl: column '" + cluster_var + "' not found in dataset", cluster_var);
+    const Column* strClus =
+        !cluster_var.empty() && ds.col(cluster_var).dtype == DType::Factor ? &ds.col(cluster_var) : nullptr;
     std::vector<std::string> listwise_extra{dep};
     if (!weight_var.empty()) listwise_extra.push_back(weight_var);
+    if (!cluster_var.empty() && !strClus) listwise_extra.push_back(cluster_var);
+    for (const std::string& v : markout) listwise_extra.push_back(v);
     ExprData d = gather_expr_vars(ds, "nl", prog.variables(), listwise_extra, /*listwise_vars=*/true);
-    // A zero weight marks the row out (Stata's mark), a negative one is an error; the
-    // rest are normalized to sum to the row count (nl.ado).
-    std::vector<double> wn;
+    if (strClus) {
+        const int32_t* codes = strClus->codes();
+        std::vector<int64_t> keep2;
+        std::vector<double> vals2;
+        for (int64_t i = 0; i < d.n; ++i) {
+            const int32_t c = codes[d.keep[static_cast<size_t>(i)]];
+            if (c < 0 || strClus->levels[static_cast<size_t>(c)].empty()) continue;
+            keep2.push_back(d.keep[static_cast<size_t>(i)]);
+            for (int j = 0; j < d.nv; ++j)
+                vals2.push_back(d.vals[static_cast<size_t>(i) * static_cast<size_t>(d.nv) + static_cast<size_t>(j)]);
+        }
+        d.keep = std::move(keep2);
+        if (d.nv > 0) d.vals = std::move(vals2);
+        d.n = static_cast<int64_t>(d.keep.size());
+    }
+    // Weights: a zero weight marks the row out (an iweight's too), a negative
+    // one is an error (iweights excepted), an fweight must be a whole number.
+    std::vector<double> wraw;
     double sum_w = 0;
     if (!weight_var.empty()) {
         const double* wcol = require_num(ds, "nl", weight_var);
@@ -241,106 +409,238 @@ int cmd_nl(const std::vector<std::string>& a) {
         std::vector<double> vals2;
         for (int64_t i = 0; i < d.n; ++i) {
             const double wi = wcol[d.keep[static_cast<size_t>(i)]];
-            if (wi < 0)
-                throw EngineError("bad_input", "nl: weight '" + weight_var + "' has a negative value");
+            if (wi < 0 && wt != WT::Iweight)
+                throw EngineError("bad_input", "negative weights encountered", "r(402)");
+            if (wt == WT::Fweight && wi != std::floor(wi))
+                throw EngineError("bad_input", "may not use noninteger frequency weights", "r(401)");
             if (wi == 0) continue;
             keep2.push_back(d.keep[static_cast<size_t>(i)]);
             for (int j = 0; j < d.nv; ++j)
                 vals2.push_back(d.vals[static_cast<size_t>(i) * static_cast<size_t>(d.nv) +
                                        static_cast<size_t>(j)]);
-            wn.push_back(wi);
+            wraw.push_back(wi);
             sum_w += wi;
         }
         d.keep = std::move(keep2);
         if (d.nv > 0) d.vals = std::move(vals2);
         d.n = static_cast<int64_t>(d.keep.size());
-        for (double& v : wn) v *= static_cast<double>(d.n) / sum_w;
     }
     // BUG-1269: nl words its empty and too-small samples itself (StataBE 19.5,
     // `nl (y = {b0} + {b1}*x) if x > 20` / `if x == 1`), r(2000) / r(2001).
     const int64_t n_params = static_cast<int64_t>(prog.params().size());
+    if (!sexpprog.empty()) {
+        const double* xcol = require_num(ds, "nl", sexpVars[1]);
+        const auto [eqText, title] = nl_builtin_sexp(sexpprog, sexpVars[0], sexpVars[1],
+                                                     gather_rows(depcol, d.keep), gather_rows(xcol, d.keep),
+                                                     wraw);
+        emit(json{{"estimator", "nl"}, {"sexpprog", {{"eq", eqText}, {"title", title}}}}, opt(a, "--out"));
+        return 0;
+    }
     if (d.n == 0)
         throw EngineError("no_obs", "estimation sample indicator variable eliminates all observations",
                           "r(2000)");
+    std::vector<double> Y = gather_rows(depcol, d.keep);
+    // The objective's weights (aweight / pweight normalized to the row count) and
+    // the ANOVA sums' (the raw aweight, the normalized pweight, fw / iw as given).
+    std::vector<double> wobj, w0;
+    double mb_scale = 1.0;
+    if (!wraw.empty()) {
+        wobj = wraw;
+        w0 = wraw;
+        if (wt == WT::Aweight || wt == WT::Pweight) {
+            const double c = static_cast<double>(d.n) / sum_w;
+            for (double& v : wobj) v *= c;
+            if (wt == WT::Pweight) w0 = wobj;
+            mb_scale = c;
+        }
+    } else {
+        sum_w = static_cast<double>(d.n);
+    }
+    // lnlsq(k): the criterion is gm*(ln(y-k) - ln(f-k)), gm the geometric mean of y-k.
+    std::vector<double> Yc = Y;
+    double gm = 1.0;
+    if (lnlsq_set) {
+        double s = 0, sw0 = 0;
+        for (int64_t i = 0; i < d.n; ++i) {
+            const double v = Y[static_cast<size_t>(i)] - lnlsq_k;
+            if (!(v > 0)) {
+                char kb[64];
+                std::snprintf(kb, sizeof kb, "%.4g", lnlsq_k);
+                throw EngineError("bad_input", "nonpositive value(s) among " + dep + " - " + kb +
+                                                   ", cannot log transform", "r(482)");
+            }
+            Yc[static_cast<size_t>(i)] = std::log(v);
+            const double wi = w0.empty() ? 1.0 : w0[static_cast<size_t>(i)];
+            s += wi * Yc[static_cast<size_t>(i)];
+            sw0 += wi;
+        }
+        gm = std::exp(s / sw0);
+    }
     if (d.n < n_params)
         throw EngineError("no_obs", "cannot have fewer observations (" + std::to_string(d.n) +
                                         ") than parameters (" + std::to_string(n_params) + ")",
                           "r(2001)");
-    std::vector<double> Y = gather_rows(depcol, d.keep);
+    if (std::all_of(Yc.begin(), Yc.end(), [&](double v) { return v == Yc[0]; }))
+        throw EngineError("bad_input", dep + " has zero variance", "r(498)");
 
     const int nv = d.nv;
     const double* vals = d.vals.data();
     const NlResidFn resid = [&](const std::vector<double>& b, int64_t i) {
         expr::VarSource vs;
         vs.values = vals + static_cast<size_t>(i) * static_cast<size_t>(nv);
-        return Y[static_cast<size_t>(i)] - prog.eval(b.data(), vs, nullptr);
+        const double f = prog.eval(b.data(), vs, nullptr);
+        if (lnlsq_set) return (Yc[static_cast<size_t>(i)] - std::log(f - lnlsq_k)) * gm;
+        return Yc[static_cast<size_t>(i)] - f;
+    };
+    // The same residual with its exact derivative (the expression's own, expr::
+    // Program::eval_grad), for the polish: d r / d b = -df/db, under lnlsq(k)
+    // -gm df/db / (f - k).
+    const int kpar = static_cast<int>(prog.params().size());
+    const NlResidGradFn resid_grad = [&](const std::vector<double>& b, int64_t i, double* gr, double* mag) {
+        thread_local expr::GradWork work;
+        expr::VarSource vs;
+        vs.values = vals + static_cast<size_t>(i) * static_cast<size_t>(nv);
+        const double f = prog.eval_grad(b.data(), vs, gr, work);
+        const double yc = Yc[static_cast<size_t>(i)];
+        if (lnlsq_set) {
+            const double u = f - lnlsq_k, lu = std::log(u);
+            for (int j = 0; j < kpar; ++j) gr[j] = -gm * gr[j] / u;
+            *mag = gm * (std::fabs(yc) + std::fabs(lu));
+            return (yc - lu) * gm;
+        }
+        for (int j = 0; j < kpar; ++j) gr[j] = -gr[j];
+        *mag = std::fabs(yc) + std::fabs(f);
+        return yc - f;
     };
 
     std::vector<std::string> pnames;
     for (const expr::Param& p : prog.params()) pnames.push_back(p.name);
-    const NlResult r = nl_fit(resid, Y.data(), d.n, initial_values(prog), pnames,
-                              wn.empty() ? nullptr : wn.data(), pweight);
-    if (!r.ok) throw EngineError("no_convergence", r.err.empty() ? "nl: the fit failed" : r.err);
+    fo.w =wobj.empty() ? nullptr : wobj.data();
+    fo.w0 = w0.empty() ? nullptr : w0.data();
+    fo.wtype = wt;
+    fo.maxiter = maxiter;
+    fo.vce = vce;
+    fo.mb_scale = mb_scale;
+    fo.tss_scale = gm * gm;
+    fo.noconstant = has(a, "--noconstant") ? 1 : 0;
+    const std::string hascons = opt(a, "--hasconstant");
+    for (size_t j = 0; j < pnames.size(); ++j) {
+        if (!hascons.empty() && pnames[j] == hascons) fo.hasconstant = static_cast<int>(j);
+        const size_t c = pnames[j].find(':');
+        if (c != std::string::npos && pnames[j].substr(c + 1) == "_cons") fo.lf_cons = static_cast<int>(j);
+    }
+    if (!hascons.empty() && fo.hasconstant < 0)
+        throw EngineError("bad_input",
+                          hascons + " not found among parameters check hasconstant() option or try using nl "
+                                    "without it",
+                          "r(498)");
+    std::vector<int64_t> clus;
+    if (!cluster_var.empty()) {
+        const double* ccol = strClus ? nullptr : require_num(ds, "nl", cluster_var);
+        std::map<double, int64_t> id;
+        clus.resize(static_cast<size_t>(d.n));
+        for (int64_t i = 0; i < d.n; ++i) {
+            const size_t row = static_cast<size_t>(d.keep[static_cast<size_t>(i)]);
+            const double v = strClus ? static_cast<double>(strClus->codes()[row]) : ccol[row];
+            auto it = id.find(v);
+            if (it == id.end()) it = id.emplace(v, static_cast<int64_t>(id.size())).first;
+            clus[static_cast<size_t>(i)] = it->second;
+        }
+        fo.cluster = clus.data();
+    }
+    const std::vector<double> init = initial_values(prog);
+    // float() of a parameter has no exact derivative: the polish then differences (nlgmm.h)
+    if (prog.differentiable()) fo.resid_grad = resid_grad;
+    const NlResult r = nl_fit_stata(resid, Yc.data(), d.n, init, pnames, fo);
+    if (!r.ok)
+        throw EngineError("no_convergence", r.err.empty() ? "nl: the fit failed" : r.err,
+                          r.err_rc > 0 ? "r(" + std::to_string(r.err_rc) + ")" : std::string());
 
+    // Student's t on e(df_r) (the clusters less one under vce(cluster)).
     const double tc = t_critical(level == 95.0 ? 0.05 : 1.0 - level / 100.0, r.df_r);
     json coefs = json::array();
+    auto stripe = [](const std::string& p) { return p.find(':') == std::string::npos ? "/" + p : p; };
     for (int j = 0; j < r.k; ++j) {
         const double b = r.beta[static_cast<size_t>(j)], se = r.se[static_cast<size_t>(j)];
         const double t = (se > 0) ? b / se : 0.0;
-        coefs.push_back({{"name", "/" + r.names[static_cast<size_t>(j)]},
+        coefs.push_back({{"name", stripe(r.names[static_cast<size_t>(j)])},
                          {"b", b}, {"se", se}, {"t", t},
                          {"p", (se > 0 && r.df_r > 0) ? t_twosided_pvalue(t, r.df_r) : 1.0},
                          {"ci_lo", b - tc * se}, {"ci_hi", b + tc * se}});
     }
+    // nl.ado posts missing for an R-squared below 0 and for a model SS when the
+    // residual SS exceeds the total.
+    const json r2j = r.r2 < 0 ? json(nullptr) : json(r.r2);
+    const json r2aj = (r.r2 < 0 || r.r2_adj < 0) ? json(nullptr) : json(r.r2_adj);
+    const json mssj = r.rss > r.tss ? json(nullptr) : json(r.mss);
+    const json mmsj = r.rss > r.tss ? json(nullptr) : json(r.mss / r.df_m);
+    auto sq = [k = r.k](const std::vector<double>& m) {
+        json rowsJ = json::array();
+        for (int i = 0; i < k; ++i) {
+            json row = json::array();
+            for (int j = 0; j < k; ++j) row.push_back(m[static_cast<size_t>(j) * static_cast<size_t>(k) + static_cast<size_t>(i)]);
+            rowsJ.push_back(row);
+        }
+        return rowsJ;
+    };
+    const double N = r.nobs;
+    json nlj = {{"params", pnames}, {"b", r.beta}, {"init", init}, {"V", sq(r.vcov)},
+                {"ic", r.ic}, {"converged", r.converged}, {"rank", r.rank}, {"N", N},
+                {"sum_w", sum_w}, {"rss", r.rss}, {"tss", r.tss}, {"mss", mssj}, {"mms", mmsj},
+                {"msr", r.sigma2}, {"rmse", r.rmse}, {"df_m", r.df_m}, {"df_r", r.df_r},
+                {"df_t", r.df_t}, {"r2", r2j}, {"r2_a", r2aj},
+                {"ll", -N / 2.0 * std::log(2.0 * 3.14159265358979323846) - N / 2.0 * std::log(r.rss / N) - N / 2.0},
+                {"dev", r.res_dev}, {"cons_j", r.cons_param + 1}, {"gm_2", gm * gm},
+                {"log_t", lnlsq_set ? 1 : 0},
+                {"epsilon", fo.epsilon}, {"tolerance", fo.tolerance},
+                {"vce", vce}};
+    if (!std::isnan(r.polish_size)) {  // the polish ran: est (may be infinite: null), s, rho
+        nlj["polish_size"] = std::isfinite(r.polish_size) ? json(r.polish_size) : json(nullptr);
+        nlj["polish_s"] = std::isfinite(r.polish_s) ? json(r.polish_s) : json(nullptr);
+        nlj["polish_rho"] = std::isfinite(r.polish_rho) ? json(r.polish_rho) : json(nullptr);
+        nlj["polish_steps"] = r.polish_steps;
+        nlj["polish_path_steps"] = r.polish_path_steps;
+        // which path decided: the Hessian certificate ran (exact derivative; then
+        // it alone resolves), the Newton steps (0: decided at the Gauss-Newton
+        // answer), the answer's scaled Newton step (null: no positive definite
+        // Hessian) and whether that Hessian was positive definite undamped
+        nlj["newton_ran"] = r.newton_ran;
+        if (r.newton_ran) {
+            nlj["newton_steps"] = r.newton_steps;
+            nlj["newton_s"] = std::isfinite(r.newton_s) ? json(r.newton_s) : json(nullptr);
+            nlj["newton_pd"] = r.newton_pd;
+        }
+    }
+    if (r.polish_unresolved) nlj["polish_unresolved"] = true;
+    if (!r.vcov_mb.empty()) nlj["V_modelbased"] = sq(r.vcov_mb);
+    if (lnlsq_set) nlj["lnlsq"] = lnlsq_k;
+    if (vce == "cluster") nlj["N_clust"] = r.n_clust;
 
-    json out = {{"estimator", "nl"}, {"depvar", dep}, {"expr", spec},
-                {"n_obs", d.n}, {"n_dropped_missing", ds.n_rows() - d.n},
-                {"n_params", r.k}, {"vce", pweight ? std::string("robust") : vce},
+    json out = {{"estimator", "nl"}, {"depvar", dep}, {"expr", spec}, {"variables", prog.variables()},
+                {"n_obs", N}, {"n_rows", d.n}, {"n_dropped_missing", ds.n_rows() - d.n},
+                {"n_params", r.k}, {"vce", vce},
                 {"coefs", coefs},
-                {"rss", r.rss}, {"mss", r.mss}, {"tss", r.tss},
+                {"rss", r.rss}, {"mss", mssj}, {"tss", r.tss},
                 {"df_r", r.df_r}, {"df_m", r.df_m}, {"df_t", r.df_t},
-                {"ms_r", r.rss / r.df_r}, {"ms_m", r.df_m > 0 ? r.mss / r.df_m : 0.0},
-                {"ms_t", r.df_t > 0 ? r.tss / r.df_t : 0.0},
-                {"r2", r.r2}, {"r2_adj", r.r2_adj}, {"rmse", r.rmse}, {"res_dev", r.res_dev},
+                {"r2", r2j}, {"r2_adj", r2aj}, {"rmse", r.rmse}, {"res_dev", r.res_dev},
                 {"has_constant", r.cons_param >= 0},
                 {"iterations", iteration_log(r.iters, "rss")},
-                {"converged", r.converged}};
-    // A weighted model with no constant term: Stata's TSS is the uncentred sum of
-    // squares under the RAW weights (summarize y^2 [aw=w], r(sum)), while the RSS is
-    // on the normalized ones, so e(tss), e(mss), e(r2) and e(r2_a) follow that TSS
-    // (bank 400a322e `nl (mpg = {b0=40}*exp({b1=-0.0003}*weight)) [aweight=trunk]`:
-    // e(tss) 449716 = sum trunk*mpg^2, e(rss) 761.80, e(mss) 448954.20, e(r2) .998306).
-    // With a constant the centred TSS is the variance under normalized weights,
-    // which the fit's own TSS already is. A pweight keeps the normalized TSS (bank
-    // f81d642d `[pweight=trunk]`: e(mss) 31928.75).
-    if (!wn.empty() && !pweight && r.cons_param < 0 && sum_w > 0 && d.n > 0) {
-        const double tss = r.tss * sum_w / static_cast<double>(d.n);
-        const double mss = tss - r.rss;
-        out["tss"] = tss;
-        out["mss"] = mss;
-        out["ms_m"] = r.df_m > 0 ? mss / r.df_m : 0.0;
-        out["ms_t"] = r.df_t > 0 ? tss / r.df_t : 0.0;
-        out["r2"] = tss > 0 ? 1.0 - r.rss / tss : 0.0;
-        out["r2_adj"] = (tss > 0 && r.df_t > 0 && r.df_r > 0)
-                            ? 1.0 - (r.rss / r.df_r) / (tss / r.df_t)
-                            : 0.0;
-    }
+                {"converged", r.converged}, {"nl", nlj}};
     if (level_set) out["level"] = level;
-    // Weighted only, so an unweighted reply is unchanged: e(wtype), e(sum_w).
     if (!weight_var.empty())
-        out["weight"] = {{"var", weight_var}, {"type", pweight ? "pw" : "aw"}, {"sum_w", sum_w}};
+        out["weight"] = {{"var", weight_var}, {"type", wtype}, {"sum_w", sum_w}};
     std::vector<std::string> notes;
     if (r.cons_param >= 0)
-        notes.push_back("Parameter " + r.names[static_cast<size_t>(r.cons_param)] +
+        notes.push_back("Parameter " + r.names[static_cast<size_t>(r.cons_param)].substr(
+                            r.names[static_cast<size_t>(r.cons_param)].find(':') == std::string::npos
+                                ? 0
+                                : r.names[static_cast<size_t>(r.cons_param)].find(':') + 1) +
                         " is used as a constant term during estimation.");
-    else
-        // No parameter enters additively, so there is no centring to justify: the
-        // ANOVA block above is built on the UNCENTRED total sum of squares. Stata
-        // prints its own wording here; this build says what it actually did rather
-        // than guessing at a string no oracle in this wave pinned.
-        notes.push_back("No parameter is used as a constant term during estimation; R-squared is "
-                        "computed against the uncentred total sum of squares.");
+    if (r.polish_unresolved)
+        notes.push_back("The least-squares minimum could not be resolved to full precision; the estimates are "
+                        "the best point reached.");
     add_warnings(out, notes);
+    if (esreq.active()) emit_esample(esreq, "nl", original_data, keepif, false, {d.keep, &ds}, out);
     emit(out, opt(a, "--out"));
     return 0;
 }

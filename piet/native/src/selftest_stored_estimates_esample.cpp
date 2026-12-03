@@ -1118,20 +1118,21 @@ static void testW2EsampleT2(const fs::path& root) {
     // (e) the e(sample) predicate is LastModel's esample state, not the macro
     // layer's absent-e() test: a fit PIET records no mask for refuses by name at
     // every layer (never 0 at rc 0, which the `!lastModelResult` predicate would
-    // have answered). The fit is `qreg ..., vce(robust)` (its engine path reports no
-    // admitted rows); this arm used `pca`, then `ivregress liml`, until each recorded
-    // its sample (pca: (e2) below; liml since the vs-stata bank wave, bank 447495d2
-    // `ivregress liml ...` ESAMPLE 74). When qreg's is wired too, move the arm to a
-    // fit that still is not -- the property is the refusal.
-    const LineResult lf = runLine("quietly qreg y x1, vce(robust)", session);
+    // have answered). The fit is `mediate` (its engine path reports no admitted
+    // rows); this arm used `pca`, then `ivregress liml`, then `qreg ..., vce(robust)`,
+    // until each recorded its sample (pca: (e2) below; liml since the vs-stata bank
+    // wave, bank 447495d2 ESAMPLE 74; qreg since m15 S6a, bank b140a6f8 ESAMPLE 74).
+    // When mediate's is wired too, move the arm to a fit that still is not -- the
+    // property is the refusal.
+    const LineResult lf = runLine("quietly mediate (y) (x1) (x2, continuous(1 3))", session);
     const CountRes pc = countIf("e(sample)", session);
     const LineResult pd = runLine("display e(sample)", session);
     const LineResult pl = runLine("local s = e(sample)", session);
-    w2check(lf.rc == "0" && pc.rc == "198" && pc.msg.find("qreg") != std::string::npos &&
+    w2check(lf.rc == "0" && pc.rc == "198" && pc.msg.find("mediate") != std::string::npos &&
                 pd.rc == "198" && pd.text.empty() && pl.rc == "198",
-            "W2 esample T2 (e) qreg vce(robust): after `qreg y x1, vce(robust)` (a model with no "
+            "W2 esample T2 (e) mediate: after `mediate (y) (x1) (x2, ...)` (a model with no "
             "recorded mask) `count if e(sample)`, `display e(sample)` and `local s = e(sample)` are "
-            "r(198) naming qreg, never 0 at rc 0. Got fit rc " + lf.rc + ", count " + show(pc) +
+            "r(198) naming mediate, never 0 at rc 0. Got fit rc " + lf.rc + ", count " + show(pc) +
                 ", display rc " + pd.rc + " `" + pd.text + "`, local rc " + pl.rc);
     // (e2) pca records its estimation sample, as Stata's does: `count if
     // e(sample)` is e(N) -- 60 here, x1 is missing in row 13 of the 61 (vs-stata
@@ -1339,9 +1340,9 @@ static void testW2EsampleT2(const fs::path& root) {
 
   // ---- kUnavailable: a fit with no engine mask is a named r(198) -------------
   // PIET-specific refusal BY DESIGN (SPEC §5.5/§7): Stata answers these; this
-  // build's engine-path qreg (vce(robust); the default iid qreg is fitted natively
-  // with its mask since w2j_e3_qreg2) has no mask (logit was the unwired fit here until T4
-  // wired it, w2_esample.log:1692 H1 -- see testW2EsampleT3), and the cardinal
+  // build's `mediate` has no mask (logit was the unwired fit here until T4 wired it,
+  // w2_esample.log:1692 H1 -- see testW2EsampleT3; then qreg ..., vce(robust) until
+  // m15 S6a fitted every qreg natively with its sample, bank b140a6f8), and the cardinal
   // rule is no silent 0/1 and no stale mask from the previous fit -- which IS
   // still on the rows here.
   {
@@ -1351,7 +1352,7 @@ static void testW2EsampleT2(const fs::path& root) {
     for (const char* s0 : kEsampleFrame) (void)runLine(s0, session);
     (void)runLine("quietly regress y x1 x2 if id<=5", session);
     const CountRes before = countIf("e(sample)", session);
-    (void)runLine("quietly qreg y x1 x2, vce(robust)", session);
+    (void)runLine("quietly mediate (y) (x1) (x2, continuous(1 3))", session);
     const CountRes c = countIf("e(sample)", session);
     const LineResult d = runLine("display e(sample)", session);
     const LineResult l = runLine("local s = e(sample)", session);
@@ -1359,11 +1360,11 @@ static void testW2EsampleT2(const fs::path& root) {
     const LineResult gq = runLine("confirm variable q", session);
     const std::string blk = cmdIfBlock(session);
     const bool named = c.msg.find("e(sample)") != std::string::npos &&
-                       c.msg.find("qreg") != std::string::npos;
+                       c.msg.find("mediate") != std::string::npos;
     w2check(near(before.n, 28.0) && c.rc == "198" && named && d.rc == "198" &&
                 d.text.empty() && l.rc == "198" && g.rc == "198" && gq.rc == "111" &&
                 blk.rfind("198|", 0) == 0,
-            "W2 esample T2 kUnavailable (PIET named refusal by design): after `qreg` (no engine "
+            "W2 esample T2 kUnavailable (PIET named refusal by design): after `mediate` (no engine "
             "mask wired) every e(sample) read is r(198) naming the command -- `count if`, "
             "`display` (never `.` at rc 0), `local =`, `generate` (writes nothing), and `if "
             "e(sample) {` is rc 198, not 1 -- while the previous regress's mask (28) is still on "
@@ -1373,7 +1374,7 @@ static void testW2EsampleT2(const fs::path& root) {
     // T3 serves a restored model's mask from `_est_NAME` (w2_esample.log:1414
     // G2, testW2EsampleT3); a model stored WITHOUT one stays refused by name
     // after the restore, never the last fit's rows.
-    (void)runLine("quietly qreg y x1 x2 if id<=5, vce(robust)", session);
+    (void)runLine("quietly mediate (y) (x1) (x2, continuous(1 3)) if id<=5", session);
     (void)runLine("estimates store Q", session);
     const LineResult qv = runLine("confirm variable _est_Q", session);
     (void)runLine("quietly regress y x1 if id>=6", session);

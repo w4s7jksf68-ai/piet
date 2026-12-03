@@ -15,6 +15,9 @@ namespace cecon {
 
 struct LimlResult {
     std::vector<double> beta, se, vcov;
+    // {X'(I-κM_Z)X}^-1, unscaled: ivregress liml's e(V_modelbased) under a robust or
+    // cluster VCE (the iid V times N/rss, before any `small` rescale).
+    std::vector<double> bread;
     double kappa = 0, sigma2 = 0;
     int64_t n = 0;
     double dof_r = 0;
@@ -42,12 +45,56 @@ inline std::vector<double> quad(const std::vector<double>& A, int64_t m, int k,
         }
     return out;
 }
+
+// Least-squares residuals of the kv columns of V (n x kv, col-major) on the kr columns
+// of R (n x kr), written to out (n x kv). The projection is taken twice — the second
+// pass removes what rounding left of R's span in the first residual (one step of
+// iterative refinement) — so the residuals carry close to machine precision even when
+// R'R is moderately ill-conditioned. kr == 0 copies V. false when R'R is singular.
+inline bool ls_resid(const std::vector<double>& R, int64_t n, int kr, const double* V, int kv,
+                     std::vector<double>& out) {
+    out.assign(V, V + static_cast<int64_t>(kv) * n);
+    if (kr == 0) return true;
+    std::vector<double> G(static_cast<size_t>(kr) * kr);
+    la::xtx(R.data(), n, kr, G.data());
+    if (la::spd_inverse(G.data(), kr) != 0) return false;
+    std::vector<double> rv(kr), b(kr);
+    for (int pass = 0; pass < 2; ++pass)
+        for (int c = 0; c < kv; ++c) {
+            double* col = out.data() + static_cast<int64_t>(c) * n;
+            la::xtv(R.data(), n, kr, col, rv.data());
+            la::matvec(G.data(), kr, rv.data(), b.data());
+            for (int64_t i = 0; i < n; ++i) {
+                double f = 0;
+                for (int j = 0; j < kr; ++j) f += R[static_cast<int64_t>(j) * n + i] * b[j];
+                col[i] -= f;
+            }
+        }
+    return true;
+}
+
+// Index of a column of X1 (n x kx1) that is identically 1, or -1.
+inline int constant_column(const std::vector<double>& X1, int64_t n, int kx1) {
+    for (int c = 0; c < kx1; ++c) {
+        bool one = n > 0;
+        for (int64_t i = 0; i < n && one; ++i) one = X1[static_cast<int64_t>(c) * n + i] == 1.0;
+        if (one) return c;
+    }
+    return -1;
+}
 }  // namespace liml
 
 // y (n); Y = endogenous (p, col-major); X1 = included exogenous incl. constant (kx1);
 // Z2 = excluded instruments (m). small => sigma2 = ESS/(N-k) and t-inference.
 // fuller_alpha = 0 for plain LIML; >0 for Fuller(alpha). Set kappa_override>=0 to
 // force a k-class value (e.g. 1.0 = 2SLS) instead of computing LIML.
+// Weights (ivregress liml [aw pw fw iw]): `wts` (n, positive) are the weights as
+// ivregress uses them -- aweights and pweights rescaled to sum to n, frequency and
+// importance weights raw -- and `capn` is e(N) (n, or int(sum(w) + .5) for fw/iw).
+// Every cross-product is then the weighted one (Stata's quadcross(data, w, data)),
+// the centring uses the weighted means, rss = sum w e^2, sigma2 = rss / capn (small:
+// capn - k), and the robust meat sums w^2 (z e)(z e)' -- w (z e)(z e)' under
+// `fweights` -- and the cluster meat (sum_g w z e)(sum_g w z e)'.
 inline LimlResult liml_fit(const std::vector<double>& y, int64_t n,
                            const std::vector<double>& Y, int p,
                            const std::vector<double>& X1, int kx1,
@@ -55,12 +102,28 @@ inline LimlResult liml_fit(const std::vector<double>& y, int64_t n,
                            bool small, double fuller_alpha = 0.0,
                            double kappa_override = -1.0, int vce = 0,
                            const std::vector<int32_t>* cluster_codes = nullptr,
-                           int n_clusters = 0) {
+                           int n_clusters = 0, const std::vector<double>* wts = nullptr,
+                           double capn = 0.0, bool fweights = false) {
     LimlResult r;
     r.n = n;
     int kZ = kx1 + m;          // full instrument set Z = [X1, Z2]
     int kx = p + kx1;          // regressors X = [endog, X1]
     int ky = 1 + p;            // Ỹ = [y, endog]
+    const bool weighted = wts != nullptr && static_cast<int64_t>(wts->size()) == n;
+    std::vector<double> sq;    // sqrt(w): the row scale that makes each cross-product weighted
+    double sw = static_cast<double>(n);
+    const double Ncap = weighted ? capn : static_cast<double>(n);
+    if (weighted) {
+        sq.resize(static_cast<size_t>(n));
+        sw = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            const double w = (*wts)[static_cast<size_t>(i)];
+            if (!(w > 0)) return r;
+            sq[static_cast<size_t>(i)] = std::sqrt(w);
+            sw += w;
+        }
+        if (!(Ncap > 0)) return r;
+    }
     // assemble Z, X, Ytil (col-major)
     std::vector<double> Z(static_cast<size_t>(n) * kZ), X(static_cast<size_t>(n) * kx),
         Yt(static_cast<size_t>(n) * ky);
@@ -70,6 +133,26 @@ inline LimlResult liml_fit(const std::vector<double>& y, int64_t n,
     std::copy(X1.begin(), X1.end(), X.begin() + static_cast<int64_t>(p) * n);
     std::copy(y.begin(), y.end(), Yt.begin());
     std::copy(Y.begin(), Y.end(), Yt.begin() + n);
+    // Xr: the regressors unscaled (residuals); Z, X, Yt carry sqrt(w) when weighted.
+    std::vector<double> Xu;
+    if (weighted) {
+        Xu = X;
+        auto scale = [&](std::vector<double>& M, int k) {
+            for (int c = 0; c < k; ++c)
+                for (int64_t i = 0; i < n; ++i) M[static_cast<int64_t>(c) * n + i] *= sq[static_cast<size_t>(i)];
+        };
+        scale(Z, kZ);
+        scale(X, kx);
+        scale(Yt, ky);
+    }
+    const std::vector<double>& Xr = weighted ? Xu : X;
+    std::vector<double> X1w;  // X1 scaled (the uncentred cross-products)
+    if (weighted) {
+        X1w = X1;
+        for (int c = 0; c < kx1; ++c)
+            for (int64_t i = 0; i < n; ++i) X1w[static_cast<int64_t>(c) * n + i] *= sq[static_cast<size_t>(i)];
+    }
+    const std::vector<double>& X1s = weighted ? X1w : X1;
 
     auto xtx_inv = [&](const std::vector<double>& M, int kk) {
         std::vector<double> G(static_cast<size_t>(kk) * kk);
@@ -78,7 +161,7 @@ inline LimlResult liml_fit(const std::vector<double>& y, int64_t n,
         return G;
     };
     // M_Z and M_X1 cross-products for the eigenproblem
-    std::vector<double> ZtZi = xtx_inv(Z, kZ), X1tX1i = xtx_inv(X1, kx1);
+    std::vector<double> ZtZi = xtx_inv(Z, kZ), X1tX1i = xtx_inv(X1s, kx1);
     if (ZtZi.empty() || X1tX1i.empty()) return r;
     // YtY (ky x ky), YtZ (ky x kZ), YtX1 (ky x kx1)
     auto cross = [&](const std::vector<double>& Am, int ka, const std::vector<double>& Bm, int kb) {
@@ -93,7 +176,7 @@ inline LimlResult liml_fit(const std::vector<double>& y, int64_t n,
     };
     std::vector<double> YtY = cross(Yt, ky, Yt, ky);
     std::vector<double> YtZ = cross(Yt, ky, Z, kZ);    // ky x kZ
-    std::vector<double> YtX1 = cross(Yt, ky, X1, kx1); // ky x kx1
+    std::vector<double> YtX1 = cross(Yt, ky, X1s, kx1); // ky x kx1
     // A = Ỹ'M_X1 Ỹ = YtY - YtX1 (X1'X1)^-1 X1'Ỹ ;  B = Ỹ'M_Z Ỹ = YtY - YtZ(Z'Z)^-1 Z'Ỹ
     // (YtX1)' is kx1 x ky; reuse liml::quad with A-arg laid out m x k.
     auto proj_term = [&](const std::vector<double>& YtW, int kw, const std::vector<double>& WtWi) {
@@ -108,6 +191,64 @@ inline LimlResult liml_fit(const std::vector<double>& y, int64_t n,
         std::vector<double> px1 = proj_term(YtX1, kx1, X1tX1i);
         std::vector<double> pz = proj_term(YtZ, kZ, ZtZi);
         for (int i = 0; i < ky * ky; ++i) { A[i] = YtY[i] - px1[i]; B[i] = YtY[i] - pz[i]; }
+    }
+    // With a constant among the included exogenous columns (cmd_liml always has one) the
+    // whole k-class problem is solved on mean-centred columns from explicit residual
+    // vectors: A = (M_X1 Ỹ)'(M_X1 Ỹ), B = (M_Z Ỹ)'(M_Z Ỹ), and below
+    // X'(I-κM_Z)X = Xc'Xc - κ E'E with E = M_Z X. The raw cross-product form above
+    // subtracts nearly equal sums of squares of uncentred data and loses about nine
+    // digits on data such as auto.dta (`ivregress liml price weight (mpg = length turn)`:
+    // e(b)[1,1] off by 8e-10 against an exact rational computation; this form, 1e-13).
+    const int ci = liml::constant_column(X1, n, kx1);
+    const int kc = kx - 1;  // regressors less the constant
+    std::vector<double> Xc, yc, E, u0, xbar;
+    double ybar = 0;
+    bool centered = false;
+    if (ci >= 0) {
+        // Weighted: the weighted means, and each centred value carries sqrt(w), so the
+        // residual vectors and their dot products below are the weighted ones.
+        auto mean = [&](const double* v) {
+            if (!weighted) return la::sum(v, n) / static_cast<double>(n);
+            double s = 0;
+            for (int64_t i = 0; i < n; ++i) s += (*wts)[static_cast<size_t>(i)] * v[i];
+            return s / sw;
+        };
+        auto centre = [&](const double* v, std::vector<double>& to) {
+            const double mu = mean(v);
+            if (weighted)
+                for (int64_t i = 0; i < n; ++i) to.push_back((v[i] - mu) * sq[static_cast<size_t>(i)]);
+            else
+                for (int64_t i = 0; i < n; ++i) to.push_back(v[i] - mu);
+            return mu;
+        };
+        // Xc = [Y, X1 without the constant], Zc = [X1 without the constant, Z2], centred.
+        std::vector<double> X1c, Zc, Yc;
+        for (int c = 0; c < kx1; ++c)
+            if (c != ci) centre(X1.data() + static_cast<int64_t>(c) * n, X1c);
+        for (int c = 0; c < p; ++c) xbar.push_back(centre(Y.data() + static_cast<int64_t>(c) * n, Yc));
+        for (int c = 0; c < kx1; ++c)
+            if (c != ci) xbar.push_back(mean(X1.data() + static_cast<int64_t>(c) * n));
+        Xc = Yc;
+        Xc.insert(Xc.end(), X1c.begin(), X1c.end());
+        Zc = X1c;
+        for (int c = 0; c < m; ++c) centre(Z2.data() + static_cast<int64_t>(c) * n, Zc);
+        ybar = centre(y.data(), yc);
+        std::vector<double> Ytc = yc;
+        Ytc.insert(Ytc.end(), Yc.begin(), Yc.end());
+        std::vector<double> R1, R0;
+        if (liml::ls_resid(X1c, n, kx1 - 1, Ytc.data(), ky, R1) &&
+            liml::ls_resid(Zc, n, kZ - 1, Ytc.data(), ky, R0) &&
+            liml::ls_resid(Zc, n, kZ - 1, Xc.data(), kc, E) &&
+            liml::ls_resid(Zc, n, kZ - 1, yc.data(), 1, u0)) {
+            for (int a = 0; a < ky; ++a)
+                for (int b = 0; b < ky; ++b) {
+                    A[static_cast<size_t>(a) * ky + b] =
+                        la::dot(R1.data() + static_cast<int64_t>(a) * n, R1.data() + static_cast<int64_t>(b) * n, n);
+                    B[static_cast<size_t>(a) * ky + b] =
+                        la::dot(R0.data() + static_cast<int64_t>(a) * n, R0.data() + static_cast<int64_t>(b) * n, n);
+                }
+            centered = true;
+        }
     }
     double kappa;
     if (kappa_override >= 0) {
@@ -133,7 +274,7 @@ inline LimlResult liml_fit(const std::vector<double>& y, int64_t n,
         std::vector<double> wS(ky);
         if (la::sym_eig(S.data(), ky, wS.data()) != 0) return r;
         kappa = wS[0];  // ascending -> minimum
-        if (fuller_alpha > 0) kappa -= fuller_alpha / static_cast<double>(n - kZ);
+        if (fuller_alpha > 0) kappa -= fuller_alpha / (Ncap - static_cast<double>(kZ));
     }
     r.kappa = kappa;
 
@@ -157,18 +298,61 @@ inline LimlResult liml_fit(const std::vector<double>& y, int64_t n,
     for (int i = 0; i < kx * kx; ++i) M[i] = (1 - kappa) * XtX[i] + kappa * XPZX[i];
     for (int a = 0; a < kx; ++a) rhs[a] = (1 - kappa) * Xty[a] + kappa * XPZy[a];
     std::vector<double> Minv = M;
-    if (la::spd_inverse(Minv.data(), kx) != 0) return r;
     r.beta.assign(kx, 0.0);
-    la::matvec(Minv.data(), kx, rhs.data(), r.beta.data());
+    if (centered) {
+        // Slopes from Mc = Xc'Xc - κE'E, rhs Xc'yc - κE'u0; the constant ybar - xbar'b.
+        // The full inverse by the partitioned form (the constant's row of
+        // X'(I-κM_Z)X is n*xbar', as M_Z annihilates the constant):
+        // [Mc^-1, -Mc^-1 xbar; ., 1/n + xbar'Mc^-1 xbar].
+        std::vector<double> Mc(static_cast<size_t>(kc) * kc), rc(kc);
+        for (int a = 0; a < kc; ++a) {
+            const double* xa = Xc.data() + static_cast<int64_t>(a) * n;
+            const double* ea = E.data() + static_cast<int64_t>(a) * n;
+            for (int b = 0; b < kc; ++b)
+                Mc[static_cast<size_t>(b) * kc + a] =
+                    la::dot(xa, Xc.data() + static_cast<int64_t>(b) * n, n) -
+                    kappa * la::dot(ea, E.data() + static_cast<int64_t>(b) * n, n);
+            rc[a] = la::dot(xa, yc.data(), n) - kappa * la::dot(ea, u0.data(), n);
+        }
+        if (kc > 0 && la::spd_inverse(Mc.data(), kc) != 0) return r;
+        std::vector<double> bs(kc), Mx(kc);
+        if (kc > 0) {
+            la::matvec(Mc.data(), kc, rc.data(), bs.data());
+            la::matvec(Mc.data(), kc, xbar.data(), Mx.data());
+        }
+        // slope s of the centred system -> its column in X = [Y, X1]
+        auto full = [&](int s) { return s < p ? s : (s - p < ci ? s : s + 1); };
+        const int cc = p + ci;
+        double bcons = ybar, vcons = 1.0 / sw;
+        for (int s = 0; s < kc; ++s) {
+            bcons -= xbar[static_cast<size_t>(s)] * bs[static_cast<size_t>(s)];
+            vcons += xbar[static_cast<size_t>(s)] * Mx[static_cast<size_t>(s)];
+        }
+        std::fill(Minv.begin(), Minv.end(), 0.0);
+        for (int s = 0; s < kc; ++s) {
+            r.beta[static_cast<size_t>(full(s))] = bs[static_cast<size_t>(s)];
+            for (int t = 0; t < kc; ++t)
+                Minv[static_cast<size_t>(full(t)) * kx + full(s)] = Mc[static_cast<size_t>(t) * kc + s];
+            Minv[static_cast<size_t>(cc) * kx + full(s)] = -Mx[static_cast<size_t>(s)];
+            Minv[static_cast<size_t>(full(s)) * kx + cc] = -Mx[static_cast<size_t>(s)];
+        }
+        r.beta[static_cast<size_t>(cc)] = bcons;
+        Minv[static_cast<size_t>(cc) * kx + cc] = vcons;
+    } else {
+        if (la::spd_inverse(Minv.data(), kx) != 0) return r;
+        la::matvec(Minv.data(), kx, rhs.data(), r.beta.data());
+    }
     // residuals from ACTUAL X, ESS, sigma2
     double ess = 0;
     for (int64_t i = 0; i < n; ++i) {
         double f = 0;
-        for (int c = 0; c < kx; ++c) f += X[static_cast<int64_t>(c) * n + i] * r.beta[c];
-        double e = y[i] - f; ess += e * e;
+        for (int c = 0; c < kx; ++c) f += Xr[static_cast<int64_t>(c) * n + i] * r.beta[c];
+        double e = y[i] - f;
+        ess += weighted ? (*wts)[static_cast<size_t>(i)] * e * e : e * e;
     }
-    r.dof_r = static_cast<double>(n - kx);
-    r.sigma2 = small ? ess / r.dof_r : ess / static_cast<double>(n);
+    r.dof_r = Ncap - static_cast<double>(kx);
+    r.sigma2 = small ? ess / r.dof_r : ess / Ncap;
+    r.bread = Minv;
     r.vcov.assign(static_cast<size_t>(kx) * kx, 0.0);
     for (int i = 0; i < kx * kx; ++i) r.vcov[i] = r.sigma2 * Minv[i];
     if (vce == 1 || vce == 2) {
@@ -192,13 +376,27 @@ inline LimlResult liml_fit(const std::vector<double>& y, int64_t n,
         std::vector<double> S(static_cast<size_t>(G) * kx, 0.0);
         for (int64_t i = 0; i < n; ++i) {
             double f = 0;
-            for (int c = 0; c < kx; ++c) f += X[static_cast<int64_t>(c) * n + i] * r.beta[c];
+            for (int c = 0; c < kx; ++c) f += Xr[static_cast<int64_t>(c) * n + i] * r.beta[c];
             const double e = y[i] - f;
             const int64_t g = vce == 2 ? (*cluster_codes)[static_cast<size_t>(i)] : i;
+            // the scaled columns (E, Z) carry sqrt(w): divided out to get (P_Z X)_i
+            const double s_i = weighted ? sq[static_cast<size_t>(i)] : 1.0;
+            const double mult = !weighted ? 1.0 : (vce == 1 && fweights) ? s_i : (*wts)[static_cast<size_t>(i)];
             for (int c = 0; c < kx; ++c) {
                 double xh = 0;
-                for (int w = 0; w < kZ; ++w) xh += Z[static_cast<int64_t>(w) * n + i] * C[w + static_cast<size_t>(c) * kZ];
-                S[static_cast<size_t>(g) * kx + c] += xh * e;
+                if (centered) {
+                    // (P_Z X)_ic = X_ic - (M_Z X)_ic; the constant projects onto itself.
+                    if (c == p + ci) {
+                        xh = 1.0;
+                    } else {
+                        const int s = c < p ? c : (c - p < ci ? c : c - 1);
+                        xh = Xr[static_cast<int64_t>(c) * n + i] - E[static_cast<int64_t>(s) * n + i] / s_i;
+                    }
+                } else {
+                    for (int w = 0; w < kZ; ++w) xh += Z[static_cast<int64_t>(w) * n + i] * C[w + static_cast<size_t>(c) * kZ];
+                    xh /= s_i;
+                }
+                S[static_cast<size_t>(g) * kx + c] += xh * e * mult;
             }
         }
         std::vector<double> meat(static_cast<size_t>(kx) * kx, 0.0);
@@ -221,7 +419,7 @@ inline LimlResult liml_fit(const std::vector<double>& y, int64_t n,
             }
         double ssa = 1.0;
         if (small) {
-            const double N = static_cast<double>(n), K = static_cast<double>(kx);
+            const double N = Ncap, K = static_cast<double>(kx);
             ssa = vce == 2 ? (N - 1.0) / (N - K) * static_cast<double>(G) / (static_cast<double>(G) - 1.0)
                            : N / (N - K);
         }

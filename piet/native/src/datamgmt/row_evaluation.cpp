@@ -1088,7 +1088,7 @@ bool needsStringCount(SessionState& session, const std::optional<std::string>& i
 static std::vector<translate::TsTokenRef> extractEngineOnlyTokens(SessionState& session,
                                                                   const std::string& expr) {
   static const std::set<std::string> kAcrossRowFns = {"sum", "runiform", "runiformint",
-                                                      "rnormal", "uniform"};
+                                                      "rnormal", "uniform", "rbinomial"};
   std::vector<translate::TsTokenRef> out;
   std::set<std::string> numeric;  // read only when a `[` makes it matter
   if (expr.find('[') != std::string::npos) {

@@ -364,7 +364,8 @@ bool buildRTableFromBlock(SessionState& session, const ojson& block, double leve
   // 9 x 24, `g1984:t_1982_1983` ... `wgt:w1986_1988`, row z).
   if (block.is_object() &&
       (block.value("estimator", std::string()) == "var" ||
-       block.value("estimator", std::string()) == "csdid") &&
+       block.value("estimator", std::string()) == "csdid" ||
+       block.value("estimator", std::string()) == "nl") &&
       level >= 10.0 && level <= 99.99)
     return buildRTableFromEbV(session, level,
                               block.contains("var_small_df_r") && block["var_small_df_r"].is_number()

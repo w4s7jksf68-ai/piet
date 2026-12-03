@@ -25,6 +25,9 @@ struct IvParenResult {
 
 std::string joinSpaceM4(const std::vector<std::string>& v);
 IvParenResult parseIvParenM4(const std::vector<std::string>& tokens, bool exogAfterParen);
+// ivreg2 / xtivreg2: the same block, a word's operator parentheses (`L(0/1).x`,
+// `L.(x z)`, `i.(a b)`, `c.a#c.(b d)`) spelled out (iv_specification.cpp)
+IvParenResult parseIvParenSpelledM4(const std::vector<std::string>& tokens, bool exogAfterParen);
 }  // namespace est_detail
 namespace extended_fit_detail {
 enum class OptShapeM4b { kAbsent, kBare, kEmpty, kOne, kMany };

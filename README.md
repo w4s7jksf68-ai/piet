@@ -20,6 +20,26 @@ syntax without a paid license. It is **not** a copy, port, or clone of Stata,
 and contains no Stata source code, manual text, or other StataCorp-authored
 material (see *Relationship to Stata* below).
 
+## New here? Install and open PIET in 3 minutes
+
+1. **Download one file** from the [releases page](https://github.com/w4s7jksf68-ai/piet/releases):
+   - **Mac** (Apple Silicon, macOS 13.3 or newer): `PIET-<version>-macos-arm64.dmg`.
+     Open it and drag PIET to Applications.
+   - **Windows** (64-bit Windows 10 or 11): `PIET-<version>-setup.exe` (recommended).
+     A portable `.zip` is also there if you cannot install programs.
+2. **Open PIET.** The first time, macOS or Windows shows a security warning. This is
+   normal: PIET is free and does not carry a paid developer signature. Do what the
+   pictures show, once, and it opens. **Step-by-step guide with pictures of every
+   warning:**
+   [English](https://w4s7jksf68-ai.github.io/piet/PIET_FIRST_LAUNCH_EN.html) ·
+   [한국어](https://w4s7jksf68-ai.github.io/piet/PIET_FIRST_LAUNCH_KO.html)
+3. **Learn PIET.** User manual:
+   [English](https://w4s7jksf68-ai.github.io/piet/) ·
+   [한국어](https://w4s7jksf68-ai.github.io/piet/PIET_GUIDE_KO.html).
+   Hands-on lab with the sample data:
+   [English](https://w4s7jksf68-ai.github.io/piet/PIET_LAB_EN.html) ·
+   [한국어](https://w4s7jksf68-ai.github.io/piet/PIET_LAB_KO.html).
+
 ## Support the project
 
 PIET is free and will stay free. If it helps you and you would like to support
@@ -44,12 +64,35 @@ because Apple cannot check it for malicious software" or that it is from an
 unidentified developer. This is Gatekeeper reporting the missing
 notarization, not a finding about the app. To open it anyway, once:
 
-1. In Finder, right-click (or Control-click) `PIET.app` and choose **Open**,
-   then click **Open** in the dialog; or
-2. try to open it normally, then go to **System Settings → Privacy &
-   Security**, scroll to the message about PIET and click **Open Anyway**; or
+1. try to open it normally, then go to **System Settings → Privacy &
+   Security**, scroll to the message about PIET and click **Open Anyway** (the
+   pictures below show each window; the message stays for about an hour after
+   the attempt); or
+2. on macOS 14 and earlier only: in Finder, right-click (or Control-click)
+   `PIET.app` and choose **Open**, then click **Open** in the dialog; or
 3. from a terminal, clear the quarantine flag:
    `xattr -d com.apple.quarantine /Applications/PIET.app`.
+
+<p align="center">
+<img src="demos/fatalities/first_launch/en-01-mac-not-opened.svg" width="420" alt="The macOS warning “PIET” Not Opened. The gray Done button is circled and marked Click. The blue Move to Trash button is marked as not to be clicked.">
+<br><em>1. Open PIET. This warning appears. Click the gray “Done”. Never click “Move to Trash”.</em>
+</p>
+
+<p align="center">
+<img src="demos/fatalities/first_launch/en-02-mac-privacy-security-open-anyway.svg" width="640" alt="macOS System Settings, Privacy &amp; Security. In the Security part, the Open Anyway button next to the line “PIET” was blocked to protect your Mac is circled and marked Click.">
+<br><em>2. Open System Settings → Privacy &amp; Security, scroll down, and click “Open Anyway”.</em>
+</p>
+
+<p align="center">
+<img src="demos/fatalities/first_launch/en-03-mac-open-anyway-confirm.svg" width="420" alt="The macOS window Open “PIET”? with three buttons. The top button, Open Anyway, is circled and marked Click.">
+<br><em>3. Click “Open Anyway” once more, then enter your password or use Touch ID.</em>
+</p>
+
+The pictures are simplified drawings of the real windows. On macOS 13 and 14 the
+first warning has different words and its buttons are “Move to Trash” and
+“Cancel”: click “Cancel”. Full illustrated guide:
+[English](https://w4s7jksf68-ai.github.io/piet/PIET_FIRST_LAUNCH_EN.html) ·
+[한국어](https://w4s7jksf68-ai.github.io/piet/PIET_FIRST_LAUNCH_KO.html).
 
 If you would rather not trust a download, the whole app can be built from
 this source tree in about ten minutes (`sh scripts/build-macos.sh`, then
@@ -75,6 +118,21 @@ may therefore say it "prevented an unrecognized app from starting". This reports
 the missing signature, not a finding about the app. To continue, click **More
 info**, then **Run anyway**. To build it yourself instead, see *Build* below.
 
+<p align="center">
+<img src="demos/fatalities/first_launch/en-06-win-smartscreen-more-info.svg" width="520" alt="The Windows warning Windows protected your PC. The underlined More info link below the message is circled and marked Click.">
+<br><em>1. When “Windows protected your PC” appears, click “More info”.</em>
+</p>
+
+<p align="center">
+<img src="demos/fatalities/first_launch/en-07-win-smartscreen-run-anyway.svg" width="520" alt="The same Windows warning after clicking More info. The Run anyway button is circled and marked Click.">
+<br><em>2. Check the app name, then click “Run anyway”.</em>
+</p>
+
+The pictures are simplified drawings of the real windows. Full illustrated guide,
+including the portable zip:
+[English](https://w4s7jksf68-ai.github.io/piet/PIET_FIRST_LAUNCH_EN.html) ·
+[한국어](https://w4s7jksf68-ai.github.io/piet/PIET_FIRST_LAUNCH_KO.html).
+
 Two behaviours differ from the macOS build, and `RELEASE_NOTES.md` gives the
 reason for each: `ustrregexra()` and `ustrregexm()` refuse characters above U+FFFF
 such as emoji, and `sdid, vce(bootstrap)` standard errors can differ in about the
@@ -82,7 +140,7 @@ fourth significant digit.
 
 ## Linux
 
-The Linux port builds PIET A.2.0 / CoBrA 1.2.0 for x86-64 PCs (SSE4.2,
+The Linux port builds PIET A.3.0 / CoBrA 2.0.0 for x86-64 PCs (SSE4.2,
 roughly 2009 onward), using GTK 3 and WebKitGTK 4.1. The release build uses
 Ubuntu 24.04; Ubuntu 24.04 or newer is supported. The application runs offline
 and includes its engine, frontend, sample data, examples and licence notices.
@@ -90,10 +148,10 @@ and includes its engine, frontend, sample data, examples and licence notices.
 `scripts/package-linux.sh` produces two files under `dist/linux-amd64/`,
 with a SHA-256 beside each:
 
-- `PIET-A.2.0-linux-x64.deb`: install with
-  `sudo apt install ./PIET-A.2.0-linux-x64.deb`, then open **PIET** from the
+- `PIET-A.3.0-linux-x64.deb`: install with
+  `sudo apt install ./PIET-A.3.0-linux-x64.deb`, then open **PIET** from the
   application menu or run `piet`.
-- `PIET-A.2.0-linux-x64.tar.xz`: extract the entire folder and run `./PIET`
+- `PIET-A.3.0-linux-x64.tar.xz`: extract the entire folder and run `./PIET`
   inside it. Install its system libraries first:
   `sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libopenblas0 liblapacke`.
 

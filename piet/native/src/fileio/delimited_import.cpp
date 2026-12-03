@@ -354,13 +354,14 @@ std::optional<ojson> loadImportText(const std::string& path, const std::string& 
   std::ostringstream slurped;
   slurped << file.rdbuf();
   *text = slurped.str();
+  const bool validUtf8 = holdsOnlyUtf8(*text);
   if (guessedEncoding) {
     // r(encoding) when none was typed: the name of the encoding the bytes were
     // read as. A file with no byte above 0x7F is valid in every Latin set; the
     // name Stata gives it comes from its trigram scorer (fileio/charset_guess.cpp).
-    *guessedEncoding = piet::fileio::guessTextEncoding(*text, holdsOnlyUtf8(*text));
+    *guessedEncoding = piet::fileio::guessTextEncoding(*text, validUtf8);
   }
-  if (!encoding.empty() || !holdsOnlyUtf8(*text)) {
+  if (!encoding.empty() || !validUtf8) {
     const std::string source = encoding.empty() ? std::string("ISO-8859-1") : encoding;
     // A UTF-16 / UTF-32 file that ends in a half unit (a lone newline byte after
     // the last whole character) is read up to it, as Stata reads one (bank
@@ -500,15 +501,16 @@ ojson runImportDelimited(const std::vector<std::string>& varlist, const std::str
   const std::string shownName = typedFileName(pathArg, ".csv");
   if (!cecon::native_exists(path)) return rcErrorBlock("file " + shownName + " not found", 601);
 
-  std::string text;
   std::string guessedEncoding;
-  if (auto failure = loadImportText(path, shownName, request.encoding, &text, &guessedEncoding))
-    return *failure;
-  if (!request.delimiterNamed)
-    request.reader.delims = std::string(1, delimited::detectDelimiter(text));
-
-  const auto records = delimited::parse(text, request.reader);
-  text.clear();
+  std::vector<std::vector<std::string>> records;
+  {
+    std::string text;
+    if (auto failure = loadImportText(path, shownName, request.encoding, &text, &guessedEncoding))
+      return *failure;
+    if (!request.delimiterNamed)
+      request.reader.delims = std::string(1, delimited::detectDelimiter(text));
+    records = delimited::parse(text, request.reader);
+  }
   if (records.empty()) return answerEmptyImport(session);
 
   // Which record names the columns, and which records hold data (both 0-based
@@ -530,15 +532,11 @@ ojson runImportDelimited(const std::vector<std::string>& varlist, const std::str
   else if (!request.noNamesRecord && recordReadsAsNames(records.front(), records.size() < 2)) {
     // Whether the first record names the columns is judged on the cells as
     // numbers: under parselocale() and friends `1,5` is the number 1.5.
-    std::decay_t<decltype(records)> asNumbers;
     if (request.numberLocale) {
-      asNumbers = records;
-      for (auto& record : asNumbers)
-        for (auto& cell : record)
-          if (auto number = readLocaleNumber(cell, request.decimalSeparator, request.groupSeparator))
-            cell = *number;
-    }
-    if (delimited::firstRecordNamesColumns(request.numberLocale ? asNumbers : records)) namesAt = 0;
+      if (delimited::firstRecordNamesColumns(records, [&](const std::string& cell) {
+            return readLocaleNumber(cell, request.decimalSeparator, request.groupSeparator);
+          })) namesAt = 0;
+    } else if (delimited::firstRecordNamesColumns(records)) namesAt = 0;
   }
   const long long dataFrom = std::max(request.records.first - 1, namesAt + 1);
   const long long dataEnd =
@@ -557,18 +555,15 @@ ojson runImportDelimited(const std::vector<std::string>& varlist, const std::str
   const auto fileColumnOf = [firstColumn](size_t slot) {
     return firstColumn + static_cast<long long>(slot);
   };
-  static const std::string kAbsentCell;
-  const auto cellOf = [&](const std::vector<std::string>& record,
-                          size_t slot) -> const std::string& {
-    const auto index = static_cast<size_t>(fileColumnOf(slot) - 1);
-    return index < record.size() ? record[index] : kAbsentCell;
-  };
+  const size_t skipColumns = static_cast<size_t>(firstColumn - 1);
 
   // Names and labels.
   std::vector<std::string> headerCells(windowSize);
-  if (namesAt >= 0)
-    for (size_t slot = 0; slot < windowSize; ++slot)
-      headerCells[slot] = cellOf(records[static_cast<size_t>(namesAt)], slot);
+  if (namesAt >= 0) {
+    const auto& header = records[static_cast<size_t>(namesAt)];
+    for (size_t slot = 0; slot < windowSize && skipColumns + slot < header.size(); ++slot)
+      headerCells[slot] = header[skipColumns + slot];
+  }
   delimited::NameResult named = delimited::legalNames(headerCells, request.nameCase);
   if (named.clash) return importRefusal("Error creating variables");
   if (auto refusal = renameLeadingColumns(varlist, &named.names)) return *refusal;
@@ -577,6 +572,16 @@ ojson runImportDelimited(const std::vector<std::string>& varlist, const std::str
   table.names = std::move(named.names);
   table.labels = namesAt >= 0 ? std::move(named.labels) : std::vector<std::string>(windowSize);
 
+  // Reuse the parsed records. Short records stay short: both typing and the
+  // staging writer read an absent field as empty without allocating it.
+  records.resize(static_cast<size_t>(dataEnd));
+  records.erase(records.begin(), records.begin() + std::min(dataFrom, dataEnd));
+  table.rows = std::move(records);
+  for (auto& row : table.rows) {
+    if (skipColumns) row.erase(row.begin(), row.begin() + std::min(skipColumns, row.size()));
+    if (row.size() > windowSize) row.resize(windowSize);
+  }
+
   // Storage types, each from its column's data cells. With parselocale() /
   // decimalseparator() / groupseparator() a column whose every cell reads as a
   // number under those separators is typed, and stored, from the cells
@@ -584,11 +589,12 @@ ojson runImportDelimited(const std::vector<std::string>& varlist, const std::str
   const bool typeAsDouble =
       request.asDouble || (!request.asFloat && session.defaultStorageType == "double");
   std::vector<const std::string*> columnCells;
-  std::vector<std::vector<std::string>> localized(windowSize);
+  columnCells.reserve(table.rows.size());
+  const std::string absentCell;
   for (size_t slot = 0; slot < windowSize; ++slot) {
     columnCells.clear();
-    for (long long r = dataFrom; r < dataEnd; ++r)
-      columnCells.push_back(&cellOf(records[static_cast<size_t>(r)], slot));
+    for (const auto& row : table.rows)
+      columnCells.push_back(slot < row.size() ? &row[slot] : &absentCell);
     const bool numericForced = request.numericColumns.holds(fileColumnOf(slot));
     const bool stringForced = !numericForced && request.stringColumns.holds(fileColumnOf(slot));
     if (request.numberLocale && !stringForced) {
@@ -605,23 +611,25 @@ ojson runImportDelimited(const std::vector<std::string>& varlist, const std::str
         anyNumber = true;
       }
       if (allNumbers && anyNumber) {
-        localized[slot] = std::move(respelled);
-        columnCells.clear();
-        for (const std::string& cell : localized[slot]) columnCells.push_back(&cell);
+        for (size_t r = 0; r < respelled.size(); ++r) {
+          if (slot < table.rows[r].size()) table.rows[r][slot] = std::move(respelled[r]);
+        }
       }
     }
-    table.types.push_back(
-        delimited::typeColumn(columnCells, stringForced, numericForced, typeAsDouble));
-  }
-
-  for (long long r = dataFrom; r < dataEnd; ++r) {
-    std::vector<std::string> row;
-    row.reserve(windowSize);
-    for (size_t slot = 0; slot < windowSize; ++slot)
-      row.push_back(localized[slot].empty()
-                        ? cellOf(records[static_cast<size_t>(r)], slot)
-                        : localized[slot][static_cast<size_t>(r - dataFrom)]);
-    table.rows.push_back(std::move(row));
+    delimited::ColumnType type =
+        delimited::typeColumn(columnCells, stringForced, numericForced, typeAsDouble);
+    // Under an explicit varnames(#), a names-row cell that is a number also
+    // sizes its numeric column: `2019,2020` over `1,2` gives two ints, while
+    // the same header found without varnames() leaves byte (StataBE 19.5, bank
+    // cells 34b2175628da26b7 and c2c0453e27a3d13e). A word there never makes
+    // the column text.
+    double headerNumber = 0.0;
+    if (!type.isString && request.namesRecord > 0 && namesAt >= 0 &&
+        delimited::parseNumber(headerCells[slot], &headerNumber)) {
+      columnCells.push_back(&headerCells[slot]);
+      type = delimited::typeColumn(columnCells, stringForced, numericForced, typeAsDouble);
+    }
+    table.types.push_back(type);
   }
 
   const double importedRows = static_cast<double>(table.rows.size());

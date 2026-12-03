@@ -850,6 +850,55 @@ void stampStringVarlistRc(const std::string& cmd, const eval::ParsedCommand& par
 }
 
 
+std::optional<double> declareSessionLevel(const std::string& cmd, eval::ParsedCommand& parsed,
+                                          const SessionState& session) {
+  // [R] level: `set level` is the default of every level() option. Each command
+  // here was measured on auto.dta (2026-11-24): level(90) narrows its intervals,
+  // and `set level 90` alone left them at 95% because the handler reads the option
+  // and never the session. Not listed: the commands that resolve the session's
+  // level themselves (regress, logit, probit, xtreg, poisson, ppmlhdfe, mean, ttest,
+  // lincom, qreg, var, xtivreg2). BUG-1997/1998/1999 (2026-11-24): margins, stcox,
+  // prais, reg3 and xtlogit, fe joined once their handlers built the interval at
+  // level(#).
+  static const std::set<std::string> kReadsLevelOption = {
+      "nbreg",  "tobit", "ologit",    "oprobit", "mlogit", "glm",  "ivregress", "ivreg2",
+      "ivreg",  "ivreghdfe", "heckman", "newey", "xtpoisson", "sureg", "mixed", "zip",
+      "zinb",   "fracreg", "nl",      "gmm",     "streg",  "nlcom", "margins", "stcox",
+      "prais",  "reg3",  "xtlogit"};
+  // These build their intervals at the level in force without help, and state no
+  // level on their table: it is declared for the heading alone. qreg2 takes no level()
+  // (qreg2.ado's `syntax`); its `ereturn display` is at c(level).
+  static const std::set<std::string> kStatesNoLevel = {"qreg", "lincom", "var", "ttest", "qreg2"};
+  const bool readsOption = kReadsLevelOption.count(cmd) != 0;
+  if (!readsOption && kStatesNoLevel.count(cmd) == 0) return std::nullopt;
+  // glm's `l()` is link(); everywhere else level() abbreviates down to `l`.
+  const size_t shortest = cmd == "glm" ? 2 : 1;
+  for (const auto& [key, value] : parsed.opts) {
+    if (key.size() < shortest || std::string("level").compare(0, key.size(), key) != 0) continue;
+    if (value.isBool) return std::nullopt;
+    const std::string text = strutil::trim(value.strValue);
+    char* end = nullptr;
+    const double typed = std::strtod(text.c_str(), &end);
+    if (text.empty() || *end != '\0') return std::nullopt;  // the handler refuses it
+    return typed;
+  }
+  if (readsOption && session.level != 95) {
+    eval::OptValue value;
+    value.strValue = std::to_string(session.level);
+    parsed.opts.emplace_back("level", std::move(value));
+  }
+  return static_cast<double>(session.level);
+}
+
+void stampDeclaredLevel(ojson& blocks, const std::optional<double>& level) {
+  if (!level.has_value() || *level == 95.0 || !blocks.is_array()) return;
+  for (auto& block : blocks) {
+    if (block.is_object() && block.value("type", std::string()) == "estimation" &&
+        !block.contains("level"))
+      block["level"] = *level;
+  }
+}
+
 bool checkStataLead(std::string& cmd,
     eval::ParsedCommand& parsed,
     SessionState& session,

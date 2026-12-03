@@ -160,12 +160,20 @@ struct OutColumn {
   int numFmtId = 0;
 };
 
-// Write a single worksheet. `writeHeader` emits the column names as row 1.
-// `sheetName` is what `export excel ..., sheet("Alpha")` puts in workbook.xml;
-// empty keeps the historical "Sheet1", so a call without it is byte-identical
-// to one made before W3a. Throws std::runtime_error on an I/O failure.
+// The cell the rectangle starts at (`export excel ..., cell(C3)`): a 1-based
+// row and a 0-based column, A1 by default.
+struct CellOrigin {
+  int row = 1;
+  int col = 0;
+};
+
+// Write a single worksheet. `writeHeader` emits the column names as the first
+// row. `sheetName` is what `export excel ..., sheet("Alpha")` puts in
+// workbook.xml; empty keeps the historical "Sheet1", so a call without it is
+// byte-identical to one made before W3a. Throws std::runtime_error on an I/O
+// failure.
 void write(const std::string& path, const std::vector<OutColumn>& cols, bool writeHeader,
-           const std::string& sheetName = std::string());
+           const std::string& sheetName = std::string(), CellOrigin origin = {});
 
 // `export excel ..., sheet("S") sheetreplace` — replace (or insert) ONE
 // worksheet of an EXISTING workbook, keeping every other part of it. Where
@@ -178,14 +186,22 @@ void write(const std::string& path, const std::vector<OutColumn>& cols, bool wri
 // committed through a sibling temp + rename(2), so a refusal leaves the
 // workbook exactly as it was.
 //
-// Named limitations, not silent ones: the repackaged workbook is STORED rather
-// than DEFLATEd (this file has no deflate), and no styles part is authored, so
-// `keepcellfmt` is still unimplemented.
+// Named limitation, not a silent one: the repackaged workbook is STORED rather
+// than DEFLATEd (this file has no deflate).
 //
 // Throws std::runtime_error when `path` is not a readable .xlsx, when the parts
 // it must patch are missing or not the documents they claim to be, or on I/O.
+//
+// `modify` (`sheetmodify`, `sheet("S", modify)`): when the sheet is there, only
+// the cells of the exported rectangle are replaced; every other cell of it is
+// kept as it was ([D] import excel: "without changing the cells outside the
+// exported range"). `keepFmt` (keepcellfmt) then keeps the style index of
+// every overwritten cell. Rewriting a sheet that is there drops the workbook's
+// calculation chain, which Excel rebuilds, rather than leave it naming
+// formula cells that are gone.
 void writeSheetInto(const std::string& path, const std::string& sheetName,
-                    const std::vector<OutColumn>& cols, bool writeHeader);
+                    const std::vector<OutColumn>& cols, bool writeHeader, CellOrigin origin = {},
+                    bool modify = false, bool keepFmt = false);
 
 // AER-SCOPE1 bundle G (IO-TEXT): the CELL-addressed writer `putexcel` needs.
 //

@@ -215,6 +215,7 @@ bool exprHasDrawToken(const std::string& expr) {
     else if (expr.compare(i, 8, "runiform") == 0) len = 8;
     else if (expr.compare(i, 7, "rnormal") == 0) len = 7;
     else if (expr.compare(i, 7, "uniform") == 0) len = 7;
+    else if (expr.compare(i, 9, "rbinomial") == 0) len = 9;  // m15 S12e: the engine draws it too
     else continue;
     if (i > 0) {
       const char p = expr[i - 1];

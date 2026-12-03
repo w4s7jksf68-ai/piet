@@ -19,6 +19,7 @@ using ojson = nlohmann::ordered_json;
 namespace est_detail {
 struct EstimationArgvResult {
   std::vector<std::string> argv;
+  double level = 95.0;
   bool errored = false;
   ojson errorBlock;
 };
@@ -43,6 +44,22 @@ std::optional<std::string> tsVarlistFrameM4(SessionState& session, std::vector<s
                                             ojson& err);
 double normalPvalue(double z);
 std::string trimM4(const std::string& s);
+std::optional<double> appendFitLevel(const eval::ParsedCommand& parsed, int sessionLevel,
+                                     std::vector<std::string>& argv);
+// The level(#) typed among `opts` (nullopt when it is not a number in [10, 99.99],
+// Stata's r(198)), else `fallback`.
+std::optional<double> typedLevelOr(const std::vector<std::pair<std::string, eval::OptValue>>& opts,
+                                   double fallback);
+// The critical value of a two-sided interval at `level`: t(df) when tRef, else the
+// normal's (level 95 is alpha .05 exactly; 1 - 95/100 is not .05 in binary).
+double levelCritM4(double level, bool tRef, double df);
+// One coefficient row's interval at `level`: b -/+ crit*se for a row with a positive
+// se, crit from levelCritM4 (`bKey` names the estimate). A row whose limits are
+// already that level's keeps its bytes, so a table built at the level is untouched;
+// a t-referenced row without a positive df, or a row with no interval, is left as it is.
+void rowLimitsAtLevelM4(ojson& row, double level, bool tRef, double df, const char* bKey = "b");
+// rowLimitsAtLevelM4 over every row of a coefficient table.
+void limitsAtLevelM4(ojson& rows, double level, bool tRef, double df, const char* bKey = "b");
 EstimationArgvResult buildEstimationArgvM4(const std::string& cobraCmd,
                                             const eval::ParsedCommand& parsed, SessionState& session,
                                             const std::optional<std::string>& extraFe = std::nullopt);
@@ -100,6 +117,19 @@ std::optional<std::string> applyIfFilterM4(SessionState& session, const std::str
 std::optional<std::vector<int64_t>> esampleRowsM4(SessionState& session, const LastModel& lm);
 // The working frame's f64 column `name`, nullptr when there is none.
 const double* f64ColumnM4(SessionState& session, const std::string& name);
+// The absorbed variables' degrees-of-freedom bookkeeping of reghdfe, which ppmlhdfe
+// runs too (BUG-1510; the rules are stated at the reghdfe call in
+// linear_estimation.cpp): per absorbed variable, in absorb() order, its categories K,
+// the redundant ones M, and the Inexact? and Nested? flags of e(dof_table). `rr` is the
+// fit's reply (absorbed, nested_fe, k_absorbed, n_rows or n_obs); with three or more
+// variables the pairwise components are counted over `lm`'s e(sample) rows. nullopt
+// when an absorbed term is not a plain numeric variable or the rows are not available.
+struct HdfeDofM4 {
+  std::vector<std::string> names;  // e(extended_absvars), the dof_table rows
+  std::vector<double> K, M, inexact, nested;
+};
+std::optional<HdfeDofM4> hdfeAbsorbedDofM4(SessionState& session, const LastModel& lm,
+                                           const ojson& rr);
 }  // namespace est_detail
 // Cross-TU (defined in did_estimation.cpp, consumed by did_two_period.cpp and
 // postestimation/estimation_diagnostics.cpp):

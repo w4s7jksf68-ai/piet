@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>PIET — VirtualizedGrid browse-past-50-rows regression test</title>
+  <title>PIET — Data Browser regression tests</title>
+  <link rel="stylesheet" href="../css/piet.css">
   <style>
     body { font-family: -apple-system, sans-serif; background: #f9f7f4; color: #333; margin: 0; padding: 16px; }
     h1 { font-size: 14px; font-weight: 600; margin: 0 0 16px; }
@@ -18,7 +19,7 @@
   </style>
 </head>
 <body>
-<h1>PIET — VirtualizedGrid: rows past the 50-row preview render real data (regression for browse "." bug)</h1>
+<h1>PIET — Data Browser regression tests</h1>
 <p class="note">
   Backend GET /api/browse on auto.dta (74 rows) returns ALL rows; the bug was purely frontend:
   grid.js load() unconditionally seeded window 0 with only the 50-row command preview, so
@@ -90,6 +91,144 @@ async function mockFetchPage(offset, limit, vars) {
   return { type: 'browse', columns: cols, n_rows_total: N_ROWS, offset, limit, rows };
 }
 
+// Wait for the browser to deliver the scroll event and the grid's render frame.
+function nextPaint() {
+  return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+}
+
+async function testBrowseChanges(host) {
+  const requests = [];
+  const edits = [];
+  const grid = new VirtualizedGrid(host, (offset, limit, vars) =>
+    new Promise((resolve, reject) => requests.push({offset, vars, resolve, reject})),
+    (name, row, value) => new Promise(resolve => edits.push({name, row, value, resolve})));
+  grid.show();
+  const body = host.querySelector('.browser-body');
+  const column = name => ({ name, dtype: 'f64' });
+  const firstCell = () => body.querySelector('.browser-row .browser-cell:not(.browser-gutter)');
+  const pendingBlock = name => ({ n_rows_total: 60, columns: [column(name)], rows: [] });
+  await grid.load(pendingBlock('old'));
+  await grid.load(pendingBlock('current'));
+  const current = { columns: [column('current')], rows: Array.from({length:60}, () => [42]) };
+  requests[1].resolve(current);
+  await nextPaint();
+  requests[0].resolve({ columns: [column('old')], rows: [[999]] });
+  await nextPaint();
+  const results = [{
+    ok: firstCell()?.textContent === '42',
+    msg: 'A slow response from the previous browse cannot change the current values',
+  }];
+
+  await grid.load(pendingBlock('abandoned'));
+  await grid.load(pendingBlock('waiting'));
+  requests[2].reject(new Error('old request failed'));
+  await nextPaint();
+  body.scrollTop = 24;
+  await nextPaint();
+  results.push({
+    ok: requests.filter(r => r.vars[0] === 'waiting').length === 1,
+    msg: 'A rejected obsolete request leaves the new page request in flight only once',
+  });
+  requests[3].resolve(current);
+  await nextPaint();
+
+  // Match execution.js's public load/show path (the setter call also arms old
+  // grids that applied the command's edit flag separately before loading).
+  grid.setEditable(true);
+  await grid.load({ editable: true, n_rows_total: 1, columns: [column('old')], rows: [[1]] });
+  grid.show();
+  firstCell().click();
+  const input = body.querySelector('.cell-input');
+  if (input) {
+    input.value = '7';
+    input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}));
+  }
+  results.push({
+    ok: edits.length === 1 && edits[0].name === 'old' && edits[0].row === 0 && edits[0].value === 7,
+    msg: 'An unfiltered cell edit writes the selected variable and dataset row',
+  });
+  await grid.load({ n_rows_total: 1, columns: [column('new')], rows: [[81]] });
+  edits[0]?.resolve({type:'data_mutation'});
+  await nextPaint();
+  results.push({
+    ok: firstCell()?.textContent === '81', msg: 'Completion of an earlier edit cannot replace a newly browsed value',
+  });
+
+  const columns = [{ name: 'label', dtype: 'factor', levels: ['other','0'] },
+    ...Array.from({length: 12}, (_, i) => column('v' + i))];
+  const rows = Array.from({length: 620}, (_, i) => ['0', ...columns.slice(1).map(() => i + 1)]);
+  const requestsBefore = requests.length;
+  grid.setEditable(true);
+  await grid.load({ editable: true, windowed: true, n_rows_total: rows.length, columns, rows });
+  grid.show();
+  results.push({
+    ok: firstCell()?.textContent === '0', msg: 'Numeric-looking string labels retain their literal text',
+  });
+  body.scrollTop = body.scrollHeight;
+  await nextPaint();
+  const lastCell = body.querySelector('[data-row="619"][data-col="1"]');
+  results.push({
+    ok: lastCell?.textContent === '620' && requests.length === requestsBefore,
+    msg: 'Filtered rows past page two come from the supplied selection without a full-dataset fetch',
+  });
+  firstCell()?.click();
+  results.push({
+    ok: host.querySelector('.browser-mode').textContent === 'BROWSE' && !body.querySelector('.cell-input'),
+    msg: 'A filtered result with no original row mapping prevents editing display positions',
+  });
+
+  const mutations = [];
+  const countChanges = new MutationObserver(records => mutations.push(...records));
+  countChanges.observe(body, {childList:true, subtree:true});
+  body.scrollLeft = 120;
+  await nextPaint();
+  countChanges.disconnect();
+  results.push({
+    ok: body.scrollLeft > 0 && host.querySelector('.browser-header').scrollLeft === body.scrollLeft
+      && mutations.length === 0,
+    msg: `Horizontal scrolling keeps column headers aligned and writes no row content (DOM changes: ${mutations.length})`,
+  });
+
+  // Native browse ... in 401/402 returns offset=400 and the two selected rows.
+  let loadError;
+  try {
+    await grid.load({ windowed: true, offset: 400, n_rows_total: 2, columns: [column('x')], rows: [[3], [4]] });
+  } catch (error) {
+    loadError = error;
+  }
+  results.push({
+    ok: !loadError, msg: 'Switching from a far-scrolled result to a shorter range opens without an exception',
+  });
+  grid.show();
+  results.push({
+    ok: [...body.querySelectorAll('.browser-gutter')].map(el => el.textContent).join(',') === '401,402',
+    msg: 'A contiguous browse range displays its supplied observation numbers in the gutter',
+  });
+
+  // Native browse x if x > 100 names each selected row's observation, and a
+  // selection larger than one block also states its full size.
+  await grid.load({ windowed: true, offset: 0, n_rows_total: 3, n_rows_matched: 650,
+    obs: [101, 205, 750], columns: [column('x')], rows: [[101], [205], [750]] });
+  grid.show();
+  results.push({
+    ok: [...body.querySelectorAll('.browser-gutter')].map(el => el.textContent).join(',') === '101,205,750',
+    msg: 'An if selection displays the observation number of each selected row in the gutter',
+  });
+  const note = host.querySelector('.browser-note');
+  results.push({
+    ok: !note.hidden && note.textContent === 'Showing the first 3 of 650 selected observations',
+    msg: 'A selection cut short states how many observations it shows and how many were selected',
+  });
+
+  await grid.load({ windowed: true, n_rows_total: 0, columns, rows: [] });
+  grid.show();
+  results.push({
+    ok: !body.querySelector('.browser-row') && body.innerText.includes('No observations') && note.hidden,
+    msg: 'An empty selection clears old cells and states that there are no observations',
+  });
+  return report('Switching, scrolling and empty selections', results);
+}
+
 async function run() {
   const host = document.getElementById('grid-host');
   const grid = new VirtualizedGrid(host, mockFetchPage, null);
@@ -99,8 +238,9 @@ async function run() {
   // Wait for the async _ensureWindow(0) fetch + re-render to settle.
   await new Promise(r => setTimeout(r, 50));
   // Scroll to the bottom so row 74 is in the rendered viewport, then settle again.
-  grid._container.scrollTop = grid._container.scrollHeight;
-  grid._syncScroll();
+  const body = host.querySelector('.browser-body');
+  body.scrollTop = body.scrollHeight;
+  await nextPaint();
   await new Promise(r => setTimeout(r, 50));
 
   const results = [];
@@ -135,7 +275,9 @@ async function run() {
     msg: `rendered row 74 col 0 = ${JSON.stringify(cellText)} (missing-class=${isMissing}) — expected "Volvo 260", not "."`,
   });
 
-  const allOk = report('browse auto.dta (74 rows) — rows 51–74 render real data', results);
+  const previewOk = report('browse auto.dta (74 rows) — rows 51–74 render real data', results);
+  const changesOk = await testBrowseChanges(host);
+  const allOk = previewOk && changesOk;
 
   const summary = document.createElement('div');
   summary.className = allOk ? 'pass' : 'fail';

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" viewBox="0 0 560 364" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" role="img" aria-label="Drawing of the first macOS warning window. The title is “PIET” Not Opened. The gray Done button on the left has an orange frame and a Click mark. The blue Move to Trash button on the right is marked as not to be clicked.">
+<defs><filter id="sh1" x="-15%" y="-15%" width="130%" height="140%"><feDropShadow dx="0" dy="5" stdDeviation="7" flood-color="#000" flood-opacity="0.2"/></filter></defs>
+<rect width="560" height="364" fill="#fff"/>
+<rect x="110" y="16" width="340" height="320" rx="18" fill="#ececec" stroke="#c6c6c6" stroke-width="1" filter="url(#sh1)"/>
+<circle cx="428" cy="40" r="10" fill="#d6d6d6"/>
+<text x="428" y="45" font-size="13" text-anchor="middle" fill="#555">?</text>
+<rect x="248" y="46" width="64" height="64" rx="14" fill="#5a5a5e"/>
+<rect x="262" y="80" width="8" height="14" rx="2" fill="#e8e8e8"/>
+<rect x="274" y="70" width="8" height="24" rx="2" fill="#e8e8e8"/>
+<rect x="286" y="60" width="8" height="34" rx="2" fill="#e8e8e8"/>
+<polygon points="310,84 328,116 292,116" fill="#f5c000" stroke="#f5c000" stroke-width="5" stroke-linejoin="round"/>
+<text x="310" y="111" font-size="15" font-weight="bold" text-anchor="middle" fill="#333">!</text>
+<text x="280" y="152" font-size="17" font-weight="bold" text-anchor="middle" fill="#1d1d1f">“PIET” Not Opened</text>
+<text font-size="13" text-anchor="middle" fill="#3a3a3a"><tspan x="280" y="186">Apple could not verify “PIET” is free of</tspan><tspan x="280" y="206">malware that may harm your Mac or</tspan><tspan x="280" y="226">compromise your privacy.</tspan></text>
+<rect x="134" y="262" width="140" height="34" rx="8" fill="#d2d2d2"/>
+<text x="204" y="284" font-size="14" text-anchor="middle" fill="#111">Done</text>
+<rect x="286" y="262" width="140" height="34" rx="8" fill="#2f7cf6"/>
+<text x="356" y="284" font-size="14" font-weight="bold" text-anchor="middle" fill="#fff">Move to Trash</text>
+<text x="356" y="315" font-size="12" text-anchor="middle" fill="#8a8a8a">✕ don’t click</text>
+<rect x="131" y="259" width="146" height="40" rx="10" fill="none" stroke="#d9480f" stroke-width="2.5"/>
+<circle cx="56" cy="279" r="16" fill="#d9480f"/>
+<text x="56" y="282.5" font-size="10" font-weight="bold" text-anchor="middle" fill="#fff">Click</text>
+<path d="M73 279H120" stroke="#d9480f" stroke-width="2.5"/>
+<polygon points="129,279 119,273.5 119,284.5" fill="#d9480f"/>
+</svg>

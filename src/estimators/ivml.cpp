@@ -39,9 +39,11 @@ class IvJointLikelihood final : public MlObjective {
 public:
     // ancillary_order: the theta offsets (past delta and Pi) of the free parameters, in
     // Stata's equation order; that order picks which triangle of H is computed.
+    // w: the rows' weights (nullptr unweighted); the density weights the log
+    // likelihood and its gradient itself, and H's blocks weight each row's slope here.
     IvJointLikelihood(JointDensity density, const double* Xs, const double* Xw, int64_t n, int ks, int kw,
-                      const std::vector<int>& ancillary_order)
-        : density_(std::move(density)), Xs_(Xs), Xw_(Xw), n_(n), ks_(ks), kw_(kw),
+                      const std::vector<int>& ancillary_order, const double* w = nullptr)
+        : density_(std::move(density)), w_(w), Xs_(Xs), Xw_(Xw), n_(n), ks_(ks), kw_(kw),
           np_(ks + kw + static_cast<int>(ancillary_order.size())),
           rows_(static_cast<size_t>(n)),
           unit_(rows_, 1.0),
@@ -124,6 +126,8 @@ private:
         const double* up = scores_up_.data() + responding.slot * rows_;
         const double* down = scores_down_.data() + responding.slot * rows_;
         for (size_t r = 0; r < rows_; ++r) slope_[r] = (up[r] - down[r]) / (2.0 * h);
+        if (w_ != nullptr)
+            for (size_t r = 0; r < rows_; ++r) slope_[r] *= w_[r];
         block_column_.resize(static_cast<size_t>(responding.cols));
         for (int s = 0; s < source.cols; ++s) {
             const double* xs = source.design + static_cast<size_t>(s) * rows_;
@@ -139,6 +143,7 @@ private:
     }
 
     JointDensity density_;
+    const double* w_;
     const double* Xs_;
     const double* Xw_;
     int64_t n_;
@@ -151,29 +156,64 @@ private:
 };
 
 // Stata's documented ml defaults; only the non-concave handling is selected here.
-MlMaxOptions joint_fit_options() {
+// certify_rank: where the outcome is separated the likelihood has no maximum (it
+// approaches the reduced form's from below), -H turns numerically singular, and a
+// Cholesky test that passes on rounding noise would end the fit as converged; Stata
+// calls every such iterate non-concave (vs-stata bank 2eb95e73, group rep78 == 5:
+// 301 iterates "(not concave)", r(430)). Only the stop is certified: switching the
+// whole concavity test to the sweep would turn iterates on the way to a regular
+// maximum non-concave too.
+MlMaxOptions joint_fit_options(int maxiter) {
     MlMaxOptions opt;
     opt.spd_concavity = true;
+    opt.certify_rank = true;
+    opt.maxiter = maxiter;
     return opt;
 }
 
 // OLS of y2 on Xw: the Pi of both commands' starts and of the exogenous point.
+// rss and nobs: the (weighted) residual sum of squares and the number of rows it
+// counts (Sum w under weights).
 struct ReducedForm {
     std::vector<double> pi, resid;
     double rss = 0.0;
+    double nobs = 0.0;
 };
 
-bool fit_reduced_form(const double* Xw, int64_t n, int kw, const double* y2, ReducedForm& rf) {
-    const size_t cols = static_cast<size_t>(kw);
+bool fit_reduced_form(const double* Xw, int64_t n, int kw, const double* y2, ReducedForm& rf,
+                      const double* w = nullptr) {
+    const size_t cols = static_cast<size_t>(kw), rows = static_cast<size_t>(n);
     std::vector<double> inv_xx(cols * cols), xy(cols);
-    la::xtx(Xw, n, kw, inv_xx.data());
-    if (la::spd_inverse(inv_xx.data(), kw) != 0) return false;
-    la::xtv(Xw, n, kw, y2, xy.data());
+    if (w == nullptr) {
+        la::xtx(Xw, n, kw, inv_xx.data());
+        if (la::spd_inverse(inv_xx.data(), kw) != 0) return false;
+        la::xtv(Xw, n, kw, y2, xy.data());
+    } else {  // weighted least squares: the rows scaled by sqrt(w)
+        std::vector<double> Xr(rows * cols), yr(rows);
+        for (size_t i = 0; i < rows; ++i) {
+            const double sw = std::sqrt(w[i]);
+            yr[i] = y2[i] * sw;
+            for (size_t c = 0; c < cols; ++c) Xr[c * rows + i] = Xw[c * rows + i] * sw;
+        }
+        la::xtx(Xr.data(), n, kw, inv_xx.data());
+        if (la::spd_inverse(inv_xx.data(), kw) != 0) return false;
+        la::xtv(Xr.data(), n, kw, yr.data(), xy.data());
+    }
     rf.pi.resize(cols);
     la::matvec(inv_xx.data(), kw, xy.data(), rf.pi.data());
-    rf.resid.resize(static_cast<size_t>(n));
+    rf.resid.resize(rows);
     la::residual(Xw, n, kw, rf.pi.data(), y2, rf.resid.data());
-    rf.rss = la::sumsq(rf.resid.data(), n);
+    if (w == nullptr) {
+        rf.rss = la::sumsq(rf.resid.data(), n);
+        rf.nobs = static_cast<double>(n);
+    } else {
+        rf.rss = 0.0;
+        rf.nobs = 0.0;
+        for (size_t i = 0; i < rows; ++i) {
+            rf.rss += w[i] * rf.resid[i] * rf.resid[i];
+            rf.nobs += w[i];
+        }
+    }
     return rf.rss > 0.0;
 }
 
@@ -194,8 +234,8 @@ std::vector<double> joint_point(const std::vector<double>& delta, const std::vec
 // runs into perfect prediction, so any finite coefficients count. False sends the
 // caller to the exogenous point.
 bool control_function_start(const double* Xs, int64_t n, int ks, int kw, const double* y1, const ReducedForm& rf,
-                            std::vector<double>& theta) {
-    const double var_v = rf.rss / static_cast<double>(n - kw);
+                            std::vector<double>& theta, const double* w = nullptr) {
+    const double var_v = rf.rss / (rf.nobs - static_cast<double>(kw));
     if (!(var_v > 0.0) || !std::isfinite(var_v)) return false;
 
     const size_t rows = static_cast<size_t>(n);
@@ -205,7 +245,7 @@ bool control_function_start(const double* Xs, int64_t n, int ks, int kw, const d
     std::copy(rf.resid.begin(), rf.resid.end(), design.begin() + static_cast<std::ptrdiff_t>(rows * slopes));
     std::copy_n(Xs + rows * slopes, rows, design.begin() + static_cast<std::ptrdiff_t>(rows * (slopes + 1)));
     const ProbitResult cf = probit_fit_ml(design.data(), n, ks + 1, y1, MlMaxOptions{}, nullptr,
-                                          last_column_is_constant(design.data(), n, ks + 1));
+                                          last_column_is_constant(design.data(), n, ks + 1), w);
     if (cf.beta.size() != slopes + 2 ||
         !std::all_of(cf.beta.begin(), cf.beta.end(), [](double v) { return std::isfinite(v); }))
         return false;
@@ -230,13 +270,19 @@ double diagonal_se(const std::vector<double>& V, int np, int p) {
     return std::sqrt(std::max(0.0, V[static_cast<size_t>(p) * static_cast<size_t>(np) + static_cast<size_t>(p)]));
 }
 
-// Everything IvmlResult reports at the iterate where the fit ended. Leaves ok false when
-// -H there has no inverse; rho and the sigmas take first-order delta-method SEs.
+// Everything IvmlResult reports at the iterate where the fit ended. Leaves ok false only
+// when the fit failed (a non-finite likelihood, no usable direction, a kept block that
+// does not invert). A fit that ended on a non-concave iterate is reported as Stata posts
+// it: the covariance is the generalized inverse of -H there, zero for each dropped
+// parameter. rho and the sigmas take first-order delta-method SEs.
 void report_fit(MlPath path, int ks, int kw, bool has_sigma_u, IvmlResult& r) {
     r.iters = path.ic;
     r.converged = path.converged;
+    r.concave = path.concave;
     r.ll = path.ll;
-    if (!path.concave) return;
+    r.ilog = path.ilog;
+    r.gradient = path.gradient;
+    if (path.failed) return;
 
     const int np = ks + kw + (has_sigma_u ? 3 : 2);
     r.ks = ks;
@@ -279,31 +325,31 @@ void report_fit(MlPath path, int ks, int kw, bool has_sigma_u, IvmlResult& r) {
 
 // ivprobit by full-information ML, [R] ivprobit Methods and formulas.
 IvmlResult ivprobit_fit(const double* Xs, const double* Xw, int64_t n, int ks, int kw,
-                        const double* y1, const double* y2) {
+                        const double* y1, const double* y2, int maxiter, const double* w) {
     IvmlResult r;
     r.n = n;
     if (n <= 0 || ks <= 0 || kw <= 0) return r;
     ReducedForm rf;
-    if (!fit_reduced_form(Xw, n, kw, y2, rf)) return r;
+    if (!fit_reduced_form(Xw, n, kw, y2, rf, w)) return r;
 
     IvJointLikelihood like(
         [=](const double* S, const double* W, int kS, int kW, const std::vector<double>& th,
             std::vector<double>* grad, std::vector<double>* scores) {
-            return ivm::ivprobit_ll_grad(S, W, n, kS, kW, y1, y2, th, grad, scores);
+            return ivm::ivprobit_ll_grad(S, W, n, kS, kW, y1, y2, th, grad, scores, w);
         },
-        Xs, Xw, n, ks, kw, {0, 1});
+        Xs, Xw, n, ks, kw, {0, 1}, w);
 
     // The exogenous point: plain probit, rho = 0, the reduced form's own sigma_v.
     const ProbitResult plain = probit_fit_ml(Xs, n, ks, y1, MlMaxOptions{}, nullptr,
-                                             last_column_is_constant(Xs, n, ks));
+                                             last_column_is_constant(Xs, n, ks), w);
     std::vector<double> delta = plain.beta;
     delta.resize(static_cast<size_t>(ks), 0.0);
     std::vector<double> theta =
-        joint_point(delta, rf.pi, 0.0, 0.5 * std::log(rf.rss / static_cast<double>(n)));
+        joint_point(delta, rf.pi, 0.0, 0.5 * std::log(rf.rss / rf.nobs));
     r.ll_exog = like.loglik(theta);
 
-    control_function_start(Xs, n, ks, kw, y1, rf, theta);  // else stays at the exogenous point
-    report_fit(ml_newton_path(like, std::move(theta), joint_fit_options()), ks, kw, false, r);
+    control_function_start(Xs, n, ks, kw, y1, rf, theta, w);  // else stays at the exogenous point
+    report_fit(ml_newton_path(like, std::move(theta), joint_fit_options(maxiter)), ks, kw, false, r);
     return r;
 }
 
@@ -311,7 +357,8 @@ IvmlResult ivprobit_fit(const double* Xs, const double* Xw, int64_t n, int ks, i
 // exogenous tobit, the reduced form and rho = 0.
 IvmlResult ivtobit_fit(const double* Xs, const double* Xw, int64_t n, int ks, int kw,
                        const double* y1, const double* y2, bool has_ll, double ll_lim,
-                       bool has_ul, double ul_lim) {
+                       bool has_ul, double ul_lim, const IvReducedFormStart* start, int maxiter,
+                       const double* w) {
     IvmlResult r;
     r.n = n;
     if (n <= 0 || ks <= 0 || kw <= 0) return r;
@@ -326,7 +373,7 @@ IvmlResult ivtobit_fit(const double* Xs, const double* Xw, int64_t n, int ks, in
 
     ReducedForm rf;
     if (!fit_reduced_form(Xw, n, kw, y2, rf)) return r;
-    const TobitResult prefit = tobit_fit(Xs, n, ks, y1, has_ll, ll_lim, has_ul, ul_lim);
+    const TobitResult prefit = tobit_fit(Xs, n, ks, y1, has_ll, ll_lim, has_ul, ul_lim, w);
     if (!prefit.ok || !(prefit.sigma > 0.0)) return r;
 
     const int8_t* classes = censoring.data();
@@ -335,16 +382,19 @@ IvmlResult ivtobit_fit(const double* Xs, const double* Xw, int64_t n, int ks, in
     IvJointLikelihood like(
         [=](const double* S, const double* W, int kS, int kW, const std::vector<double>& th,
             std::vector<double>* grad, std::vector<double>* scores) {
-            return ivm::ivtobit_ll_grad(S, W, n, kS, kW, y1, y2, classes, ll_lim, ul_lim, th, grad, scores);
+            return ivm::ivtobit_ll_grad(S, W, n, kS, kW, y1, y2, classes, ll_lim, ul_lim, th, grad, scores, w);
         },
-        Xs, Xw, n, ks, kw, {0, 2, 1});
+        Xs, Xw, n, ks, kw, {0, 2, 1}, w);
 
+    const bool supplied = start != nullptr && start->pi.size() == static_cast<size_t>(kw) &&
+                          std::isfinite(start->ln_sigma_v);
     std::vector<double> theta =
-        joint_point(prefit.beta, rf.pi, 0.0, 0.5 * std::log(rf.rss / static_cast<double>(n)));
+        supplied ? joint_point(prefit.beta, start->pi, 0.0, start->ln_sigma_v)
+                 : joint_point(prefit.beta, rf.pi, 0.0, 0.5 * std::log(rf.rss / static_cast<double>(n)));
     theta.push_back(std::log(prefit.sigma));
     r.ll_exog = like.loglik(theta);
 
-    report_fit(ml_newton_path(like, std::move(theta), joint_fit_options()), ks, kw, true, r);
+    report_fit(ml_newton_path(like, std::move(theta), joint_fit_options(maxiter)), ks, kw, true, r);
     return r;
 }
 

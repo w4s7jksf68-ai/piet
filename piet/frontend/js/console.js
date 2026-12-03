@@ -11,7 +11,7 @@ import { setMemoryBudgetMb, consoleCaps, estimateBlockBytes } from './console-bu
 import { registerGraph } from './graphics-gallery-store.js';
 import { noviceErrorHint } from './error-hints.js';
 import { formatEstimation } from './estimation-format.js';
-import { formatCorrelate, formatSummarize, formatTabulate, formatDescribe, formatEstimatesTable } from './table-format.js';
+import { formatCorrelate, formatSummarize, formatTabulate, formatDescribe, formatEstimatesTable, formatMiImpute } from './table-format.js';
 import { formatListing } from './list-format.js';
 
 // Compatibility re-exports: the DOM runner and the browser test pages import these names from console.js.
@@ -180,6 +180,11 @@ export function appendBlock(block) {
       break;
     case 'tabulate':         el = renderTabulate(block);       break;
     case 'describe':         el = renderDescribe(block);       break;
+    // `mi impute`'s accounting table (table-format.js formatMiImpute)
+    case 'mi':
+      el = block.subcommand === 'impute' ? renderMiImpute(block)
+                                         : renderEcho({ type: 'echo', text: JSON.stringify(block) });
+      break;
     case 'data_mutation':    el = renderMutation(block);       break;
     case 'graph':
       registerGraph(block);            // gallery always collects (even suppressed)
@@ -431,6 +436,13 @@ function renderNote(block) {
   return div;
 }
 
+// The fits Stata's ml estimates and displays (ml display): an unconverged one prints
+// "convergence not achieved" above its table and, at rc 0, the warning under it.
+const ML_CONVERGENCE_WARNING = new Set([
+  'logit', 'probit', 'cloglog', 'logistic', 'ologit', 'oprobit', 'mlogit', 'poisson', 'nbreg',
+  'tobit', 'zip', 'zinb', 'fracreg', 'heckman', 'ivprobit', 'ivtobit',
+]);
+
 function renderEstimation(block) {
   const div = document.createElement('div');
   div.className = 'block block-estimation';
@@ -444,6 +456,31 @@ function renderEstimation(block) {
     notes.textContent = block.warnings.map(w => `note: ${w}`).join('\n');
     div.appendChild(notes);
   }
+  // Output the command prints above its table in its own words (ivprobit / ivtobit
+  // `twostep first`: the first-stage regressions), drawn as given.
+  if (Array.isArray(block.preamble) && block.preamble.length) {
+    const pre0 = document.createElement('pre');
+    pre0.className = 'coeftable est-preamble';
+    pre0.textContent = block.preamble.join('\n');
+    div.appendChild(pre0);
+  }
+
+  // A fit posted unconverged (converged: false). Stata's ml prints "convergence not
+  // achieved" where its iteration log ends, above the table, and "Warning: Convergence
+  // not achieved." under it when the command ends rc 0 (iterate(#) typed); a fit that
+  // ends r(430) (the block's rc) prints the error there instead (vs-stata bank
+  // 7156a9c5 `ivprobit ..., iterat(2)`, 00c8e369 `cloglog ..., iterate(2)`, 2eb95e73
+  // group rep78 == 5; the same for logit, probit, logistic, ologit, oprobit, mlogit,
+  // poisson, tobit, zip, zinb, fracreg). sureg's iterated fit prints the first line
+  // only (130a868d `sureg ..., isure iterat(2)`). glm and nl draw their own.
+  const unconverged = block.converged === false;
+  const mlFit = ML_CONVERGENCE_WARNING.has(block.estimator);
+  if (unconverged && (mlFit || block.estimator === 'reg3')) {
+    const head = document.createElement('pre');
+    head.className = 'coeftable est-convergence';
+    head.textContent = 'convergence not achieved';
+    div.appendChild(head);
+  }
 
   const pre = document.createElement('pre');
   pre.className = 'coeftable';
@@ -452,6 +489,13 @@ function renderEstimation(block) {
     ? formatCorrelate(block)
     : formatEstimation(block);
   div.appendChild(pre);
+
+  if (unconverged && mlFit && !(block.rc > 0)) {
+    const foot = document.createElement('pre');
+    foot.className = 'coeftable est-convergence';
+    foot.textContent = 'Warning: Convergence not achieved.';
+    div.appendChild(foot);
+  }
 
   // csdid `estat event`: draw the event-study plot below the coefficient table.
   if (block.estat === 'event' && Array.isArray(block.event_study) && block.event_study.length) {
@@ -489,6 +533,16 @@ function renderDescribe(block) {
   const pre = document.createElement('pre');
   pre.className = 'coeftable';
   pre.textContent = formatDescribe(block);
+  div.appendChild(pre);
+  return div;
+}
+
+function renderMiImpute(block) {
+  const div = document.createElement('div');
+  div.className = 'block block-table';
+  const pre = document.createElement('pre');
+  pre.className = 'coeftable';
+  pre.textContent = formatMiImpute(block);
   div.appendChild(pre);
   return div;
 }

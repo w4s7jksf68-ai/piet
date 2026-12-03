@@ -23,6 +23,11 @@ the entry points.
 | `infix`, `infile using dict`, fixed columns | `fixed_column_import.cpp`, `fixed_column_import.h` |
 | `outfile`, `saveold` | `outfile.cpp`, `saveold.cpp` |
 | `dtaversion` (the `.dta` format number of a file's header, r(version)) | `dta_version.cpp` |
+| A small table built in PIET written as a format-118 `.dta` (types, formats, labels, chars, binary strLs) | `dta_table.cpp`, `dta_table.h` |
+| dBase (`.dbf`) reader: field types, `compress`ed storage, `%w.df` formats | `dbase.cpp`, `dbase.h` |
+| `export`/`import sasxport5`/`sasxport8` (SAS transport, formats.xpf), `import dbase`, `export dbase`'s limits | `sas_xport.cpp` |
+| `xmlsave`, `xmluse` (Stata's XML dta document, doctype(dta)) | `xml_dta.cpp` |
+| `spshape2dta` (shapefile to `NAME_shp.dta` + `NAME.dta`, spset's area centroid), `spset` query and `, clear` | `shapefile.cpp` |
 | `putexcel` (cell writes, `set`, merges, `clear`) | `putexcel.cpp` |
 | `filefilter`, `copy`; `file open/write/read/seek/set/close` with binary mode | `filefilter.cpp`, `file_copy.cpp`; `file_io.cpp` |
 | `postfile`, `post`, `postclose`; `postutil clear`, `postutil dir` | `postfile.cpp`, `postfile_handles.cpp` |

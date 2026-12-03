@@ -40,7 +40,13 @@ bool route_extensions(std::string& cmd,
       eval::captureRFromBlock(r, session.eval);
       handlers::gstatsPublishGroupResults(parsed, session);
     }
-    if (!(r.is_array() && r.empty())) blocks.push_back(r);
+    // A sub-command that prints before its result (a trace, a note) returns its blocks in order;
+    // those set r() themselves.
+    if (r.is_array()) {
+      for (const auto& b : r) blocks.push_back(b);
+      return true;
+    }
+    blocks.push_back(r);
     return true;
   }
 
@@ -50,7 +56,7 @@ bool route_extensions(std::string& cmd,
     return true;
   }
 
-  if (cmd == "strdist") {
+  if (cmd == "strdist" || cmd == "ustrdist") {
     // AER scope 2 B2: the last name blocking paper 100.
     pushEnvResult(blocks, handlers::runStrdist(parsed, session));
     return true;
@@ -211,12 +217,34 @@ bool route_extensions(std::string& cmd,
   }
 
   if (cmd == "odbc") {
-    blocks.push_back(ojson(eval::refusedCommand(cmdTyped, "no_odbc_driver")));
+    // Stata loads the ODBC driver manager before it reads a word of the line,
+    // and where there is none every odbc command is r(680) (StataBE 19.5,
+    // bank 789aa5fb574a3c1e: libiodbc.dylib could not be found). PIET links
+    // no driver manager, so it answers the same way.
+    blocks.push_back(ojson(eval::errorBlock(
+        "engine_error",
+        "The ODBC driver manager could not be found: this build of PIET has no ODBC support.",
+        cmdTyped, std::nullopt, std::nullopt, "r(680)")));
     return true;
   }
 
   if (cmd == "spshape2dta") {
-    blocks.push_back(ojson(eval::refusedCommand(cmdTyped, "no_shapefile_reader")));
+    pushEnvResult(blocks, handlers::runSpshape2dta(parsed, session));
+    return true;
+  }
+
+  if (cmd == "spset") {
+    pushEnvResult(blocks, handlers::runSpset(parsed, session));
+    return true;
+  }
+
+  if (cmd == "xmlsave") {
+    pushEnvResult(blocks, handlers::runXmlsave(parsed, session));
+    return true;
+  }
+
+  if (cmd == "xmluse") {
+    pushEnvResult(blocks, handlers::runXmluse(parsed, session));
     return true;
   }
 
@@ -287,6 +315,85 @@ bool route_extensions(std::string& cmd,
 
   if (cmd == "insobs") {
     pushEnvResult(blocks, handlers::runInsobs(parsed, session));
+    return true;
+  }
+
+  if (cmd == "range") {
+    pushEnvResult(blocks, handlers::runRange(parsed, session));
+    return true;
+  }
+
+  if (cmd == "st") {
+    pushEnvResult(blocks, handlers::runSt(parsed, session));
+    return true;
+  }
+
+  // m15 S12e: ftools' `join` reads its options first: one it does not declare
+  // is r(198) "option X not allowed" (vs-stata bank ffd8950c0237ed08 `join ,
+  // zzabbrprobe`), and exactly one of from() / into() is required (r(198)
+  // "specify either from() or into()"). The join itself is not in this build.
+  if (cmd == "join") {
+    struct JoinOpt { const char* full; size_t minLen; };
+    static const JoinOpt kJoinOpts[] = {
+        {"from", 4},     {"into", 4},    {"by", 2},          {"keep", 4},     {"assert", 6},
+        {"generate", 3}, {"nogenerate", 5}, {"uniquemaster", 4}, {"nolabel", 3}, {"keepnone", 5},
+        {"nonotes", 6},  {"noreport", 5}, {"verbose", 1},     {"method", 6}};
+    int fromInto = 0;
+    for (const auto& [k, v] : parsed.opts) {
+      const std::string key = lower(k);
+      const JoinOpt* hit = nullptr;
+      for (const auto& o : kJoinOpts)
+        if (key.size() >= o.minLen && std::string(o.full).compare(0, key.size(), key) == 0) hit = &o;
+      if (hit == nullptr) {
+        blocks.push_back(ojson(eval::errorBlock("syntax_error", "option " + k + " not allowed",
+                                                std::nullopt, std::nullopt, std::nullopt, "r(198)")));
+        return true;
+      }
+      if ((std::string(hit->full) == "from" || std::string(hit->full) == "into") && !v.isBool &&
+          !trimWs(v.strValue).empty())
+        ++fromInto;
+    }
+    if (fromInto != 1) {
+      blocks.push_back(ojson(eval::errorBlock("syntax_error", "specify either from() or into()",
+                                              std::nullopt, std::nullopt, std::nullopt, "r(198)")));
+      return true;
+    }
+    blocks.push_back(ojson(eval::errorBlock(
+        "unsupported_command",
+        "join (ftools) is not implemented in this version of PIET; `merge m:1 ... using` "
+        "joins the same way with merge's own report.",
+        std::nullopt, std::nullopt, std::nullopt, "piet_gap")));
+    return true;
+  }
+
+  // m15 S12e: `ca` (correspondence analysis) and `sw` / `stepwise` typed with no
+  // variables and no colon replay the last results; with none in memory that
+  // is r(301) "last estimates not found" (vs-stata bank 1b99e6d596c929f6
+  // `ca , zzabbrprobe`, 662b2ddf252067ec `sw , zzabbrprobe`). stepwise first
+  // runs `ssd query`, which leaves r(isSSD) 0 on ordinary data. Fitting either
+  // is not in this build and is refused by name.
+  if (cmd == "ca" || cmd == "sw" || cmd == "stepwise") {
+    const bool isStep = cmd != "ca";
+    if (isStep) {
+      eval::replaceRClass(session.eval);
+      session.eval.rValues.set("isSSD", 0.0);
+      eval::declareRPosted(session.eval, "ssd", {"isSSD"});
+    }
+    const bool hasColon = parsed.raw.find(':') != std::string::npos;
+    if (parsed.varlist.empty() && !hasColon) {
+      const std::string* ecmd = session.eval.eStrings.find("cmd");
+      if (!session.eval.eLive() || ecmd == nullptr || ecmd->empty() || (!isStep && *ecmd != "ca")) {
+        blocks.push_back(ojson(eval::errorBlock("engine_error", "last estimates not found",
+                                                std::nullopt, std::nullopt, std::nullopt,
+                                                "r(301)")));
+        return true;
+      }
+    }
+    blocks.push_back(ojson(eval::errorBlock(
+        "unsupported_command",
+        std::string(isStep ? "stepwise (sw)" : "ca (correspondence analysis)") +
+            " is not implemented in this version of PIET.",
+        std::nullopt, std::nullopt, std::nullopt, "piet_gap")));
     return true;
   }
 

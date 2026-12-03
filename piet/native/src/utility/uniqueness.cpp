@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "data/missing.h"  // cecon::missing_kind: distinct's replayed sort orders . < .a < ... < .z
 #include "engine/scratch_columns.h"
 #include "piet/datastore.h"
 #include "piet/display_hardening.h"  // piet::fmtStataDefaultG -- Stata's %9.0g default
@@ -417,7 +418,31 @@ ojson runDistinct(const eval::ParsedCommand& parsed, SessionState& session) {
   const bool joint = hasFlag(parsed.opts, "joint");
   const bool withMissing = hasFlag(parsed.opts, "missing");
 
-  ReadScope scope(session, parsed, parsed.varlist, "distinct", true);
+  // distinct.ado marks each variable's sample afresh inside its per-variable
+  // loop, and that loop's `bysort touse v` re-sorts the data before the NEXT
+  // variable is marked. So `in a/b` picks rows by their position in the order
+  // the PREVIOUS variable's sort left behind; only the first variable sees the
+  // user's order (the ado restores that order when it ends). The per-variable
+  // form with `in` is therefore computed on the full data, replaying the sorts.
+  // Ties keep their current relative order (a stable sort).
+  const bool inGiven = parsed.inRange.has_value() && !parsed.inRange->empty();
+  InRangeBounds seqBounds;
+  bool seqIn = false;
+  // (Under a by prefix the `in` is the group: distinct's by-recall marks the
+  // group by membership, which no sort moves -- bank 3f82fb32df61b0f7.)
+  if (!joint && inGiven && !session.byGroupRange && session.datastore() != nullptr) {
+    seqBounds = parseInRangeBounds(*parsed.inRange, session.datastore()->nRows());
+    seqIn = seqBounds.ok;  // a bad range falls through to the filtered read's refusal
+  }
+  std::vector<double> seqIfMask;
+  if (seqIn && parsed.ifExpr.has_value() && !parsed.ifExpr->empty()) {
+    ScratchColumns scratch(session);
+    std::string col;
+    if (auto failed = scratch.add("1", " if " + *parsed.ifExpr, &col)) return *failed;
+    seqIfMask = scratch.values(col);
+  }
+
+  ReadScope scope(session, parsed, parsed.varlist, "distinct", !seqIn);
   if (scope.failed())
     return scope.error().is_null() ? utilError("distinct: could not read the data", "data_io")
                                    : scope.error();
@@ -460,6 +485,44 @@ ojson runDistinct(const eval::ParsedCommand& parsed, SessionState& session) {
       ++total;
     }
     rows.push_back(Row{"joint", total, static_cast<int64_t>(keys.size())});
+  } else if (seqIn) {
+    std::vector<int64_t> order(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) order[static_cast<size_t>(i)] = i;
+    // Stata's sort order of one column: numbers ascending, then the missing
+    // kinds (. < .a < ... < .z); strings bytewise with "" first.
+    auto valueLess = [](const ColView& v, int64_t i, int64_t j) {
+      if (v.isFactor) {
+        const bool mi = cellMissing(v, i), mj = cellMissing(v, j);
+        if (mi || mj) return mi && !mj;
+        return (*v.levels)[static_cast<size_t>(v.codes[i])] <
+               (*v.levels)[static_cast<size_t>(v.codes[j])];
+      }
+      const double x = v.d[i], y = v.d[j];
+      const bool mi = std::isnan(x), mj = std::isnan(y);
+      if (!mi && !mj) return x < y;
+      if (mi != mj) return mj;
+      return cecon::missing_kind(x) < cecon::missing_kind(y);
+    };
+    for (size_t c = 0; c < vars.size(); ++c) {
+      std::vector<char> touse(static_cast<size_t>(n), 0);
+      std::set<uint64_t> keys;
+      int64_t total = 0;
+      for (int64_t p = 0; p < n; ++p) {
+        const int64_t i = order[static_cast<size_t>(p)];
+        if (p + 1 < seqBounds.a || p + 1 > seqBounds.b) continue;
+        if (!seqIfMask.empty() && std::isnan(seqIfMask[static_cast<size_t>(i)])) continue;
+        if (cellMissing(views[c], i) && !withMissing) continue;
+        touse[static_cast<size_t>(i)] = 1;
+        keys.insert(cellKey(views[c], i));
+        ++total;
+      }
+      rows.push_back(Row{vars[c], total, static_cast<int64_t>(keys.size())});
+      std::stable_sort(order.begin(), order.end(), [&](int64_t i, int64_t j) {
+        const char ti = touse[static_cast<size_t>(i)], tj = touse[static_cast<size_t>(j)];
+        if (ti != tj) return ti < tj;
+        return valueLess(views[c], i, j);
+      });
+    }
   } else {
     for (size_t c = 0; c < vars.size(); ++c) {
       std::set<uint64_t> keys;

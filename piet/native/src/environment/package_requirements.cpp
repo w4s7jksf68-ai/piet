@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -153,6 +154,22 @@ nlohmann::ordered_json runRequire(const eval::ParsedCommand& parsed, SessionStat
            command->communityNames.end());
   const bool bundled = nativeCommand || package == "gtools" || package == "ftools";
   if (!bundled) return envError("package " + package + " is not available in PIET", 601);
+  // Native packages have no upstream version to compare, but a requirement
+  // still has to contain valid numeric components (bank d0db2ba39a1e56c6).
+  if (!version.empty()) {
+    std::string components = version;
+    std::replace(components.begin(), components.end(), '.', ' ');
+    std::istringstream input(components);
+    std::vector<std::string> parts;
+    for (std::string part; input >> part;) parts.push_back(std::move(part));
+    if (parts.size() > 3)
+      return envError("require parsing error: version string has too many elements: " + version, 2224);
+    for (const auto& part : parts) {
+      const auto number = parseNumber(part);
+      if (!number || !std::isfinite(*number))
+        return envError("require parsing error: version string has non-numbers: " + version, 2225);
+    }
+  }
   return displayBlock("(require " + req +
                       ": PIET bundles its own implementations; installation and version not checked)");
 }

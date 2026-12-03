@@ -13,9 +13,11 @@
 #include <cstring>  // strlen — open_using_frame's extension match
 #include <numeric>
 #include <set>  // keepif_own_panels: the panels an `if` sample touches
+#include "core/exact_sum.h"  // run_iv: e(tss) under [fw=]/[iw=]
 #include "estimators/feols.h"
 #include "estimators/fepois.h"
 #include "estimators/iv2sls.h"
+#include "estimators/iv_absorb.h"
 #include "estimators/iv_weakid.h"
 #include "vcov/svy_vcov.h"
 #include "vcov/vcov.h"
@@ -611,6 +613,12 @@ void add_omitted(json& out, const std::vector<std::string>& omitted_in,
             auto it = out[key].find(nm);
             if (it != out[key].end()) reordered[nm] = *it;
         }
+        // A row that is not a design column stays, after the design's: the constant
+        // fepois recovers under absorbed effects (bank d431bcc8 `ppmlhdfe fatal beertax
+        // unemp ti, absorb(sid)` with ti constant within sid: beertax unemp o.ti _cons;
+        // the reordering dropped _cons, so the table and e(b) had none).
+        for (auto it = out[key].begin(); it != out[key].end(); ++it)
+            if (!reordered.contains(it.key())) reordered[it.key()] = it.value();
         out[key] = std::move(reordered);
     }
 }
@@ -2019,8 +2027,8 @@ static const double* iv_weight_mask(const Dataset& ds, const std::string& weight
                                     cecon::WeightKind weight_kind,
                                     const std::vector<char>*& if_mask, std::vector<char>& wmask) {
     if (weight_var.empty()) return nullptr;
-    if (weight_kind != cecon::WeightKind::Analytic && weight_kind != cecon::WeightKind::Probability)
-        throw EngineError("bad_input", "iv: only --wtype aw and pw are implemented");
+    if (weight_kind == cecon::WeightKind::None)
+        throw EngineError("bad_input", "iv: --weight requires --wtype");
     if (!ds.has(weight_var))
         throw EngineError("bad_input", "iv: weight variable '" + weight_var + "' not found");
     const cecon::Column& wc = ds.col(weight_var);
@@ -2029,13 +2037,19 @@ static const double* iv_weight_mask(const Dataset& ds, const std::string& weight
     const double* wcol = wc.f64();
     const int64_t nr = ds.n_rows();
     wmask.assign(static_cast<size_t>(nr), 1);
+    // Stata's marksample judges the whole column: a non-integer frequency weight is
+    // r(401) before any sign, then a negative weight r(402); importance weights may be
+    // negative.
+    bool nonint = false, neg = false;
     for (int64_t i = 0; i < nr; ++i) {
         if (if_mask && !(*if_mask)[static_cast<size_t>(i)]) { wmask[static_cast<size_t>(i)] = 0; continue; }
         const double w = wcol[i];
         if (std::isnan(w) || w == 0.0) { wmask[static_cast<size_t>(i)] = 0; continue; }
-        if (w < 0)
-            throw EngineError("bad_input", "iv: weight '" + weight_var + "' has a negative value");
+        nonint = nonint || (weight_kind == cecon::WeightKind::Frequency && w != std::floor(w));
+        neg = neg || (w < 0 && weight_kind != cecon::WeightKind::Importance);
     }
+    if (nonint) throw EngineError("noninteger_fweight", "may not use noninteger frequency weights");
+    if (neg) throw EngineError("bad_input", "negative weights encountered", "r(402)");
     if_mask = &wmask;
     return wcol;
 }
@@ -2069,11 +2083,31 @@ json run_iv(const std::string& data, const std::string& y,
     const double* wcol = iv_weight_mask(ds, weight_var, weight_kind, if_mask, wmask);
     IvModelData md = build_iv_model(ds, y, exog, endog, instruments, fes, clusters, ts,
                                     drop_singleton, if_mask, no_intercept);
+    // [fw=] / [iw=] (ivregress, ivreg): weights in the fit, e(N) their rounded sum
+    // (iv2sls.cpp iv_weight_scale); e(sample) and n_rows count the rows.
+    const bool iv_counted = wcol && (weight_kind == cecon::WeightKind::Frequency ||
+                                     weight_kind == cecon::WeightKind::Importance);
+    const int64_t iv_rows = md.n;
     iv_attach_weights(md, wcol, weight_kind);
+    // ivregress absorb() (cmd_iv --fe-meanshift): projected, mean-shifted columns
+    // with an intercept; from here the fit is a plain one with a constant.
+    if (iv_absorb_meanshift_active()) iv_absorb_meanshift(md);
     md.multiway_no_psd_fix = multiway_no_psd_fix;
     md.dofminus_fe = dofminus_fe;
     md.gmm_efficient_vce = gmm_efficient_vce;
-    md.inst_collin_check = inst_collin_check;
+    // (ivregress absorb() ran ivregress's checks before the projection: not again on
+    // the projected columns)
+    md.inst_collin_check = inst_collin_check && !iv_absorb_meanshift_active();
+    {
+        const IvGmmSettings& gs = iv_gmm_settings();  // ivregress gmm's igmm / wmatrix
+        md.gmm_iterate = gs.iterate;
+        md.gmm_eps = gs.eps;
+        md.gmm_weps = gs.weps;
+        md.gmm_ivregress_homo = gs.ivregress_homo;
+        md.inst_collin_perfect = gs.inst_collin_perfect;
+        md.gmm_cluster_count_check = gs.gmm_cluster_count;
+        md.gmm_cluster_count_base = gs.gmm_cluster_base;
+    }
     if (esample) { esample->keep = md.keep; esample->loaded = &ds; }  // e(sample) T1a
     auto t2 = std::chrono::steady_clock::now();
     Vcov vt = Vcov::IID;
@@ -2102,8 +2136,40 @@ json run_iv(const std::string& data, const std::string& y,
         const double ybar = sum / static_cast<double>(md.n);
         tss = 0;
         for (double v : md.y) tss += (v - ybar) * (v - ybar);
+    } else if (md.fe.empty() && !md.weights.empty() && md.n > 0) {
+        // [fw=]/[iw=]: sum w (y - ybar)^2 about the weighted mean (the expanded data's);
+        // [aw=]/[pw=]: the same with the weights rescaled to sum to N (ivregress's
+        // normalised weights; PIET reads it after absorb(), whose y is projected).
+        cecon::ExactSum sw, swy;
+        for (int64_t i = 0; i < md.n; ++i) {
+            const double w = md.weights[static_cast<size_t>(i)], v = md.y[static_cast<size_t>(i)];
+            sw.add(w);
+            swy.add(w * v);
+            swy.add(std::fma(w, v, -(w * v)));
+        }
+        const double ybar = swy.value() / sw.value();
+        const double scale = iv_counted ? 1.0 : static_cast<double>(md.n) / sw.value();
+        cecon::ExactSum t;
+        for (int64_t i = 0; i < md.n; ++i) {
+            const double d = md.y[static_cast<size_t>(i)] - ybar,
+                         wd = scale * md.weights[static_cast<size_t>(i)] * d;
+            t.add(wd * d);
+            t.add(std::fma(wd, d, -(wd * d)));
+        }
+        tss = t.value();
+    }
+    // vce(hac bartlett L): each row's time value, read before the fit (by e(sample) row)
+    const IvGmmSettings& hac = iv_gmm_settings();
+    std::vector<double> hac_time;
+    if (hac.hac_lag >= 0) {
+        if (gmm || small || vt != Vcov::IID || !ds.has(hac.hac_time))
+            throw EngineError("bad_input",
+                              "iv: --hac-lag needs a 2SLS fit with --vcov iid, no --small, and --hac-time");
+        const double* tc = ds.col(hac.hac_time).f64();
+        for (int64_t i = 0; i < md.n; ++i) hac_time.push_back(tc[md.keep[static_cast<size_t>(i)]]);
     }
     IvResult r = iv2sls_fit(md, vt, 0, gmm, small, savefirst, multiway_subset_factors);
+    if (hac.hac_lag >= 0) iv_hac_bartlett(md, r, hac_time, hac.hac_delta, hac.hac_lag);
     auto t3 = std::chrono::steady_clock::now();
     auto ms = [](auto x, auto y2) {
         return std::chrono::duration<double, std::milli>(y2 - x).count();
@@ -2121,6 +2187,45 @@ json run_iv(const std::string& data, const std::string& y,
     }
     json absorbed = json::object();
     for (size_t g = 0; g < md.fe.size(); ++g) absorbed[md.fe[g].name] = r.dof.fe_levels[g];
+    // ivregress absorb(): the levels, and the single-row levels (e(ksingle)), of each
+    // absorbed variable.
+    // Under [fw=] a single-row level is one whose frequency weights sum to 1; other
+    // weights count rows.
+    json absorbed_singletons = json::object(), absorbed_df = json::object();
+    for (size_t g = 0; g < md.fe_meanshifted.size(); ++g) {
+        const Factor& f = md.fe_meanshifted[g];
+        absorbed[f.name] = f.n_levels;
+        int single = 0;
+        if (md.weight_kind == cecon::WeightKind::Frequency && !md.weights.empty()) {
+            std::vector<double> ws(static_cast<size_t>(f.n_levels), 0.0);
+            for (int64_t i = 0; i < md.n; ++i)
+                ws[static_cast<size_t>(f.codes[static_cast<size_t>(i)])] += md.weights[static_cast<size_t>(i)];
+            for (double s : ws) single += (s == 1.0) ? 1 : 0;
+        } else {
+            for (double c : f.count) single += (c == 1.0) ? 1 : 0;
+        }
+        absorbed_singletons[f.name] = single;
+        if (g < md.dof_absorbed_each.size()) absorbed_df[f.name] = md.dof_absorbed_each[g];
+    }
+    // absorb()'s slope terms: their levels (one when the term has no factor part), the
+    // single-row levels (by frequency-weight sums under [fw=], as for the factors; none
+    // under dfabsorb with two categorical variables), and the slopes they take from the
+    // dof.
+    for (const IvAbsorbSlope& s : md.fe_slopes) {
+        absorbed[s.name] = s.group.n_levels;
+        int single = 0;
+        if (s.no_singletons) {
+        } else if (md.weight_kind == cecon::WeightKind::Frequency && !md.weights.empty()) {
+            std::vector<double> ws(static_cast<size_t>(s.group.n_levels), 0.0);
+            for (int64_t i = 0; i < md.n; ++i)
+                ws[static_cast<size_t>(s.group.codes[static_cast<size_t>(i)])] += md.weights[static_cast<size_t>(i)];
+            for (double v : ws) single += (v == 1.0) ? 1 : 0;
+        } else {
+            for (double c : s.group.count) single += (c == 1.0) ? 1 : 0;
+        }
+        absorbed_singletons[s.name] = single;
+        absorbed_df[s.name] = s.dof;
+    }
     json fstage = json::object();
     for (size_t j = 0; j < r.endog_names.size(); ++j)
         fstage[r.endog_names[j]] = r.first_stage_F[j];
@@ -2160,6 +2265,55 @@ json run_iv(const std::string& data, const std::string& y,
     // names, not coefficients — deliberately NOT routed through add_omitted(), which
     // would fabricate zero coef/se rows for something that never had a coefficient.
     if (!r.omitted.empty()) out["omitted"] = r.omitted;
+    if (!r.omitted_among_inst.empty()) out["omitted_among_inst"] = r.omitted_among_inst;
+    // [fw=]/[iw=]: n_obs is the weight sum; the rows behind it (e(sample)'s count).
+    if (iv_counted) out["n_rows"] = iv_rows;
+    // ivregress gmm's e(W), e(S) and e(J), rows and columns in Stata's instrument
+    // order: the included exogenous variables, _cons, the excluded instruments.
+    // Unweighted and [fw=]/[iw=] fits only.
+    {
+        const size_t kxo = r.names.size() >= r.endog_names.size() ? r.names.size() - r.endog_names.size() : 0;
+        std::vector<std::string> wnames(r.names.begin(), r.names.begin() + static_cast<std::ptrdiff_t>(kxo));
+        for (const auto& s : md.inst_names) wnames.push_back(s);
+        const size_t kw = wnames.size();
+        std::vector<size_t> perm;
+        for (size_t a = 0; a < kw; ++a) perm.push_back(a);
+        if (kxo > 0 && wnames[0] == "(intercept)") {
+            perm.clear();
+            for (size_t a = 1; a < kxo; ++a) perm.push_back(a);
+            perm.push_back(0);
+            for (size_t a = kxo; a < kw; ++a) perm.push_back(a);
+            wnames[0] = "_cons";
+        }
+        std::vector<std::string> pnames;
+        for (size_t a : perm) pnames.push_back(wnames[a]);
+        if ((md.weights.empty() || iv_counted) && kw > 0 && r.gmm_W.size() == kw * kw &&
+            r.gmm_S.size() == kw * kw &&
+            !std::isnan(r.gmm_J)) {
+            auto mat = [&](const std::vector<double>& M) {
+                json rows = json::array();
+                for (size_t a = 0; a < kw; ++a) {
+                    json row = json::array();
+                    for (size_t b = 0; b < kw; ++b) row.push_back(M[perm[a] + perm[b] * kw]);
+                    rows.push_back(row);
+                }
+                return json{{"names", pnames}, {"matrix", rows}};
+            };
+            out["gmm_W"] = mat(r.gmm_W);
+            out["gmm_S"] = mat(r.gmm_S);
+            out["gmm_J"] = r.gmm_J;
+            out["gmm_iterations"] = r.gmm_iterations;
+            json lg = json::array();
+            for (const auto& [db, dW] : r.gmm_iter_log) lg.push_back(json::array({db, dW}));
+            if (!lg.empty()) out["gmm_iter_log"] = std::move(lg);
+        }
+    }
+    if (!md.fe_meanshifted.empty() || !md.fe_slopes.empty()) {
+        out["absorb_meanshift"] = true;
+        out["absorbed_singletons"] = absorbed_singletons;
+        out["absorbed_df"] = absorbed_df;
+        out["df_absorbed"] = md.dof_absorbed;
+    }
     // Model Wald chi2 + rmse (Stata ivregress e(chi2)/e(rmse)); NaN-guarded like
     // hansen_j/kp_lm/eff_F below.
     if (!std::isnan(r.rmse)) out["rmse"] = r.rmse;
@@ -2216,6 +2370,31 @@ json run_iv(const std::string& data, const std::string& y,
         std::vector<std::string> all = r.omitted;
         all.insert(all.end(), r.omitted_exog.begin(), r.omitted_exog.end());
         out["omitted"] = all;
+    }
+    // ivregress absorb(): the regressors and instruments the projection left out
+    // (iv_absorb_meanshift). The regressors become omitted rows (b 0, se 0) at their
+    // place and join "omitted"; every one is listed in "absorb_omitted" in Stata's note
+    // order with its block (n endogenous, x exogenous, z instrument) and whether the
+    // absorbed terms took it (else it was collinear before the projection).
+    if (!md.absorb_omitted.empty()) {
+        std::vector<std::string> regs;
+        json lst = json::array();
+        for (const auto& o : md.absorb_omitted) {
+            if (o.block != 'z' && o.block != 'r') regs.push_back(o.name);
+            lst.push_back({{"name", o.name}, {"block", std::string(1, o.block)}, {"absorbed", o.absorbed}});
+        }
+        if (!regs.empty()) {
+            std::vector<std::string> all;
+            if (out.contains("omitted") && out["omitted"].is_array())
+                for (const auto& s : out["omitted"]) all.push_back(s.get<std::string>());
+            std::vector<std::string> full;
+            for (size_t idx : iv_display_order(md.absorb_full_names, endog))
+                full.push_back(md.absorb_full_names[idx]);
+            add_omitted(out, regs, full);
+            all.insert(all.end(), regs.begin(), regs.end());
+            out["omitted"] = all;
+        }
+        out["absorb_omitted"] = std::move(lst);
     }
     add_first_stage(out, r, savefprefix);   // absent key unless --savefirst
     if (emit_v) add_e_v(out, r.names, r.vcov_matrix, &ord);  // reply's coef order; absent by default
@@ -2598,6 +2777,11 @@ json run_fepois_emit_v(const std::string& data, const std::string& y,
     // ppmlhdfe's e(ll_0) is the intercept-only null without the offset; emitted only
     // when an offset was given, so every other reply is byte-identical.
     if (!md.offset.empty()) out["ll_0_nooffset"] = r.ll_0_nooffset;
+    // ppmlhdfe's e(ic) and e(rss) (fepois.cpp PpmlStoppingRule): additive keys; ppml_ic
+    // is absent when the rule was not tracked (two or more absorbed groups), both
+    // without convergence.
+    if (r.ppml_ic > 0) out["ppml_ic"] = r.ppml_ic;
+    if (std::isfinite(r.ppml_rss)) out["ppml_rss"] = r.ppml_rss;
     // Multiway clustering: each dimension's own G, in --cluster order (ppmlhdfe's
     // e(N_clust1..k), BUG-1481), as feols and iv emit it; "n_clusters" stays the
     // smallest. Emitted only under --vcov twoway/multiway, so every other reply is

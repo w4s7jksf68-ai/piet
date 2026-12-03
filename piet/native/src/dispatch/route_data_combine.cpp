@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 M.K. Kim
 #include <filesystem>
+#include <sstream>
 #include "data_support.h"
 #include "prefix_support.h"
 #include "text_support.h"
@@ -8,8 +9,10 @@
 #include "options.h"
 #include "handler_declarations.h"
 #include "piet/handlers/data_combine.h"
+#include "piet/handlers/gtools_aliases.h"
 #include "piet/handlers/session_commands.h"
 #include "piet/handlers/observations.h"
+#include "fileio/zip_io.h"  // complevelSpecError: frames save's complevel()
 namespace piet::dispatch_detail {
 bool route_data_combine(std::string& cmd,
     eval::ParsedCommand& parsed,
@@ -18,6 +21,22 @@ bool route_data_combine(std::string& cmd,
 
 
   if (cmd == "reshape") {
+    // The line as typed names gtools' greshape (the alias step folded it onto reshape).
+    std::string typedWord;
+    {
+      std::istringstream w(session.leafCmdExpanded);
+      w >> typedWord;
+      typedWord = lower(typedWord.substr(0, typedWord.find(',')));
+    }
+    if (typedWord == "greshape" && handlers::greshapeNeedsExtras(parsed)) {
+      ojson r = handlers::runGreshapeExtras(parsed, session);
+      if (r.is_array()) {
+        for (auto& b : r) blocks.push_back(std::move(b));
+      } else {
+        blocks.push_back(std::move(r));
+      }
+      return true;
+    }
     // reshape.ado has no qualifiers: `if`, `in` and the weight's `[` are words of
     // its stub list (registry.cpp kQualifiersRefusedByArm). A weight is r(198)
     // "[ invalid name"; under `wide`, whose stubs are variables, the first of
@@ -62,7 +81,10 @@ bool route_data_combine(std::string& cmd,
     // one value per i: 3 rows counted), so it is dropped from the new frame:
     // the model's e(sample) then reads 0 (column absent), never rows it was
     // not fitted on. No block: the column was never in the user's varlist.
-    if (reshaped.is_object() && reshaped.value("type", std::string()) == "data_mutation" &&
+    // (notes may come before the result: a j value list's "(variable ... not found)")
+    const ojson& reshapedLast =
+        reshaped.is_array() && !reshaped.empty() ? reshaped.back() : reshaped;
+    if (reshapedLast.is_object() && reshapedLast.value("type", std::string()) == "data_mutation" &&
         session.esampleColumnInstalls > 0) {
       try {
         Datastore* rds = session.datastore();
@@ -73,7 +95,11 @@ bool route_data_combine(std::string& cmd,
           session.load(out);
         }
       } catch (const std::exception& e) {
-        blocks.push_back(reshaped);
+        if (reshaped.is_array()) {
+          for (auto& b : reshaped) blocks.push_back(b);
+        } else {
+          blocks.push_back(reshaped);
+        }
         blocks.push_back(ojson(eval::engineError(
             std::string("reshape: the estimation-sample marker could not be removed from the "
                         "reshaped data (") + e.what() + ")")));
@@ -798,37 +824,89 @@ bool route_data_combine(std::string& cmd,
       pushResult(handlers::runFramePutlabel(args, *optValue("into"), session));
       return true;
     }
-    // `frames save FILE, frames(LIST) [replace]` and `frames use FILE`: the
-    // .dtas container is not implemented; its argument checks are Stata's
-    // (frames() is required, r(198); a missing file is r(601)).
-    if (sub == "save") {
-      if (!optValue("frames").has_value()) {
-        blocks.push_back(ojson(eval::errorBlock("syntax_error", "option frames() required",
-                                                std::nullopt, std::nullopt, std::nullopt,
-                                                "r(198)")));
-        return true;
-      }
-      blocks.push_back(ojson(eval::unsupportedCommand(
-          "frames save", std::nullopt, std::nullopt, "piet_gap",
-          eval::UnsupportedCommandKind::kNotImplemented)));
-      return true;
-    }
-    if (sub == "use") {
-      if (!args.empty()) {
-        std::string f = args[0];
-        if (f.size() >= 2 && f.front() == '"' && f.back() == '"') f = f.substr(1, f.size() - 2);
-        if (std::filesystem::path(f).extension().empty()) f += ".dtas";
-        std::error_code ec;
-        if (!std::filesystem::exists(f, ec)) {
-          blocks.push_back(ojson(eval::errorBlock("engine_error", "file " + f + " not found",
+    // `frames save FILE, frames(LIST) [replace complevel(#) save-options]` and
+    // `frames use FILE [, frames(LIST) clear replace]`: the .dtas frameset
+    // (handlers::runFramesSave / runFramesUse). frames() is required for save,
+    // r(198); a missing file is r(601) (vs-stata bank c6a7d03caa4ad99d,
+    // 0c03416375aa482f, 9e78e3cb38b34054).
+    if (sub == "save" || sub == "use") {
+      const bool isSave = sub == "save";
+      auto isAbbrev = [](const std::string& k, const char* full, size_t minLen) {
+        const std::string f(full);
+        return k.size() >= minLen && k.size() <= f.size() && f.compare(0, k.size(), k) == 0;
+      };
+      std::optional<std::string> framesOpt;
+      std::optional<int> complevel;
+      bool replace = false, clear = false, swf = false, linked = false, relaxed = false;
+      std::string saveOpts;
+      for (const auto& kv : parsed.opts) {
+        const std::string k = lower(kv.first);
+        const eval::OptValue& v = kv.second;
+        if (isAbbrev(k, "frames", 5) && !v.isBool) {
+          framesOpt = v.strValue;
+        } else if (k == "replace" && v.isBool) {
+          replace = true;
+        } else if (!isSave && (k == "clear" || k == "swf") && v.isBool) {
+          clear = clear || k == "clear";
+          swf = swf || k == "swf";
+        } else if (isSave && isAbbrev(k, "complevel", 4) && !v.isBool) {
+          // frame_save.ado: COMPlevel(numlist integer >=0 <10 max=1 min=1), so 12 is
+          // r(125), 1.5 r(126), `a` r(121), `1 2` r(123); 05 and 5.0 are 5.
+          if (auto e = zipio::complevelSpecError(v.strValue)) {
+            blocks.push_back(ojson(eval::errorBlock("engine_error", e->message, std::nullopt,
+                                                    std::nullopt, std::nullopt,
+                                                    "r(" + std::to_string(e->rc) + ")")));
+            return true;
+          }
+          complevel = static_cast<int>(std::stod(trimWs(v.strValue)));
+        } else if (isSave && k == "linked" && v.isBool) {
+          linked = true;
+        } else if (isSave && isAbbrev(k, "relaxed", 5) && v.isBool) {
+          relaxed = true;
+        } else if (isSave) {
+          // the rest are save's options, handed on to each frame's save
+          saveOpts += (saveOpts.empty() ? "" : " ") + kv.first +
+                      (v.isBool ? std::string() : "(" + v.strValue + ")");
+        } else {
+          blocks.push_back(ojson(eval::errorBlock("syntax_error", "option " + kv.first +
+                                                                      " not allowed",
                                                   std::nullopt, std::nullopt, std::nullopt,
-                                                  "r(601)")));
+                                                  "r(198)")));
           return true;
         }
       }
-      blocks.push_back(ojson(eval::unsupportedCommand(
-          "frames use", std::nullopt, std::nullopt, "piet_gap",
-          eval::UnsupportedCommandKind::kNotImplemented)));
+      if (head.empty()) {
+        blocks.push_back(ojson(eval::errorBlock("syntax_error", "filename required",
+                                                std::nullopt, std::nullopt, std::nullopt,
+                                                "r(100)")));
+        return true;
+      }
+      if (isSave) {
+        if (relaxed && !linked) {
+          blocks.push_back(ojson(eval::errorBlock(
+              "syntax_error", "you must specify option linked with option relaxed", std::nullopt,
+              std::nullopt, std::nullopt, "r(198)")));
+          return true;
+        }
+        if (!framesOpt.has_value()) {
+          blocks.push_back(ojson(eval::errorBlock("syntax_error", "option frames() required",
+                                                  std::nullopt, std::nullopt, std::nullopt,
+                                                  "r(198)")));
+          return true;
+        }
+        if (linked) {
+          // linked adds every frame frlink ties to the listed ones
+          blocks.push_back(ojson(eval::unsupportedOption(
+              "linked", "frames save, linked (saving the frlink-related frames too) is not "
+                        "implemented in this version of PIET.")));
+          return true;
+        }
+        pushResult(handlers::runFramesSave(head, *framesOpt, replace, complevel, saveOpts,
+                                           session));
+      } else {
+        pushResult(
+            handlers::runFramesUse(head, framesOpt.value_or(""), clear, replace, swf, session));
+      }
       return true;
     }
 

@@ -695,8 +695,25 @@ bool route_postestimation(std::string& cmd,
       return true;
     }
     // qreg2 (estimation/qreg2_estimation.cpp): no engine refit exists for it; its linear-index
-    // dy/dx comes from the posted e(b)/e(V) (w2j_e3_qreg2.log M01/M08).
-    if (session.lastModel().has_value() && session.lastModel()->cobraCmd == "qreg2") {
+    // dy/dx comes from the posted e(b)/e(V) (w2j_e3_qreg2.log M01/M08). The native qreg
+    // posts the same columns (m15 S6a, bank b232ee61 `margins, dydx(*)` after qreg); only
+    // `margins, dydx(...) [post level()]` is served from them, and every other form after
+    // qreg keeps the refusal with its own reason below.
+    auto qregDydxForm = [&parsed]() {
+      if (!parsed.varlist.empty() || parsed.ifExpr.has_value() || parsed.inRange.has_value() ||
+          (parsed.weightVar.has_value() && !parsed.weightVar->empty()))
+        return false;
+      bool dydx = false;
+      for (const auto& [k, v] : parsed.opts) {
+        if (k == "dydx" && !v.isBool && !strutil::trim(v.strValue).empty()) dydx = true;
+        else if (k != "post" && k != "level") return false;
+      }
+      return dydx;
+    };
+    if (session.lastModel().has_value() &&
+        (session.lastModel()->cobraCmd == "qreg2" ||
+         (session.lastModel()->cobraCmd == "qreg" && session.lastEstBlock.has_value() &&
+          session.lastEstBlock->contains("qreg2_cols") && qregDydxForm()))) {
       ojson r_qm = handlers::runQreg2Margins(parsed, session);
       if (r_qm.is_array()) {
         for (const auto& b : r_qm) blocks.push_back(b);

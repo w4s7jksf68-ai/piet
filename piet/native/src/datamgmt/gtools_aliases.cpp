@@ -186,17 +186,23 @@ const std::unordered_map<std::string, AliasPolicy>& aliasPolicies() {
     // incorrectly specified`, `option verbose() incorrectly specified`).
     // labelformat() reaches the collapse arm, which labels the results with it
     // (gcollapse's label engine; vs-stata bank 628d43b71ed36933).
+    // merge, freq(), double, sumcheck, missing, rawstat(), wildparse, unsorted,
+    // benchmark and the memory/speed words are computed around the collapse
+    // line by gtools_collapse.cpp; gcollapse has no pool() or register(), so
+    // those two meet the collapse arm's net, r(198) (vs-stata bank
+    // ff6946e7179c721a, b547ace0347069fa).
     const AliasPolicy collapseLike{
         "collapse",
         {"by", "cw"},
         {},
-        {"fast", "verbose", "labelformat"},
+        {"fast", "verbose", "labelformat", "merge", "replace", "freq", "rawstat", "unsorted",
+         "missing", "wildparse", "sumcheck", "double", "benchmark", "benchmarklevel",
+         "compress", "recast", "forceio", "forcemem", "noinit", "ds", "nods"},
         {},
         // How gtools hashes and what it does on a collision change nothing in the result.
         {"hashmethod", "oncollision", "forcestrl"},
         {},
-        {"merge", "labelprogram", "freq", "rawstat", "unsorted", "missing",
-         "wild", "sumcheck", "double", "pool", "register"}};
+        {"labelprogram"}};
     t.emplace("gcollapse", collapseLike);
     // fcollapse (ftools, fcollapse) is its own row (BUG-1100): `fast`
     // reaches the collapse arm, where `smart` reads it, and nocompress (and its
@@ -208,14 +214,17 @@ const std::unordered_map<std::string, AliasPolicy>& aliasPolicies() {
     // kOptMinCompleteLater), so a key reaches this row spelled in full.
     // `verbose` reaches the arm too, which prints nothing for it and answers
     // `verbose(1)` or `v(1)` r(198), as fcollapse does.
+    // merge, freq/freqvar(), register(), pool() and method() are served by
+    // gtools_collapse.cpp around the collapse line.
     t.emplace("fcollapse", AliasPolicy{"collapse",
                                        {"by", "cw", "fast"},
                                        {},
-                                       {"nocompress", "compress", "append", "smart", "verbose"},
+                                       {"nocompress", "compress", "append", "smart", "verbose",
+                                        "merge", "freq", "freqvar", "register", "pool", "method"},
                                        {},
                                        {},
                                        {},
-                                       {"merge", "freq", "freqvar", "register", "pool", "method"}});
+                                       {}});
 
     // gegen -> egen. `replace` overwrites an existing target, `counts`/`fill`
     // change what is computed; none of the three is a speed knob.
@@ -255,14 +264,17 @@ const std::unordered_map<std::string, AliasPolicy>& aliasPolicies() {
     // numfmt() and nolocalvar are read by the levelsof arm; `c` is glevelsof's
     // Clean at its one-letter minimum (vs-stata bank 8ce07f5a3cfe2c70).
     // unsorted (hash order) and gen() stay refused by name.
+    // gen(), unsorted and matasave keep the line's name: gtools_levels.cpp
+    // serves them around an ordinary glevelsof line.
     t.emplace("glevelsof", AliasPolicy{"levelsof",
                                        {"local", "clean", "missing", "separate"},
                                        {},
-                                       {"colseparate", "silent", "numfmt", "nolocalvar"},
+                                       {"colseparate", "silent", "numfmt", "nolocalvar", "gen",
+                                        "unsorted", "matasave"},
                                        {},
                                        {},
                                        {{"c", "clean"}},
-                                       {"unsorted", "gen"}});
+                                       {}});
 
     // gisid -> isid. `missok` makes missing values legal keys, which is the
     // difference between "this is an id" and "this is not".
@@ -271,27 +283,35 @@ const std::unordered_map<std::string, AliasPolicy>& aliasPolicies() {
 
     // greshape -> reshape. by()/keys() are i()/j() under different names.
     // `dropmiss` silently deletes rows reshape would have kept.
+    // gather/spread, values(), uselabels, xi(drop), dropmiss, match(), prefix(),
+    // labelformat() and unsorted are served around the reshape line by
+    // gtools_reshape.cpp (vs-stata bank: greshape cells of m15 S12c).
     t.emplace("greshape", AliasPolicy{"reshape",
                                       {"i", "j", "string"},
                                       {},
-                                      {},
+                                      {"values", "uselabels", "xi", "unsorted", "prefix", "match",
+                                       "labelformat", "dropmiss"},
                                       {},
                                       {"nochecks", "fast", "nodupcheck", "nomisscheck"},
                                       {{"by", "i"}, {"keys", "j"}},
-                                      {"dropmiss"}});
+                                      {}});
 
     // fmerge -> merge. uniqmaster/uniqusing assert a uniqueness the native
     // merge does not check, so accepting them would promise a check nobody
     // runs; `nolabel` changes the labels carried across.
+    // nolabel is merge's own (data_merge.cpp copies no value label under it;
+    // vs-stata bank c5c7cfcd00bad169 and its abbreviations nol..nolabe).
+    // uniqmaster/uniqusing are no fmerge options: r(198) "option uniqmaster
+    // not allowed" from the native net (68f3851cf2d42bd6, 3c36714e997fa6c4).
     t.emplace("fmerge", AliasPolicy{"merge",
-                                    {"keepusing", "nogenerate", "keep", "assert"},
-                                    {"generate", "nolabel", "nonotes", "update", "replace",
-                                     "noreport", "force", "sorted"},
+                                    {"keepusing", "nogenerate", "keep", "assert", "nolabel"},
+                                    {"generate", "nonotes", "update", "replace", "noreport",
+                                     "force", "sorted"},
                                     {},
                                     {},
                                     {},
                                     {},
-                                    {"uniqmaster", "uniqusing", "nolabel"}});
+                                    {}});
 
     // gquantiles. The native twin depends on the MODE word (see readModeWord
     // below): xtile has one, _pctile and pctile do not and get their own arm in
@@ -323,6 +343,20 @@ const std::unordered_map<std::string, AliasPolicy>& aliasPolicies() {
                           {{"n", "nquantiles"}, {"nq", "nquantiles"}},
                           {}});
 
+    // fasterxtile (gtools) is `gquantiles newvar = exp, xtile ...`: the line is
+    // rewritten to that and translated as gquantiles (vs-stata bank
+    // 9b4d222a778b7318). Its own options are gquantiles' xtile options.
+    t.emplace("fasterxtile",
+              AliasPolicy{"gquantiles",
+                          {"nquantiles", "cutpoints"},
+                          {},
+                          {"n", "nq", "altdef", "by", "method", "replace", "strict", "groupid"},
+                          {"tag", "counts", "fill"},
+                          {"verbose", "compress", "forcestrl", "benchmark", "benchmarklevel",
+                           "hashmethod", "oncollision"},
+                          {},
+                          {}});
+
     // gstats is NOT an alias: it is a multiplex over two different native
     // handlers plus a set of refused sub-commands, and it keeps its own name all
     // the way to its own arm. It is in this table only so its options get a
@@ -331,19 +365,25 @@ const std::unordered_map<std::string, AliasPolicy>& aliasPolicies() {
     // runWinsor2 recognises it and refuses it, so "not yet implemented" is the
     // honest wording and "not allowed" is not.
     //
-    // `label` is DROPPED, not refused. It only controls whether gstats attaches
-    // a variable label to the winsorized output, which no number in the block
-    // depends on -- and a refusal for a presentation-only key is the same size
-    // of mistake as silently ignoring one that changes the answer, in the other
-    // direction. The drop is alias-wide rather than winsor-only, so `gstats sum
-    // ..., label` is accepted-and-dropped where gtools would reject it; that
-    // widening is deliberate and is the cheaper half of the trade.
+    // `label` (winsor's variable-label note) is read by gstats_compute.cpp, which also computes
+    // by(), weights, nomissing and the transform/moving/range, hdfe, summarize and tabstat
+    // options (vs-stata bank: gstats transform, winsor by(), sum by(), residualize).
     t.emplace("gstats", AliasPolicy{"gstats",
                                     {},
                                     {},
-                                    {"cuts", "suffix", "trim", "replace", "gen", "detail"},
-                                    {"by"},
-                                    {"label"},
+                                    {"cuts", "suffix", "prefix", "trim", "replace", "gen",
+                                     "generate", "detail", "by", "window", "interval", "cumby",
+                                     "shiftby", "ties", "labelformat", "types", "autorename",
+                                     "nomissing", "nogreedy", "verbose", "compress", "forcestrl",
+                                     "benchmark", "hashmethod", "oncollision", "statistics",
+                                     "columns", "absorb", "absorbmissing", "algorithm",
+                                     "maxiter", "tolerance", "traceiter", "standardize", "label",
+                                     "method", "noinit", "individual", "matasavename",
+                                     "benchmarklevel", "nodetail", "meanonly", "tabstat",
+                                     "separator", "noseparator", "save", "formatvar"},
+                                    {"wildparse", "labelprogram", "prettystats", "labelwidth",
+                                     "format", "matasave", "pooled", "noprint", "mata"},
+                                    {},
                                     {},
                                     {}});
     return t;
@@ -477,6 +517,16 @@ GtoolsTranslation translateGtoolsAlias(const eval::ParsedCommand& parsed,
                                        const std::string& canonical, SessionState& session) {
   // (session: greshape wide reads its key's type from the data.)
 
+  if (canonical == "fasterxtile") {
+    eval::ParsedCommand rewritten = parsed;
+    rewritten.cmd = "gquantiles";
+    rewritten.opts.emplace_back("xtile", eval::OptValue::ofBool(true));
+    std::string raw = "gquantiles " + headBeforeOpts(rawArgsAfterCmdLocal(parsed.raw));
+    raw += ", " + serialiseOpts(rewritten.opts);
+    rewritten.raw = raw;
+    return translateGtoolsAlias(rewritten, "gquantiles", session);
+  }
+
   // `gquantiles source, xtile(newvar) ...` and `pctile(newvar)`: the same command as
   // `gquantiles newvar = source, xtile ...`.
   if (canonical == "gquantiles") {
@@ -502,6 +552,7 @@ GtoolsTranslation translateGtoolsAlias(const eval::ParsedCommand& parsed,
   GtoolsTranslation out;
   out.parsed = parsed;
   out.canonical = canonical;
+  if (canonical == "glevelsof" && glevelsofNeedsExtras(parsed)) return out;
 
   const AliasPolicy* pol = findPolicy(canonical);
   if (pol == nullptr) {

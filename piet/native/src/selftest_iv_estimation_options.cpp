@@ -30,11 +30,14 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <initializer_list>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "piet/dispatcher.h"
 #include "piet/eval/errors.h"
+#include "piet/eval/macros.h"  // evalArith: e() scalars
 #include "piet/session_state.h"
 #include "vendor/nlohmann/json.hpp"
 
@@ -134,6 +137,33 @@ bool warningsMention(const ojson& est, const std::string& needle) {
 double rScalar(piet::SessionState& s, const char* name) {
   const double* v = s.eval.rValues.find(name);
   return v != nullptr ? *v : kNaN;
+}
+
+// A fitted or posted e() scalar (NaN when missing) and an e() macro ("" when absent).
+double eNum(piet::SessionState& s, const char* name) {
+  const auto v = piet::eval::evalArith(std::string("e(") + name + ")", &s.eval);
+  try {
+    return v.has_value() ? std::stod(*v) : kNaN;
+  } catch (const std::exception&) {
+    return kNaN;
+  }
+}
+
+std::string eStr(piet::SessionState& s, const char* name) {
+  return s.eval.eStrings.get(name, std::string());
+}
+
+// e(dof_table) as "row:a b c d e|row:..." (integers), "" when it is not posted.
+std::string dofTable(piet::SessionState& s) {
+  const auto t = s.eval.resolveEMatrix("dof_table");
+  if (!t) return "";
+  std::string out;
+  for (size_t i = 0; i < t->data.size(); ++i) {
+    out += (i ? "|" : "") + (i < t->rownames.size() ? t->rownames[i] : std::string("?")) + ":";
+    for (size_t j = 0; j < t->data[i].size(); ++j)
+      out += (j ? " " : "") + std::to_string(static_cast<long long>(t->data[i][j]));
+  }
+  return out;
 }
 
 void seed(piet::SessionState& s) {
@@ -248,7 +278,11 @@ void testW2bIv() {
                             : kNaN;
     w2check(p.rc == "0" && close(coefOf(p.est, "x1", "b"), 1.940390224456596, kT2) &&
                 close(coefOf(p.est, "x1", "se"), .1611032742759026, kT2) && rowsOf(p.est) == 1 &&
-                close(chi2, z * z, 1e-12) && warningsMention(p.est, "Partialled-out: x2 _cons"),
+                close(chi2, z * z, 1e-12) &&
+                // the partialled-out list ivreg2's footer shows (m15 S2b: drawn from the
+                // native fit's `ivreg2.lists`, no longer a note in `warnings`)
+                p.est.is_object() && p.est.contains("ivreg2") &&
+                p.est["ivreg2"]["lists"]["partial"] == ojson::array({"x2", "_cons"}),
             "w2b_estim ivreg2_partial: rc 0, b_x1 1.940390224456596, se_x1 .1611032742759026, "
             "x1 the only row, chi2 = z^2 (main: rc 198 option `partial` not allowed). Got rc " +
                 p.rc + " b=" + fmt(coefOf(p.est, "x1", "b")) + " se=" +
@@ -278,14 +312,28 @@ void testW2bIv() {
     // ivreghdfe_first (:1185): same fit; the absorbed first stage z1 x2, no _cons
     // (:1078-1079).
     Reply f = run(s, "ivreghdfe y x2 (x1 = z1), absorb(id) first");
-    const ojson st = firstStage(f.est);
+    // ivreghdfe runs ivreg2's own fit (m15 S2c round 2): the first stage is the table
+    // ivreg2's display shows above its main output (block ivreg2.pre, kind first), rows
+    // in ivreg2's order
+    ojson st = ojson::object();
+    std::vector<std::string> stNames;
+    if (f.est.is_object() && f.est.contains("ivreg2") && f.est["ivreg2"].contains("pre") &&
+        f.est["ivreg2"]["pre"].is_array())
+      for (const auto& t : f.est["ivreg2"]["pre"])
+        if (t.value("kind", std::string()) == "first" && t.contains("coeftable") && t["coeftable"].is_array())
+          for (const auto& row : t["coeftable"]) {
+            const std::string nm = row.value("name", std::string());
+            stNames.push_back(nm);
+            if (row.contains("b") && row["b"].is_number()) st["coef"][nm] = row["b"];
+            if (row.contains("se") && row["se"].is_number()) st["se"][nm] = row["se"];
+          }
     w2check(f.rc == "0" && close(coefOf(f.est, "x1", "b"), 2.00795312049193, kT2) &&
                 close(coefOf(f.est, "x1", "se"), .1308860665203314, kT2) &&
                 displayed(stageCell(st, "coef", "z1"), ".2657743") &&
                 displayed(stageCell(st, "se", "z1"), ".1072108") &&
                 displayed(stageCell(st, "coef", "x2"), ".159917") &&
                 displayed(stageCell(st, "se", "x2"), ".2957897") &&
-                st.value("names", ojson::array()) == ojson({"z1", "x2"}),
+                stNames == std::vector<std::string>({"z1", "x2"}),
             "w2b_estim ivreghdfe_first: rc 0, the ctl fit, and the absorbed first stage z1 "
             ".2657743 (.1072108), x2 .159917 (.2957897) in ivreg2 order with no _cons (main: "
             "rc 198 option `first` not allowed). Got rc " + f.rc + " stage " +
@@ -416,6 +464,216 @@ void testW2bIv() {
     w2check(wc.rc == "0" && std::isfinite(coefOf(wc.est, "x1", "b")),
             "ppmlhdfe d x1 x2 [pw=w] without d: still runs (control). Got rc " + wc.rc + " " +
                 wc.msg);
+  }
+
+  // ── ppmlhdfe stored results (vs-stata bank; BUG-2001) ──────────────────
+  // What the package posts beside b and V, on the bank's own data (the bundled
+  // fatalities sample, `encode state, gen(sid)`, `xtset sid year`, `gen w = 1 +
+  // mod(_n,3)`). e(ic) is the iteration its stopping rule ends at and e(rss) the
+  // residual sum of squares of that iteration's weighted regression, working weights
+  // normalized to sum to N; counts and names are exact, e(rss) / e(rmse) T3.
+  {
+    piet::SessionState f(workdir + "/ppml_e");
+    fs::create_directories(workdir + "/ppml_e", ec);
+    (void)run(f, "sysuse fatalities, clear");
+    (void)run(f, "encode state, gen(sid)");
+    (void)run(f, "xtset sid year");
+    (void)run(f, "gen w = 1 + mod(_n,3)");
+    const auto counts = [&f](std::initializer_list<std::pair<const char*, double>> want) {
+      std::string bad;
+      for (const auto& [name, v] : want)
+        if (!(eNum(f, name) == v)) bad += std::string(" e(") + name + ")=" + fmt(eNum(f, name));
+      return bad;
+    };
+
+    // bank f7c1c7e9: one absorbed variable
+    Reply a = run(f, "ppmlhdfe fatal beertax unemp, absorb(sid)");
+    std::string bad = counts({{"ic", 6}, {"ic2", 6}, {"df", 286}, {"df_m", 2}, {"df_a", 48},
+                              {"df_a_initial", 48}, {"df_a_redundant", 0}, {"df_a_nested", 0},
+                              {"N_full", 336}, {"N_hdfe", 1}, {"N_hdfe_extended", 1},
+                              {"num_singletons", 0}, {"num_separated", 0}, {"drop_singletons", 1}});
+    w2check(a.rc == "0" && bad.empty() && close(eNum(f, "rss"), 1.2221516509186323, kT3) &&
+                close(eNum(f, "rmse"), .0653701577227294, kT3),
+            "ppmlhdfe fatal beertax unemp, absorb(sid) (bank f7c1c7e9): e(ic) 6, e(ic2) 6, e(df) 286, "
+            "e(df_m) 2, e(df_a) 48 (initial 48, redundant 0, nested 0), e(N_full) 336, e(N_hdfe) 1, "
+            "no singletons or separated rows, e(rss) 1.2221516509186323, e(rmse) .0653701577227294. "
+            "Got rc " + a.rc + bad + " rss=" + fmt(eNum(f, "rss")) + " rmse=" + fmt(eNum(f, "rmse")) +
+                " " + a.msg);
+    w2check(eStr(f, "absvars") == "sid" && eStr(f, "extended_absvars") == "sid" &&
+                eStr(f, "chi2type") == "Wald" && eStr(f, "dofmethod") == "pairwise clusters continuous" &&
+                eStr(f, "footnote") == "reghdfe5_footnote" &&
+                eStr(f, "indepvars") == "beertax unemp  _cons" &&
+                eStr(f, "separation") == "fe simplex relu" && eStr(f, "title") == "HDFE PPML regression" &&
+                eStr(f, "title2") == "Absorbing 1 HDFE group" && eStr(f, "title3").empty() &&
+                eStr(f, "offset").empty() && dofTable(f) == "1.sid:48 0 48 0 0",
+            "ppmlhdfe ..., absorb(sid) (bank f7c1c7e9): e(absvars) sid, e(chi2type) Wald, e(dofmethod), "
+            "e(footnote) reghdfe5_footnote, e(indepvars) `beertax unemp  _cons`, e(separation) `fe "
+            "simplex relu`, e(title2) `Absorbing 1 HDFE group`, e(dof_table) 1.sid 48 0 48 0 0. Got "
+            "absvars `" + eStr(f, "absvars") + "` indepvars `" + eStr(f, "indepvars") + "` title2 `" +
+                eStr(f, "title2") + "` separation `" + eStr(f, "separation") + "` dof_table `" +
+                dofTable(f) + "`");
+    {
+      const auto t = f.eval.resolveEMatrix("dof_table");
+      const std::vector<std::string> cols = {"Categories", "Redundant", "Num Coefs", "Exact?", "Nested?"};
+      w2check(t && t->colnames == cols,
+              "ppmlhdfe e(dof_table) (bank f7c1c7e9): columns Categories, Redundant, Num Coefs, "
+              "Exact?, Nested?");
+    }
+
+    // bank 456255c9: no absorb() -- the constant is the one absorbed term
+    Reply n = run(f, "ppmlhdfe fatal beertax unemp");
+    bad = counts({{"ic", 5}, {"ic2", 5}, {"df", 333}, {"df_m", 2}, {"df_a", 1}, {"N_hdfe", 1}});
+    w2check(n.rc == "0" && bad.empty() && close(eNum(f, "rss"), 346.39494795634937, kT3) &&
+                close(eNum(f, "rmse"), 1.0199142458746158, kT3) && eStr(f, "absvars") == "_cons" &&
+                eStr(f, "title") == "PPML regression" && eStr(f, "title2").empty() &&
+                dofTable(f) == "_cons:1 0 1 0 0",
+            "ppmlhdfe fatal beertax unemp (bank 456255c9): e(ic) 5, e(ic2) 5, e(df) 333, e(df_a) 1, "
+            "e(rss) 346.39494795634937, e(rmse) 1.0199142458746158, e(absvars) _cons, e(title) `PPML "
+            "regression`, no e(title2), e(dof_table) _cons 1 0 1 0 0. Got rc " + n.rc + bad + " rss=" +
+                fmt(eNum(f, "rss")) + " absvars `" + eStr(f, "absvars") + "` title `" + eStr(f, "title") +
+                "` dof_table `" + dofTable(f) + "` " + n.msg);
+
+    // bank 8f26e411 / a64cd765: weights. The start is the weighted mean of y: from the
+    // unweighted one the pweighted e(rss) is .76656416 (2e-7 off).
+    Reply pw = run(f, "ppmlhdfe fatal beertax unemp [pweight=pop], absorb(sid)");
+    const double pwRss = eNum(f, "rss"), pwIc = eNum(f, "ic");
+    Reply fw = run(f, "ppmlhdfe fatal beertax unemp [fweight=w], absorb(sid)");
+    bad = counts({{"ic", 6}, {"ic2", 6}, {"df", 622}, {"N_full", 672}, {"df_a", 48}});
+    w2check(pw.rc == "0" && pwIc == 6 && close(pwRss, .7665640085109433, kT3) && fw.rc == "0" &&
+                bad.empty() && close(eNum(f, "rss"), 2.4969887603960017, kT3) &&
+                close(eNum(f, "rmse"), .06335969841526484, kT3),
+            "ppmlhdfe ... [pweight=pop], absorb(sid) (bank 8f26e411): e(ic) 6, e(rss) "
+            ".7665640085109433; [fweight=w] (bank a64cd765): e(ic) 6, e(df) 622, e(N_full) 672, e(rss) "
+            "2.4969887603960017, e(rmse) .06335969841526484. Got pw rc " + pw.rc + " ic=" + fmt(pwIc) +
+                " rss=" + fmt(pwRss) + "; fw rc " + fw.rc + bad + " rss=" + fmt(eNum(f, "rss")) + " " +
+                pw.msg + fw.msg);
+
+    // bank 5f6cab7c: the absorbed variable is the cluster variable -- every category is
+    // redundant, e(df) is the cluster count less one, e(rmse) still divides by 286
+    Reply c = run(f, "ppmlhdfe fatal beertax unemp, absorb(sid) vce(cluster sid)");
+    bad = counts({{"ic", 6}, {"df", 47}, {"df_a", 0}, {"df_a_initial", 48}, {"df_a_redundant", 48},
+                  {"df_a_nested", 48}});
+    w2check(c.rc == "0" && bad.empty() && close(eNum(f, "rmse"), .0653701577227294, kT3) &&
+                eStr(f, "title3") == "Statistics robust to heteroskedasticity" &&
+                dofTable(f) == "1.sid:48 48 0 0 1",
+            "ppmlhdfe ..., absorb(sid) vce(cluster sid) (bank 5f6cab7c): e(df) 47, e(df_a) 0, "
+            "e(df_a_redundant) 48, e(df_a_nested) 48, e(rmse) .0653701577227294, e(title3), "
+            "e(dof_table) 1.sid 48 48 0 0 1. Got rc " + c.rc + bad + " rmse=" + fmt(eNum(f, "rmse")) +
+                " title3 `" + eStr(f, "title3") + "` dof_table `" + dofTable(f) + "` " + c.msg);
+
+    // bank 2cefa8c2 / 2f9a91bc: e(offset) names the offset as the package does
+    Reply ex = run(f, "ppmlhdfe fatal beertax unemp, absorb(sid) exposure(pop)");
+    const std::string exOff = eStr(f, "offset");
+    const double exRss = eNum(f, "rss");
+    (void)run(f, "gen double lpop = ln(pop)");
+    Reply of = run(f, "ppmlhdfe fatal beertax unemp, absorb(sid) offset(lpop)");
+    w2check(ex.rc == "0" && exOff == "ln(pop)" && close(exRss, 1.3422150462646456, kT3) &&
+                of.rc == "0" && eStr(f, "offset") == "lpop" && eNum(f, "ic") == 6 &&
+                close(eNum(f, "rss"), 1.3422150462646456, kT3),
+            "ppmlhdfe ..., absorb(sid) exposure(pop) (bank 2cefa8c2): e(offset) `ln(pop)`, e(rss) "
+            "1.3422150462646456; offset(lpop) (bank 2f9a91bc): e(offset) `lpop`, the same e(rss). Got `" +
+                exOff + "` rss=" + fmt(exRss) + "; `" + eStr(f, "offset") + "` rss=" +
+                fmt(eNum(f, "rss")) + " " + ex.msg + of.msg);
+
+    // bank f4f8aa87: factor levels in e(indepvars) are written `#bn.`, the base left out
+    Reply iy = run(f, "ppmlhdfe fatal beertax unemp i.year, absorb(sid)");
+    bad = counts({{"ic", 6}, {"df_m", 8}, {"df", 280}});
+    w2check(iy.rc == "0" && bad.empty() && close(eNum(f, "rss"), 1.003502984195717, kT3) &&
+                eStr(f, "indepvars") ==
+                    "beertax unemp 1983bn.year 1984bn.year 1985bn.year 1986bn.year 1987bn.year "
+                    "1988bn.year  _cons",
+            "ppmlhdfe fatal beertax unemp i.year, absorb(sid) (bank f4f8aa87): e(ic) 6, e(df_m) 8, "
+            "e(df) 280, e(rss) 1.003502984195717, e(indepvars) `beertax unemp 1983bn.year ... "
+            "1988bn.year  _cons`. Got rc " + iy.rc + bad + " rss=" + fmt(eNum(f, "rss")) +
+                " indepvars `" + eStr(f, "indepvars") + "` " + iy.msg);
+
+    // bank f25b4f9e: two absorbed variables (the second loses one category to the
+    // first); e(rss) is the last regression's
+    Reply two = run(f, "ppmlhdfe fatal beertax unemp, absorb(sid year)");
+    bad = counts({{"df", 280}, {"df_a", 54}, {"df_a_initial", 55}, {"df_a_redundant", 1},
+                  {"N_hdfe", 2}, {"N_hdfe_extended", 2}});
+    w2check(two.rc == "0" && bad.empty() && close(eNum(f, "rss"), 1.0035029861925906, kT3) &&
+                close(eNum(f, "rmse"), .059866010693899664, kT3) && eStr(f, "absvars") == "sid year" &&
+                eStr(f, "title2") == "Absorbing 2 HDFE groups" &&
+                dofTable(f) == "1.sid:48 0 48 0 0|1.year:7 1 6 0 0",
+            "ppmlhdfe ..., absorb(sid year) (bank f25b4f9e): e(df) 280, e(df_a) 54 (initial 55, "
+            "redundant 1), e(N_hdfe) 2, e(rss) 1.0035029861925906, e(rmse) .059866010693899664, "
+            "e(absvars) `sid year`, e(title2) `Absorbing 2 HDFE groups`, e(dof_table) 48 0 48 0 0 / "
+            "7 1 6 0 0. Got rc " + two.rc + bad + " rss=" + fmt(eNum(f, "rss")) + " dof_table `" +
+                dofTable(f) + "` " + two.msg);
+
+    // bank d431bcc8: a regressor the absorbed variable spans is omitted and the
+    // constant stays -- e(b) is beertax unemp o.ti _cons (the engine's reply dropped
+    // _cons whenever a regressor was omitted: no _cons row, no e(b))
+    (void)run(f, "gen ti = sid");
+    Reply om = run(f, "ppmlhdfe fatal beertax unemp ti, absorb(sid)");
+    {
+      const auto b = f.eval.resolveEMatrix("b");
+      const std::vector<std::string> cols = {"beertax", "unemp", "o.ti", "_cons"};
+      w2check(om.rc == "0" && b && b->colnames == cols && b->data.size() == 1 &&
+                  close(b->data[0][3], 7.532102780728293, kT3) && b->data[0][2] == 0.0 &&
+                  rowsOf(om.est) == 4 && eNum(f, "ic") == 6 && eNum(f, "df_m") == 2 &&
+                  eStr(f, "indepvars") == "beertax unemp  _cons",
+              "ppmlhdfe fatal beertax unemp ti, absorb(sid) with ti = sid (bank d431bcc8): e(b) "
+              "beertax unemp o.ti _cons, _cons 7.532102780728293, e(df_m) 2, e(indepvars) `beertax "
+              "unemp  _cons`. Got rc " + om.rc + " rows " + std::to_string(rowsOf(om.est)) +
+                  " indepvars `" + eStr(f, "indepvars") + "` " + om.msg);
+    }
+
+    // bank b843e2d8: irr -- the table in the incidence-rate metric, the constant too
+    Reply ir = run(f, "ppmlhdfe fatal beertax unemp, absorb(sid) irr");
+    {
+      const auto b = f.eval.resolveEMatrix("b");
+      w2check(ir.rc == "0" && close(coefOf(ir.est, "beertax", "b"), .7845410285647529, kT3) &&
+                  close(coefOf(ir.est, "beertax", "se"), .06093263823050755, kT3) &&
+                  close(coefOf(ir.est, "_cons", "b"), 1867.0273278273273, kT3) && b &&
+                  b->data.size() == 1 && close(b->data[0][0], -.24265640917754702, kT3),
+              "ppmlhdfe ..., absorb(sid) irr (bank b843e2d8): table beertax .7845410285647529 (se "
+              ".06093263823050755), _cons 1867.0273278273273; e(b) stays -.24265640917754702. Got rc " +
+                  ir.rc + " b=" + fmt(coefOf(ir.est, "beertax", "b")) + " cons=" +
+                  fmt(coefOf(ir.est, "_cons", "b")) + " " + ir.msg);
+    }
+
+    // The package ends an option it does not know with r(3498) "Invalid options: ..."
+    // (bank 0515b663, b581d515, afc3be82 `robust`, b0f382e0, 0f4bb263 `absorb(sid, s)`),
+    // verbose() with a non-number with r(3598) (98b1e87c); an option it has and this
+    // build does not implement stays r(198) by name.
+    {
+      std::string bad3498;
+      for (const char* tail : {", absorb(sid) zznotanoption", ", n", ", noco", ", absorb(sid) robust",
+                               ", absorb(sid) vc(cluster sid)", ", absorb(sid, s)", ", absorb(sid, sav)"}) {
+        const Reply r = run(f, std::string("ppmlhdfe fatal beertax unemp") + tail);
+        if (r.rc != "3498" || !r.est.is_null() || r.msg.find("Invalid options") == std::string::npos)
+          bad3498 += std::string(" [") + tail + "] rc " + r.rc;
+      }
+      const Reply rv = run(f, "ppmlhdfe fatal beertax unemp, absorb(sid) robust(beertax)");
+      if (rv.rc != "198" || rv.msg.find("option robust not allowed") == std::string::npos)
+        bad3498 += " [robust(beertax): r(198) option robust not allowed, w2l_vce_shape_det.log:2913] rc " + rv.rc;
+      const Reply v = run(f, "ppmlhdfe fatal beertax unemp, absorb(sid) v(cluster sid)");
+      const Reply tol = run(f, "ppmlhdfe fatal beertax unemp, absorb(sid) tolerance(1e-4)");
+      const Reply sv = run(f, "ppmlhdfe fatal beertax unemp, absorb(sid, savefe)");
+      w2check(bad3498.empty() && v.rc == "3598" && tol.rc == "198" &&
+                  tol.msg.find("valid ppmlhdfe option") != std::string::npos && sv.rc == "198" &&
+                  sv.msg.find("savefe") != std::string::npos,
+              "ppmlhdfe unknown options (bank 0515b663 zznotanoption, b581d515 n, afc3be82 robust, "
+              "b0f382e0 vc(), 0f4bb263 absorb(sid, s)): r(3498) Invalid options; v(cluster sid) "
+              "r(3598) (98b1e87c); tolerance() and absorb(, savefe) r(198) named as not implemented. "
+              "Got" + bad3498 + " v rc " + v.rc + " tol rc " + tol.rc + " savefe rc " + sv.rc);
+    }
+
+    // bank 6505192f: an absorbed category without a positive outcome is dropped with
+    // the singletons and counted with them
+    (void)run(f, "gen y = fatal");
+    (void)run(f, "replace y = 0 if sid <= 3");
+    Reply z = run(f, "ppmlhdfe y beertax unemp, absorb(sid)");
+    bad = counts({{"ic", 6}, {"N", 315}, {"N_full", 336}, {"num_singletons", 21}, {"num_separated", 0},
+                  {"df", 268}, {"df_a", 45}});
+    w2check(z.rc == "0" && bad.empty() && close(eNum(f, "rss"), 1.0574051430584417, kT3) &&
+                dofTable(f) == "1.sid:45 0 45 0 0",
+            "ppmlhdfe y beertax unemp, absorb(sid) with y = 0 for three states (bank 6505192f): e(N) "
+            "315, e(N_full) 336, e(num_singletons) 21, e(num_separated) 0, e(df) 268, e(df_a) 45, "
+            "e(rss) 1.0574051430584417. Got rc " + z.rc + bad + " rss=" + fmt(eNum(f, "rss")) +
+                " dof_table `" + dofTable(f) + "` " + z.msg);
   }
 
   fs::remove_all(workdir, ec);

@@ -60,8 +60,13 @@ set_source_files_properties(
   src/estimation/categorical_estimation.cpp
   src/estimation/vector_time_series.cpp
   src/estimation/multiple_imputation.cpp
+  src/estimation/mi_styles.cpp
+  src/estimation/mi_estimate.cpp
+  src/estimation/mi_impute_commands.cpp
+  src/estimation/mi_impute_methods.cpp
   src/estimation/dynamic_panel_estimation.cpp
   src/estimation/nonlinear_estimation.cpp
+  src/estimation/nl_estimation.cpp
   src/estimation/mixed_estimation.cpp
   src/estimation/survey_commands.cpp
   src/estimation/survival_estimation.cpp
@@ -70,6 +75,11 @@ set_source_files_properties(
   src/estimation/did_estimation.cpp
   src/estimation/iv_specification.cpp
   src/estimation/instrumental_variables.cpp
+  src/estimation/ivml_results.cpp
+  src/estimation/ivreg2_native.cpp
+  src/estimation/ivreg2_stock_yogo.cpp
+  src/estimation/xtivreg_official.cpp
+  src/estimation/ivregress_resampling.cpp
   src/estimation/system_estimation.cpp
   src/postestimation/bootstrap_inference.cpp
   src/estimation/censored_estimation.cpp
@@ -314,6 +324,10 @@ add_library(piet_core OBJECT
   src/datamgmt/gtools_support.cpp
   src/datamgmt/gquantiles_pctile.cpp
   src/datamgmt/gstats.cpp
+  src/datamgmt/gstats_compute.cpp
+  src/datamgmt/gtools_collapse.cpp
+  src/datamgmt/gtools_reshape.cpp
+  src/datamgmt/gtools_levels.cpp
   src/tables/table_options.cpp
   src/tables/table_text.cpp
   src/tables/table_number_format.cpp
@@ -392,6 +406,7 @@ add_library(piet_core OBJECT
   src/datamgmt/frames.cpp
   # P6 wave: bootstrap/jackknife/permute prefixes (PIET-side replicate loop)
   src/estimation/jackknife_permute_prefix.cpp
+  src/estimation/jackknife_prefix.cpp
   src/estimation/bootstrap_prefix.cpp
   src/estimation/resampling_prefix_support.cpp
   src/estimation/rolling_prefix.cpp
@@ -435,8 +450,13 @@ add_library(piet_core OBJECT
   src/estimation/categorical_estimation.cpp
   src/estimation/vector_time_series.cpp
   src/estimation/multiple_imputation.cpp
+  src/estimation/mi_styles.cpp
+  src/estimation/mi_estimate.cpp
+  src/estimation/mi_impute_commands.cpp
+  src/estimation/mi_impute_methods.cpp
   src/estimation/dynamic_panel_estimation.cpp
   src/estimation/nonlinear_estimation.cpp
+  src/estimation/nl_estimation.cpp
   src/estimation/mixed_estimation.cpp
   src/estimation/survey_commands.cpp
   src/estimation/survival_estimation.cpp
@@ -445,10 +465,18 @@ add_library(piet_core OBJECT
   src/estimation/did_estimation.cpp
   src/estimation/iv_specification.cpp
   src/estimation/instrumental_variables.cpp
+  src/estimation/ivml_results.cpp
+  src/estimation/ivreg2_native.cpp
+  src/estimation/ivreg2_stock_yogo.cpp
+  src/estimation/xtivreg_official.cpp
+  src/estimation/ivregress_resampling.cpp
   src/estimation/system_estimation.cpp
   src/postestimation/bootstrap_inference.cpp
   src/estimation/censored_estimation.cpp
   src/estimation/selection_estimation.cpp
+  src/estimation/ivreghdfe_residuals.cpp
+  src/estimation/ivreghdfe_native.cpp
+  src/estimation/ivreghdfe_absorb.cpp
   src/estimation/quantile_estimation.cpp
   src/estimation/mediation_estimation.cpp
   src/estimation/inference_statistics.cpp
@@ -549,6 +577,12 @@ add_library(piet_core OBJECT
   src/datamgmt/variable_move.cpp
   # AER tier-1 (2026-10-28): one TU per lane; zip_io.h exposes xlsx.cpp's ZIP code.
   src/fileio/zip_commands.cpp
+  # m15 S12d: small .dta writer, dBase reader, shapefile import (spshape2dta, spset).
+  src/fileio/dta_table.cpp
+  src/fileio/dbase.cpp
+  src/fileio/shapefile.cpp
+  src/fileio/sas_xport.cpp
+  src/fileio/xml_dta.cpp
   src/environment/package_requirements.cpp
   src/language/progress_dots.cpp
   src/fileio/postfile_handles.cpp
@@ -654,11 +688,14 @@ add_executable(piet_selftest src/selftest.cpp
   src/selftest_mata_subset_getmata.cpp
   src/selftest_iv_ivreg2_first_stage.cpp
   src/selftest_iv_xtivreg2_fe.cpp
+  src/selftest_iv_ivreg2_native.cpp
+  src/selftest_ivregress_bank.cpp
   src/selftest_language_loops.cpp
   src/selftest_language_control_flow_and_temporaries.cpp
   src/selftest_data_combine_varlist_options.cpp
   src/selftest_tables_esttab_namelists.cpp
   src/selftest_bootstrap_prefix.cpp
+  src/selftest_gmm_estimation.cpp
   src/selftest_unimplemented_scaffolds.cpp
   src/selftest_language_macro_functions.cpp
   src/selftest_data_string_functions.cpp
@@ -683,7 +720,10 @@ add_executable(piet_selftest src/selftest.cpp
   src/selftest_iv_estimation_options.cpp
   src/selftest_ereturn_commands.cpp
   src/selftest_datamgmt_swindex.cpp
+  src/selftest_multiple_imputation.cpp
   src/selftest_qreg2_estimation.cpp
+  src/selftest_nl_estimation.cpp
+  src/selftest_ivml_estimation.cpp
   src/selftest_lasso_estimation.cpp
   src/selftest_suest_estimation.cpp
   src/selftest_ritest_inference.cpp
@@ -780,9 +820,9 @@ target_link_libraries(piet_settings INTERFACE Iconv::Iconv)
 # — the RC strings, the manifest assemblyIdentity, and the Inno installer's
 # AppVersion all trace back to PIET_VERSION_VALUE here. Editing these three
 # lines is still the one and only version bump.
-set(PIET_VERSION_VALUE    "A.2.0")
-set(PIET_CONTRACT_A_VALUE "1.28.0")
-set(PIET_CONTRACT_B_VALUE "2.12.0")
+set(PIET_VERSION_VALUE    "A.3.0")
+set(PIET_CONTRACT_A_VALUE "2.0.0")
+set(PIET_CONTRACT_B_VALUE "2.13.0")
 target_compile_definitions(piet_settings INTERFACE
   PIET_VERSION_STRING="${PIET_VERSION_VALUE}"
   PIET_CONTRACT_A_VERSION="${PIET_CONTRACT_A_VALUE}"

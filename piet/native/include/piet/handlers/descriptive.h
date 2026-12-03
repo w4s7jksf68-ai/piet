@@ -92,12 +92,25 @@ nlohmann::ordered_json runAssert(const std::string& expr, SessionState& session,
                                  const std::optional<std::string>& ifExpr = std::nullopt,
                                  const std::optional<std::string>& inRange = std::nullopt);
 
+// `by KEYS: assert` (SessionState::assertByKeys): the number of rows where `cond`
+// is true (missing counts as true), `_n`, `_N` and x[k] counted within each group
+// of `keys` over the current rows, which the caller has put in group order.
+// Returns the block to show when `cond` cannot be evaluated.
+std::optional<nlohmann::ordered_json> countTrueWithinGroups(SessionState& session,
+                                                            const std::string& cond,
+                                                            const std::vector<std::string>& keys,
+                                                            int64_t& n);
+
 // `list [VARLIST] [if COND] [in RANGE]` — browse.py's run_browse in list mode
 // (numeric-only if/in; factor-referencing conditions are OUT of scope).
+// `wholeSelection` is the Data Browser's call (`browse`): the block carries every
+// selected row, bounded by a cell budget (`n_rows_matched` when it stops short),
+// and an `if` selection also carries `obs`, each row's observation number.
+// `list` draws its own `listing` and keeps the block's short preview.
 nlohmann::ordered_json runList(const std::optional<std::vector<std::string>>& varlist,
                                 const std::optional<std::string>& ifExpr,
                                 const std::optional<std::string>& inRange, SessionState& session,
-                                bool noLabel = false);
+                                bool noLabel = false, bool wholeSelection = false);
 
 // Stata `list`'s layout options ([D] list), parsed once for `list` and for
 // `duplicates list|examples` (which hand their options to list). The frontend's

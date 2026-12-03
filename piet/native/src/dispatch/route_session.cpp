@@ -160,6 +160,10 @@ bool route_session(std::string& cmd,
           std::nullopt, std::nullopt, "r(198)")));
       return true;
     }
+    // A negative seed seeds as its magnitude: after `set seed -1`, c(rngstate) is
+    // the one `set seed 1` gives (vs-stata bank 22f250d640d6dcc2 `rseed(-1)` and
+    // 702ad4cd5fcff57a `rseed(1)` record the same r(rngstate)).
+    if (sv < 0) sv = -sv;
     session.seed = sv;
     session.rngStream = 0;  // every set seed restarts row draws, including an unchanged seed
     return true;
@@ -468,6 +472,8 @@ bool route_session(std::string& cmd,
     else if (setName == "rmsg" || setName == "trace" || setName == "varabbrev" ||
              setName == "fvbase")
       kept = parsed.varlist[1];
+    else if (setName == "iterlog" && parsed.varlist.size() > 1)
+      kept = lower(parsed.varlist[1]);  // qreg's iteration-log note reads it (on / off)
     session.eval.globals.set(std::string(kSetMarkerPrefix) + setName, kept);
     return true;
   }

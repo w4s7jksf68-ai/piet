@@ -116,17 +116,151 @@ std::vector<std::string> parseAtNumlistM4(const std::string& at) {
 // paren/equals structure instead.
 
 
-IvParenResult parseIvParenM4(const std::vector<std::string>& tokens, bool exogAfterParen) {
+namespace {
+// A word's own parentheses are a time-series operator's numlist (`L(0/1).x`) or an
+// operator's variable group (`L.(x z)`, `i.(a b)`); the block's '(' starts a word.
+// Words split on blanks and commas outside any parentheses (without parentheses
+// this is splitTokensM4's split).
+std::vector<std::string> ivWordsM4(const std::string& s) {
+  std::vector<std::string> out;
+  std::string cur;
+  int depth = 0;
+  for (char c : s) {
+    if (c == '(') ++depth;
+    if (c == ')') --depth;
+    if (depth == 0 && (c == ' ' || c == '\t' || c == ',')) {
+      if (!cur.empty()) out.push_back(cur);
+      cur.clear();
+    } else {
+      cur += c;
+    }
+  }
+  if (!cur.empty()) out.push_back(cur);
+  return out;
+}
+// A numlist of nonnegative integers (`0/2`, `1 3`, `1/2 4`); false otherwise.
+bool ivLagListM4(const std::string& s, std::vector<int>& out) {
+  std::istringstream is(s);
+  for (std::string w; is >> w;) {
+    const size_t sl = w.find('/');
+    try {
+      size_t p = 0;
+      if (sl == std::string::npos) {
+        const int a = std::stoi(w, &p);
+        if (p != w.size() || a < 0) return false;
+        out.push_back(a);
+      } else {
+        size_t q = 0;
+        const std::string as = w.substr(0, sl), bs = w.substr(sl + 1);
+        const int a = std::stoi(as, &p), b = std::stoi(bs, &q);
+        if (p != as.size() || q != bs.size() || a < 0 || b < a) return false;
+        for (int k = a; k <= b; ++k) out.push_back(k);
+      }
+    } catch (const std::exception&) {
+      return false;
+    }
+  }
+  return !out.empty();
+}
+// The words a parenthesised operator form stands for, as Stata's varlist expansion
+// spells them: `L(0/1).x` -> `x L.x`, `L(1/2).x` -> `L.x L2.x`, `L.(x z)` -> `L.x
+// L.z`, `L(0/1).(x z)` -> `x L.x z L.z`, `i.(a b)` -> `i.a i.b`. Any other word
+// passes unchanged.
+void ivSpellWordM4(const std::string& w, std::vector<std::string>& out) {
+  static const std::regex grp(R"(^([^()#]+|[LlFfDdSs]\([0-9 /]+\))\.\(([^()]+)\)$)");
+  // an interaction (`#`, not `##`) whose factors carry a group or a numlist: every
+  // combination of the factors' spellings (`c.a#c.(b d)` -> `c.a#c.b c.a#c.d`)
+  if (w.find('#') != std::string::npos && w.find("##") == std::string::npos &&
+      w.find('(') != std::string::npos) {
+    std::vector<std::string> atoms;
+    std::string cur;
+    int depth = 0;
+    for (char c : w) {
+      if (c == '(') ++depth;
+      if (c == ')') --depth;
+      if (c == '#' && depth == 0) {
+        atoms.push_back(cur);
+        cur.clear();
+      } else {
+        cur += c;
+      }
+    }
+    atoms.push_back(cur);
+    std::vector<std::string> combos = {""};
+    for (const auto& a : atoms) {
+      std::vector<std::string> sp;
+      ivSpellWordM4(a, sp);
+      std::vector<std::string> next;
+      for (const auto& c : combos)
+        for (const auto& s : sp) next.push_back(c.empty() ? s : c + "#" + s);
+      combos = next;
+    }
+    out.insert(out.end(), combos.begin(), combos.end());
+    return;
+  }
+  static const std::regex lag(R"(^([LlFfDdSs])\(([0-9 /]+)\)\.([^()#.]+)$)");
+  std::smatch m;
+  if (std::regex_match(w, m, grp)) {
+    std::istringstream is(m[2].str());
+    for (std::string v; is >> v;) ivSpellWordM4(m[1].str() + "." + v, out);
+    return;
+  }
+  std::vector<int> ks;
+  if (std::regex_match(w, m, lag) && ivLagListM4(m[2].str(), ks)) {
+    const std::string op(1, static_cast<char>(std::toupper(m[1].str()[0])));
+    for (int k : ks) out.push_back(k == 0 ? m[3].str() : op + (k == 1 ? "" : std::to_string(k)) + "." + m[3].str());
+    return;
+  }
+  out.push_back(w);
+}
+std::vector<std::string> ivSpellM4(const std::string& s) {
+  std::vector<std::string> out;
+  for (const auto& w : ivWordsM4(s)) ivSpellWordM4(w, out);
+  return out;
+}
+// `spell`: a word's own operator parentheses (`L(0/1).x`, `L.(x z)`, `i.(a b)`,
+// `c.a#c.(b d)`) are spelled out as Stata's varlist expansion does (ivreg2,
+// xtivreg2); without it any parenthesis besides the block's is refused, as the
+// other IV commands' engines take plain words only.
+IvParenResult parseIvParenImplM4(const std::vector<std::string>& tokens, bool exogAfterParen,
+                                 bool spell) {
   IvParenResult r;
   std::string joined = joinSpaceM4(tokens);
-  size_t lp = joined.find('(');
+  if (!spell) {
+    const size_t l0 = joined.find('('), r0 = joined.rfind(')');
+    if (l0 != std::string::npos && r0 != std::string::npos && r0 > l0) {
+      const std::string b0 = joined.substr(0, l0), i0 = joined.substr(l0 + 1, r0 - l0 - 1),
+                        a0 = joined.substr(r0 + 1);
+      for (const std::string* s : {&b0, &i0, &a0})
+        if (s->find('(') != std::string::npos || s->find(')') != std::string::npos) {
+          r.errored = true;
+          r.errorMsg = "malformed syntax: only one (endog = instruments) block is supported";
+          return r;
+        }
+    }
+  }
+  // the block: the first '(' that starts a word outside any parentheses, closed by
+  // its matching ')'
+  size_t lp = std::string::npos, rpLast = std::string::npos;
+  {
+    int depth = 0;
+    for (size_t i = 0; i < joined.size(); ++i) {
+      const char c = joined[i];
+      if (c == '(') {
+        if (depth == 0 && lp == std::string::npos && (i == 0 || joined[i - 1] == ' ')) lp = i;
+        ++depth;
+      } else if (c == ')') {
+        --depth;
+        if (depth == 0 && lp != std::string::npos && rpLast == std::string::npos) rpLast = i;
+      }
+    }
+  }
   if (lp == std::string::npos) {
     r.errored = true;
     r.errorMsg = "requires an endogenous-regressors block: (endog = instruments)";
     return r;
   }
-  size_t rpLast = joined.rfind(')');
-  if (rpLast == std::string::npos || rpLast < lp) {
+  if (rpLast == std::string::npos) {
     r.errored = true;
     r.errorMsg = "malformed (endog = instruments) block: missing closing ')'";
     return r;
@@ -134,19 +268,29 @@ IvParenResult parseIvParenM4(const std::vector<std::string>& tokens, bool exogAf
   std::string beforeStr = joined.substr(0, lp);
   std::string insideStr = joined.substr(lp + 1, rpLast - lp - 1);
   std::string afterStr = joined.substr(rpLast + 1);
-  // Only ONE parenthesised block is valid ivregress/ivreghdfe syntax — a
-  // stray extra '('/')' anywhere else (before/inside/after) means either a
-  // second block or an unbalanced paren; reject rather than silently
-  // mis-slicing the wrong substring as the endog/instrument list.
-  if (beforeStr.find(')') != std::string::npos || insideStr.find('(') != std::string::npos ||
-      insideStr.find(')') != std::string::npos || afterStr.find('(') != std::string::npos ||
-      afterStr.find(')') != std::string::npos) {
+  // Only ONE parenthesised block is valid ivregress/ivreghdfe syntax — a second
+  // block (a '(' starting a word), a block inside the block, or an unbalanced paren
+  // anywhere is rejected rather than silently mis-slicing the wrong substring as
+  // the endog/instrument list. A word's own operator parentheses are allowed.
+  auto balancedNoBlock = [](const std::string& s) {
+    int depth = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+      if (s[i] == '(') {
+        if (depth == 0 && (i == 0 || s[i - 1] == ' ')) return false;
+        ++depth;
+      } else if (s[i] == ')') {
+        if (--depth < 0) return false;
+      }
+    }
+    return depth == 0;
+  };
+  if (!balancedNoBlock(beforeStr) || !balancedNoBlock(insideStr) || !balancedNoBlock(afterStr)) {
     r.errored = true;
     r.errorMsg = "malformed syntax: only one (endog = instruments) block is supported";
     return r;
   }
-  std::vector<std::string> before = splitTokensM4(beforeStr);
-  std::vector<std::string> after = splitTokensM4(afterStr);
+  std::vector<std::string> before = ivSpellM4(beforeStr);
+  std::vector<std::string> after = ivSpellM4(afterStr);
   if (before.empty()) {
     r.errored = true;
     r.errorMsg = "requires a dependent variable before the (endog = instruments) block";
@@ -168,8 +312,8 @@ IvParenResult parseIvParenM4(const std::vector<std::string>& tokens, bool exogAf
     r.errorMsg = "malformed (endog = instruments) block: only one '=' is allowed";
     return r;
   }
-  std::vector<std::string> endog = splitTokensM4(insideStr.substr(0, eq));
-  std::vector<std::string> instr = splitTokensM4(insideStr.substr(eq + 1));
+  std::vector<std::string> endog = ivSpellM4(insideStr.substr(0, eq));
+  std::vector<std::string> instr = ivSpellM4(insideStr.substr(eq + 1));
   if (endog.empty() || instr.empty()) {
     r.errored = true;
     r.noInstruments = !endog.empty() && instr.empty();
@@ -186,7 +330,25 @@ IvParenResult parseIvParenM4(const std::vector<std::string>& tokens, bool exogAf
   r.exog.insert(r.exog.end(), after.begin(), after.end());
   r.endog = endog;
   r.instruments = instr;
+  // a form the spelling does not know (`a##c.(b)`, a stray parenthesis inside a
+  // word) is refused as before rather than sent on as a column name
+  for (const auto* l : {&r.exog, &r.endog, &r.instruments})
+    for (const auto& w : *l)
+      if (w.find('(') != std::string::npos || w.find(')') != std::string::npos) {
+        IvParenResult bad;
+        bad.errored = true;
+        bad.errorMsg = "malformed syntax: only one (endog = instruments) block is supported";
+        return bad;
+      }
   return r;
+}
+}  // namespace
+
+IvParenResult parseIvParenM4(const std::vector<std::string>& tokens, bool exogAfterParen) {
+  return parseIvParenImplM4(tokens, exogAfterParen, /*spell=*/false);
+}
+IvParenResult parseIvParenSpelledM4(const std::vector<std::string>& tokens, bool exogAfterParen) {
+  return parseIvParenImplM4(tokens, exogAfterParen, /*spell=*/true);
 }
 
 }  // namespace est_detail

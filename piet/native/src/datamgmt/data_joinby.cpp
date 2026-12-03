@@ -5,6 +5,7 @@
 #include "data_io_internal.h"
 #include "piet/handlers/data_combine.h"
 #include "piet/dispatcher.h"  // joinby update: the reconciling replace
+#include "piet/handlers/descriptive.h"  // postDescribeResults: the ado's `describe`
 namespace piet::handlers::data_io_detail {
 
 
@@ -121,6 +122,20 @@ ojson runJoinby(const std::vector<std::string>& keylistIn, const std::string& us
   };
   for (const auto& k : keylist) {
     if (!masterHas(k)) return engineErrorBlock("joinby: variable '" + k + "' not found");
+  }
+  // What the ado's `describe` (run after its first merge) and its DefLabel's
+  // `capture label list __MERGE` need from the data as they are now.
+  postDescribeResults(session, "joinby");
+  const double masterN = session.eval.rValues.find("N") ? *session.eval.rValues.find("N") : 0.0;
+  const double masterK = session.eval.rValues.find("k") ? *session.eval.rValues.find("k") : 0.0;
+  const std::optional<double> masterWidth =
+      session.eval.rValues.find("width") ? std::optional<double>(*session.eval.rValues.find("width"))
+                                         : std::nullopt;
+  const bool hadMergeLabel = session.labelDefs.count("__MERGE") != 0;
+  std::optional<std::pair<decltype(session.eval.rValues), decltype(session.eval.rStrings)>> oldLabelR;
+  if (hadMergeLabel) {
+    (void)dispatch("capture quietly label list __MERGE", session);
+    oldLabelR.emplace(session.eval.rValues, session.eval.rStrings);
   }
 
   // joinby: the marker is `_merge` unless _merge() names it, and
@@ -411,7 +426,69 @@ ojson runJoinby(const std::vector<std::string>& keylistIn, const std::string& us
     }
     session.varLblname[marker] = "__MERGE";
   }
+  // r() as joinby.ado leaves it. An empty join stops right after its first merge
+  // and `describe`: the master's N, its variables plus three working ones (the
+  // sortpreserve index, a long; the using row number, c(obs_t) of the using data;
+  // the merge marker, a byte) and its width with each string key widened to the
+  // using data's (vs-stata bank 203fc8b9a2cf4875: r(k) 15, r(width) 50 on auto's
+  // 12 variables and 43 bytes, make str18 -> str19). Otherwise DefLabel's
+  // `capture label list __MERGE` is the last r-class command: an earlier joinby's
+  // set is listed, and none leaves r() empty. Without a marker the ado still
+  // defines __MERGE (on its own tempvar), so the set stays in memory.
+  std::string emptyNote;
+  {
+    Datastore* out = session.datastore();
+    const int64_t nOut = out != nullptr ? out->nRows() : 0;
+    if (nOut == 0 && unmatched == "none") {
+      std::string keys;
+      for (const auto& k : keylist) keys += (keys.empty() ? "" : " ") + k;
+      emptyNote = "(joinby on " + keys + " is empty)";
+      eval::replaceRClass(session.eval);
+      postDescribeResults(session, "joinby");
+      auto& r = session.eval.rValues;
+      r.set("N", masterN);
+      r.set("k", masterK + 3);
+      if (masterWidth.has_value()) {
+        double w = *masterWidth;
+        for (const auto& k : keylist) {
+          auto uit = uMeta.find(k);
+          const int wu = uit != uMeta.end() && uit->second.stataType.has_value()
+                             ? strWidthOf(*uit->second.stataType)
+                             : -1;
+          const auto mit = session.varMeta.find(k);
+          const int wm = mit != session.varMeta.end() && mit->second.stataType.has_value()
+                             ? strWidthOf(*mit->second.stataType)
+                             : -1;
+          if (wu > 0 && wm > 0 && wu > wm) w += wu - wm;
+        }
+        const double nU = static_cast<double>(usingDs.nRows());
+        const double obsBytes = nU <= 100 ? 1 : nU <= 32740 ? 2 : nU <= 2147483620 ? 4 : 8;
+        r.set("width", w + 4 + obsBytes + 1);
+      }
+      r.set("changed", 1.0);
+    } else if (oldLabelR.has_value()) {
+      session.eval.rValues = oldLabelR->first;
+      session.eval.rStrings = oldLabelR->second;
+    } else {
+      eval::replaceRClass(session.eval);
+      eval::declareRPosted(session.eval, "joinby", {});
+    }
+  }
+  if (marker.empty()) {
+    session.labelDefs["__MERGE"] = update
+        ? std::map<std::string, std::string>{{"1", "only in master data"},
+                                             {"2", "only in using data"},
+                                             {"3", "in both, master agrees with using data"},
+                                             {"4", "in both, missing in master data updated"},
+                                             {"5", "in both, master disagrees with using data"},
+                                             {"9999", "signature"}}
+        : std::map<std::string, std::string>{{"1", "only in master data"},
+                                             {"2", "only in using data"},
+                                             {"3", "both in master and using data"},
+                                             {"9999", "signature"}};
+  }
   ojson result = mutationResult(session, "joinby", usingExtra);
+  if (!emptyNote.empty()) result["note"] = emptyNote;
   if (!reconcile.empty()) {
     // The reconciling commands are joinby's own steps: they leave r() as it was.
     const auto savedRValues = session.eval.rValues;

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/model.h"
@@ -105,6 +106,9 @@ struct IvResult {
     // of K), and the pre-omission [exog, endog] names that place them in the reply.
     // Both empty on every fit with nothing to omit.
     std::vector<std::string> omitted_exog;
+    // ivregress's instrument check: which of `omitted` were collinear among the
+    // instruments (and the constant) alone -- Stata's `o.name` in e(exog).
+    std::vector<std::string> omitted_among_inst;
     std::vector<std::string> full_names;
     std::vector<double> first_stage_F;  // per endogenous regressor (homoskedastic)
     // `ivreg2 …, savefirst`: the full per-endogenous first-stage estimate, so a
@@ -130,6 +134,18 @@ struct IvResult {
     double chi2 = std::numeric_limits<double>::quiet_NaN();  // e(chi2)
     int chi2_df = 0;                                          // e(df_m)
     double rmse = std::numeric_limits<double>::quiet_NaN();   // sqrt(RSS/N), e(rmse) (asymptotic, always N not N-K)
+
+    // ivregress gmm's e(W), e(S) and e(J) (robust/cluster two-step fit; empty / NaN
+    // otherwise): W the weight matrix that weighted the estimate, N times the inverse
+    // of the step-1 meat sum(e1_i^2 z_i z_i'); S the meat at the final residuals,
+    // sum(e_i^2 z_i z_i'); J = g' (step-1 meat)^-1 g with g = Z'e at the final
+    // residuals. Rows and columns in the instrument order [exog, excluded].
+    std::vector<double> gmm_W, gmm_S;
+    double gmm_J = std::numeric_limits<double>::quiet_NaN();
+    // GMM steps taken (1 = two-step; igmm: the step that met the tolerances), and each
+    // iterated step's (change in beta, change in W) as Stata's mreldif.
+    int gmm_iterations = 0;
+    std::vector<std::pair<double, double>> gmm_iter_log;
 };
 
 // Demeans md in place. cluster_index selects the cluster for Vcov::Cluster.

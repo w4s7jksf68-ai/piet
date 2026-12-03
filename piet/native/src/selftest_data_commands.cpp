@@ -352,44 +352,27 @@ void testAerGtoolsBundle() {
           "answer with it is not. Got `" + withFast + "` vs `" + without + "`");
   }
 
-  // --- a REFUSED option refuses, under the code that maps to r(199), and
-  // leaves the dataset alone.
+  // --- gcollapse's merge (served since m15 S12c, vs-stata bank 4f98d4a1dc38b91e /
+  // daf1b48cfaf91935): a target that is also a source needs replace, r(110), and the data
+  // stay; a new target is joined back onto every observation, so _N does not move.
   {
     piet::SessionState session(workdir);
     (void)exec(kLoad, session);
     const double before = displayValue(exec("display \"AER_N=\" _N\n", session).blocks, "AER_N=");
     auto r = exec("gcollapse (mean) fatal, by(state) merge\n", session);
     auto err = firstError(r.blocks);
-    check(!err.is_null(),
-          "GTOOLS REFUSE/merge: `gcollapse ..., merge` is REFUSED. It writes the aggregate back "
-          "onto the source rows instead of replacing them, which is a different ANSWER -- an "
-          "option in that class must never be dropped quietly");
-    // The code is read into a local BEFORE the check: check()'s message is
-    // built eagerly, and nlohmann's value() on the NULL json firstError()
-    // returns when there is no error block throws type_error.306 -- which
-    // would abort the whole run in place of failing this one check. That is
-    // the BUG-129 trap firstError() itself was written to avoid, and an
-    // inline value() in the message re-opens it on the failing path.
-    const std::string code = err.is_object() ? err.value("code", std::string()) : std::string();
-    check(code == "unsupported_command",
-          "GTOOLS REFUSE/merge: ...under the `unsupported_command` code, got `" + code + "`");
-    const std::string reason = err.is_null() ? std::string() : err.value("reason", std::string());
-    check(reason.rfind("refused:", 0) == 0,
-          "GTOOLS REFUSE/merge: ...with a reason beginning `refused:`, which is what separates an "
-          "answer-changing option from an unimplemented one in this bundle's vocabulary. Got `" +
-              reason + "`");
-    check(!err.is_null() && piet::eval::coarseRc(err) == "199",
-          "GTOOLS REFUSE/merge: ...and it maps to r(199). Asserted separately from the code "
-          "because coarseRc answers 199 only for `unsupported_command` or a reason spelled "
-          "`r(NNN)`; a refusal built with the default engine_error code arrives as rc 1 and every "
-          "do-file branching on 199 takes the wrong branch. Got r(" +
+    check(!err.is_null() && piet::eval::coarseRc(err) == "110",
+          "GTOOLS merge: `gcollapse (mean) fatal, by(state) merge` is r(110) (merge targets also "
+          "sources with no replace), got r(" +
               (err.is_null() ? std::string("<none>") : piet::eval::coarseRc(err)) + ")");
     const double after = displayValue(exec("display \"AER_N=\" _N\n", session).blocks, "AER_N=");
     check(before > 0 && std::fabs(after - before) < 1e-12,
-          "GTOOLS REFUSE/merge: ...and it collapsed NOTHING. A refusal that had already aggregated "
-          "before it reached the option is the silent half of this class and the error block alone "
-          "cannot tell the two apart -- got " + std::to_string(before) + " obs before, " +
-              std::to_string(after) + " after");
+          "GTOOLS merge: ...and the data are untouched by the refusal");
+    auto ok = exec("gcollapse (mean) mfatal=fatal, by(state) merge\ndisplay \"AER_N=\" _N\n",
+                   session);
+    check(firstError(ok.blocks).is_null() &&
+              std::fabs(displayValue(ok.blocks, "AER_N=") - before) < 1e-12,
+          "GTOOLS merge: a new target is merged back and keeps every observation");
   }
 
   // --- gquantiles _pctile fills r(), and the VALUE is the assertion. ---
@@ -477,14 +460,17 @@ void testAerGtoolsBundle() {
     check(std::fabs(displayValue(sum.blocks, "AER_SUMN=") - 336.0) < 1e-12,
           "GTOOLS/gstats sum: ...and it fills r(N) with this dataset's 336 observations, so the "
           "arm actually SUMMARIZED rather than merely being accepted");
-    auto tab = exec("gstats tab state\n", session);
-    auto err = firstError(tab.blocks);
-    check(!err.is_null(),
-          "GTOOLS/gstats tab: an arm this multiplex does not implement is REFUSED as the whole "
-          "command. Accepting the name and ignoring the subcommand is the shape that runs "
-          "`gstats tab` as a bare summarize and reports no problem");
-    check(!err.is_null() && piet::eval::coarseRc(err) == "199",
-          "GTOOLS/gstats tab: ...at r(199), got r(" +
+    // gstats tab is computed since m15 S12c (vs-stata bank ed43ff575dac3b9a: tabstat's table,
+    // r() holding only J/minJ/maxJ); a sub-command gstats does not have stays r(198).
+    auto tab = exec("gstats tab fatal\ndisplay \"AER_TABJ=\" r(J)\n", session);
+    check(firstError(tab.blocks).is_null() &&
+              std::fabs(displayValue(tab.blocks, "AER_TABJ=") - 1.0) < 1e-12,
+          "GTOOLS/gstats tab: `gstats tab fatal` draws tabstat's table and leaves r(J) = 1 (one "
+          "group without by())");
+    auto bad = exec("gstats nosuchsub state\n", session);
+    auto err = firstError(bad.blocks);
+    check(!err.is_null() && piet::eval::coarseRc(err) == "198",
+          "GTOOLS/gstats: a word that is no gstats sub-command is gtools' `Unknown stat` r(198), got r(" +
               (err.is_null() ? std::string("<none>") : piet::eval::coarseRc(err)) + ")");
   }
 
@@ -548,6 +534,329 @@ void testAerGtoolsBundle() {
           "session with the community names still switched off");
   }
 #endif
+
+  // --- gstats sub-commands computed in gstats_compute.cpp, pinned to the vs-stata bank's
+  // recorded values (StataBE 19.5 + gtools, auto.dta). Each case runs its line on a fresh copy
+  // of auto and reads back `display %24.17g <expr>` lines; the expected numbers are Stata's.
+  {
+    const std::string autoFix = selftestValidateDir() + "/auto.hbin";
+    if (!std::ifstream(cecon::to_native_path(autoFix)).good()) {
+      skip("gstats bank pins (need tests/validate/auto.hbin)", "fixture not found at " + autoFix);
+    } else {
+      struct Pin {
+        const char* cell;
+        const char* line;
+        const char* expr;
+        double want;
+      };
+      const double kNaN = std::nan("");
+      const Pin pins[] = {
+          {"519cf05a4d0fd23a", "gstats transform (demean) pd=price, by(foreign)", "pd[1]",
+           -1973.423095703125},
+          {"519cf05a4d0fd23a", "gstats transform (demean) pd=price, by(foreign)", "r(J)", 2},
+          {"519cf05a4d0fd23a", "gstats transform (demean) pd=price, by(foreign)", "r(minJ)", 22},
+          {"78187cea82a7b5b7", "gstats transform (cumsum) pc=price", "pc[74]", 456229},
+          {"2cb68a580fde27a3", "gstats transform (normalize) pn=price", "pn[1]",
+           -.70054572820663452},
+          {"d3f8fbbdd5f3f222", "gstats transform (rank) pr=price", "pr[1]", 15},
+          {"0ef1b21008d33ec9", "gstats transform (moving mean -1 1) pm=price", "pm[2]",
+           4215.66650390625},
+          {"0ef1b21008d33ec9", "gstats transform (moving mean -1 1) pm=price", "pm[1]", kNaN},
+          {"a2a7c2b412a50e48", "gstats transform (shift -1) pl=price", "pl[2]", 4099},
+          {"1aaad0b56c799d7d", "gstats range (mean) m=price, interval(-1 1) by(foreign)", "m[1]",
+           4099},
+          {"6a01571a042baf5d", "gegen v = moving_mean(price), by(foreign)", "v[1]",
+           6072.4228515625},
+          {"36668897530c442e", "gstats winsor price, cuts(5 95) by(foreign) gen(pw)", "pw[12]",
+           13594},
+          {"d12e1b33c970f240", "gstats winsor price, cuts(5 95) by(foreign) trim gen(pw)",
+           "pw[12]", kNaN},
+          {"3074ff70ffd2fd9a", "gstats winsor price [aweight=weight], cuts(5 95) gen(pw)",
+           "pw[12]", 13594},
+          {"26c680b8d972df2e", "gstats sum price mpg [aweight=weight]", "r(Var)",
+           29.162711814383357},
+          {"26c680b8d972df2e", "gstats sum price mpg [aweight=weight]", "r(sum)",
+           1488.2531328320802},
+          {"8a212f6f6345280b", "gstats sum price mpg [fweight=weight]", "r(Var)",
+           28.768749867992543},
+          {"576cf76c30e082ec", "gstats sum price mpg [iweight=weight]", "r(N)", 223440},
+          {"772703142d881592", "gstats sum price mpg in 1/20", "r(kurtosis)", 2.682897063882892},
+          {"928d089a9811ed74", "gstats sum price mpg, by(foreign)", "r(p50)", 24.5},
+          {"928d089a9811ed74", "gstats sum price mpg, by(foreign)", "r(smallest2)", 17},
+          {"928d089a9811ed74", "gstats sum price mpg, by(foreign)", "r(maxJ)", 52},
+          {"1b66187bb94bf186", "gstats tabstat price mpg, stat(mean sd) by(foreign)", "r(minJ)",
+           22},
+          {"ed43ff575dac3b9a", "gstats tabstat price mpg, stat(mean sd min max)", "r(maxJ)", 74},
+          {"daf1b48cfaf91935", "gcollapse (mean) mp=price, by(foreign) merge", "mp[1]",
+           6072.4228515625},
+          {"daf1b48cfaf91935", "gcollapse (mean) mp=price, by(foreign) merge", "_N", 74},
+          {"b4bedb1d1054d486", "gcollapse (sum) price, by(foreign) sumcheck", "price[1]", 315766},
+          {"d4f01449b06e65c6", "gcollapse (mean) price, by(foreign) freq(n)", "n[1]", 52},
+          {"646c48dbe7b9289d", "gcollapse (mean) price mpg, by(foreign) double", "price[1]",
+           6072.4230769230771},
+          {"8df3b7a78e187995", "fcollapse (mean) price, by(foreign) merge", "mean_price[1]",
+           6072.4230769230771},
+          {"6ec8d811e41f5159", "fcollapse (mean) price, by(foreign) pool(5)", "r(k_drop)", 11},
+          {"7a67f6a02f0348e8", "fcollapse (mean) price mpg, by(foreign) append", "r(N)", 0},
+          {"7a67f6a02f0348e8", "fcollapse (mean) price mpg, by(foreign) append", "price[75]",
+           6072.4230769230771},
+          {"e5c720243380e30d", "gstats hdfe price mpg, absorb(foreign) gen(rp rm)", "rp[1]",
+           -1973.423095703125},
+          {"e5c720243380e30d", "gstats hdfe price mpg, absorb(foreign) gen(rp rm)", "r(feval)", 1},
+          {"46718913251772a6", "gstats residualize price mpg, absorb(foreign rep78) gen(rp rm)",
+           "rp[1]", -2326.5576171875},
+          {"46718913251772a6", "gstats residualize price mpg, absorb(foreign rep78) gen(rp rm)",
+           "r(N)", 69},
+          {"46718913251772a6", "gstats residualize price mpg, absorb(foreign rep78) gen(rp rm)",
+           "r(feval)", 5},
+          // r(iter) counts the steps of the conjugate gradient that produced rp and rm (gtools'
+          // algorithm and stopping rule), not a separate count.
+          {"46718913251772a6", "gstats residualize price mpg, absorb(foreign rep78) gen(rp rm)",
+           "r(iter)", 3},
+          // gtools' rules where the bank has no cell (m15 S12c review): `in` limits the sample
+          // the cut points come from (price[1..4] = 4099 4749 3799 4816: p25 3949, p75 4782.5)
+          // and the rows outside it are missing; nomissing drops the missing by() group. (price
+          // is int and 4782.5 is not whole, so pw is promoted to float -- user ruling
+          // 2026-11-26; 4782.5 is exact in a float.)
+          {"gtools-rule", "gstats winsor price in 1/4, cuts(25 75) gen(pw)", "pw[3]", 3949},
+          {"gtools-rule", "gstats winsor price in 1/4, cuts(25 75) gen(pw)", "pw[4]", 4782.5},
+          {"gtools-rule", "gstats winsor price in 1/4, cuts(25 75) gen(pw)", "pw[5]", kNaN},
+          {"gtools-rule", "gstats sum price, by(rep78)", "r(J)", 6},
+          {"gtools-rule", "gstats sum price, by(rep78) nomissing", "r(J)", 5},
+          // gstats tabstat keeps the missing by() group (gtools' default `missing`), and takes
+          // every weight type gstats' syntax line allows (aw fw pw iw).
+          {"gtools-rule", "gstats tabstat price, by(rep78)", "r(J)", 6},
+          {"gtools-rule", "gstats tabstat price, by(rep78) nomissing", "r(J)", 5},
+          {"gtools-rule", "gstats tabstat price [pw=weight], by(foreign)", "r(maxJ)", 52},
+          {"gtools-rule", "gstats tabstat price [iw=weight], by(foreign) stat(mean sd)", "r(J)", 2},
+          // gtools' Gini (gegen gini(), gcollapse (gini)): 2 sum(i x_(i)) / (n sum x) - (n + 1) / n
+          // over the domestic cars' prices, 0.2377725910959383, stored as float.
+          {"gtools-rule", "gegen gg = gini(price), by(foreign)", "gg[1]", 0.23777258396148682},
+          {"gtools-rule", "gcollapse (gini) gp=price, by(foreign)", "gp[1]", 0.23777258396148682},
+          // meanonly and nodetail return gtools' smaller sets (fweights: N is the weight sum).
+          {"gtools-rule", "gstats sum price [fw=rep78], meanonly", "r(N)", 235},
+          {"gtools-rule", "gstats sum price [fw=rep78], nodetail", "r(sd)", 2787.1204334911286},
+          {"78caa262aec3d9e8", "gegen v = mean(price) [aweight=weight], by(foreign)", "v[1]",
+           6500.5771484375},
+          {"2eff9fc4a477e737", "gegen v = mean(price) [pweight=weight], by(foreign)", "r(maxJ)", 52},
+          {"1aa918ad20052b6a", "glevelsof rep78, gen(lv_)", "lv_rep78[5]", 5},
+          {"1aa918ad20052b6a", "glevelsof rep78, gen(lv_)", "lv_rep78[6]", kNaN},
+          {"2053b9b18ef717d5", "glevelsof rep78, gen(, replace)", "rep78[74]", kNaN},
+          {"9b4d222a778b7318", "fasterxtile q = price, nq(4)", "q[1]", 1},
+          {"9b4d222a778b7318", "fasterxtile q = price, nq(4)", "r(nquantiles)", 4},
+          // greshape gather/spread on auto (the bank's bpwide/bplong cells f64d55bd562a4d24,
+          // 191bff2e52ebf07d fix the shapes: one row per gathered variable, one column per key)
+          {"f64d55bd562a4d24", "greshape gather price mpg, keys(k) values(v)", "_N", 148},
+          {"f64d55bd562a4d24", "greshape gather price mpg, keys(k) values(v)", "v[2]", 22},
+      };
+      // auto.hbin holds every number as a double; the bank's auto.dta stores them as int/byte,
+      // and gtools types its results from its sources, so the sources get auto.dta's types back.
+      const std::string kAutoTypes =
+          "set type float\nquietly recast int price mpg rep78 trunk weight length turn "
+          "displacement\nquietly recast byte foreign\nglobal GTOOLS_BETA 1\n";
+      for (const Pin& p : pins) {
+        piet::SessionState s(workdir);
+        (void)exec("use \"" + autoFix + "\", clear\n" + kAutoTypes, s);
+        auto r = exec(std::string(p.line) + "\ndisplay \"PIN=\" %24.17g " + p.expr + "\n", s);
+        const double got = displayValue(r.blocks, "PIN=");
+        const bool ok = std::isnan(p.want) ? std::isnan(got)
+                                           : std::fabs(got - p.want) <=
+                                                 1e-12 * std::max(1.0, std::fabs(p.want));
+        check(firstError(r.blocks).is_null() && ok,
+              std::string("GTOOLS/gstats bank ") + p.cell + ": `" + p.line + "` gives " + p.expr +
+                  " = " + std::to_string(p.want) + " (Stata); got " + std::to_string(got));
+      }
+      {
+        // gcollapse merge onto a target that is also a source needs replace (4f98d4a1dc38b91e).
+        piet::SessionState s(workdir);
+        (void)exec("use \"" + autoFix + "\", clear\n", s);
+        auto r = exec("gcollapse (mean) price, by(foreign) merge\n", s);
+        auto err = firstError(r.blocks);
+        check(!err.is_null() && piet::eval::coarseRc(err) == "110",
+              "GTOOLS/gcollapse bank 4f98d4a1dc38b91e: merge onto its own source without replace "
+              "is r(110)");
+      }
+      {
+        // gtools: using all maxiter() steps of the absorption is r(430), the targets left
+        // missing; the label option appends gtools' note to the source's label.
+        piet::SessionState s(workdir);
+        (void)exec("use \"" + autoFix + "\", clear\nglobal GTOOLS_BETA 1\n", s);
+        auto r = exec("gstats hdfe rp=price, absorb(foreign rep78) maxiter(2)\n", s);
+        auto err = firstError(r.blocks);
+        check(!err.is_null() && piet::eval::coarseRc(err) == "430",
+              "GTOOLS/gstats hdfe: maxiter() reached is r(430)");
+        // e65898d467b5ce11: glevelsof's unsorted levels come in gtools' hash order (SpookyHash V2
+        // of each level's 8 bytes, seeds 0 0, ascending in its first 64 bits).
+        auto lv = exec("glevelsof headroom, unsorted\ndisplay \"LV=\" r(levels)\n", s);
+        bool lvOk = false;
+        for (const auto& d : displays(lv.blocks)) lvOk = lvOk || d == "LV=1.5 3 4 3.5 4.5 5 2.5 2";
+        check(lvOk, "GTOOLS/glevelsof bank e65898d467b5ce11: `glevelsof headroom, unsorted` is "
+                    "1.5 3 4 3.5 4.5 5 2.5 2");
+        // gtools: a moving window takes whole numbers only, r(7).
+        auto win = exec("gstats transform (moving mean -1.5 1) pm=price\n", s);
+        auto werr = firstError(win.blocks);
+        check(!werr.is_null() && piet::eval::coarseRc(werr) == "7",
+              "GTOOLS/gstats transform: a fractional moving window is r(7)");
+        auto lab = exec("gstats winsor price, cuts(5 95) gen(pw) label\n"
+                        "display \"LAB=\" `\"`: variable label pw'\"'\n", s);
+        bool found = false;
+        // (auto.hbin's price has no variable label, so the source's name stands in for it)
+        for (const auto& d : displays(lab.blocks)) found = found || d == "LAB=price - Winsor (p5, p95)";
+        check(found, "GTOOLS/gstats winsor, label: the target's label is `price - Winsor (p5, p95)`");
+        // gtools' option lines (m15 S12c round 3, no bank cell): summarize's format is a flag,
+        // so format(...) is an unknown option, r(198); tabstat's s() is Statistics(); pooled
+        // with weights is gtools' r(198) before anything else is looked at.
+        for (const auto& [line, want] : std::vector<std::pair<std::string, std::string>>{
+                 {"gstats sum price, format(%9.2f) nodetail", "198"},
+                 {"gstats tabstat price, s(mean sd)", ""},
+                 {"gstats sum price [pw=weight], pooled", "198"},
+                 {"gstats tabstat price [aw=weight], pooled", "198"}}) {
+          auto r = exec(line + "\n", s);
+          auto e = firstError(r.blocks);
+          const std::string got = e.is_null() ? std::string() : piet::eval::coarseRc(e);
+          check(got == want, "GTOOLS/gstats options: `" + line + "` is " +
+                                 (want.empty() ? std::string("rc 0") : "r(" + want + ")") +
+                                 ", got " + (got.empty() ? std::string("rc 0") : "r(" + got + ")"));
+        }
+        auto dup = exec("gstats hdfe rd=price, absorb(foreign foreign)\n", s);
+        bool dupNote = false;
+        for (const auto& d : displays(dup.blocks))
+          dupNote = dupNote || d == "warning: duplicate variables in absorb()";
+        check(dupNote, "GTOOLS/gstats hdfe: absorb(foreign foreign) prints gtools' duplicate warning");
+        // gstats winsor: a new target has its source's type (gtools' st_addvar(:type source))
+        // when every value is whole. When a cut point is not whole, an integer target is
+        // promoted along replace's lattice -- byte/int to float, long to double -- and so is an
+        // integer variable winsorized in place under replace (user ruling 2026-11-26, m15 S12
+        // follow-up; the bank has no cell). rep78's group of 30 has p10 between two prices.
+        (void)exec(kAutoTypes, s);
+        auto wt = exec("gstats winsor price, cuts(10 90) gen(w1)\n"
+                       "display \"WT1=\" `\"`: type w1'\"'\n"
+                       "gstats winsor price, by(rep78) cuts(10 90) gen(w2)\n"
+                       "display \"WT2=\" `\"`: type w2'\"'\n"
+                       "gen long pl = price\n"
+                       "gstats winsor pl, by(rep78) cuts(10 90) gen(w3)\n"
+                       "display \"WT3=\" `\"`: type w3'\"'\n"
+                       "gen p2 = price\nquietly recast int p2\n"
+                       "gstats winsor p2, by(rep78) cuts(10 90) replace\n"
+                       "display \"WT4=\" `\"`: type p2'\"'\n"
+                       "quietly count if w2 != p2 | w2 != w3\n"
+                       "display \"WTD=\" r(N)\n"
+                       "quietly count if w2 != round(w2)\n"
+                       "display \"WTF=\" r(N)\n", s);
+        std::set<std::string> seen;
+        for (const auto& d : displays(wt.blocks)) seen.insert(d);
+        check(firstError(wt.blocks).is_null() && seen.count("WT1=int") && seen.count("WT2=float") &&
+                  seen.count("WT3=double") && seen.count("WT4=float") && seen.count("WTD=0") &&
+                  !seen.count("WTF=0"),
+              "GTOOLS/gstats winsor: w1 stays int like price (whole cut points); fractional cut "
+              "points promote a new int target to float, a long one to double, and an int "
+              "replaced in place to float, the fractions kept");
+      }
+      {
+        // gstats hdfe's conjugate gradient (m15 S12c round 3; gtools' CG modelled independently
+        // in debug/lanes/m15_S12c/r3/classify.py): r(iter)/r(feval) are gtools' own on every
+        // source. y and y/2^8 are solved as gtools solves them; y/2^12, y/2^20 and y/2^40 end
+        // at gtools' absolute 2.22e-16 test before their own improvement meets tolerance(), so
+        // their residuals come from the source solved at a power-of-two scale -- and are then
+        // y's own residuals divided by the power, bit for bit.
+        piet::SessionState s(workdir);
+        (void)exec("clear\nset obs 40\nglobal GTOOLS_BETA 1\ngen a = mod(_n, 7)\n"
+                   "gen b = mod(_n*3, 5)\ngen c = mod(_n*11, 4)\n"
+                   "gen double y = mod(_n*37, 101) + a - 2*b\n",
+                   s);
+        struct Case {
+          const char* source;
+          double scale;
+          double iter, feval;
+        };
+        const Case cases[] = {{"y", 1, 5, 7},
+                              {"y/2^8", 256, 5, 7},
+                              {"y/2^12", 4096, 4, 6},
+                              {"y/2^20", 1048576, 4, 6},
+                              {"y/2^40", 1099511627776.0, 1, 3}};
+        (void)exec("gstats hdfe ry = y, absorb(a b c)\n", s);
+        int k = 0;
+        for (const Case& c : cases) {
+          const std::string v = "v" + std::to_string(k), rv = "r" + std::to_string(k++);
+          auto r = exec("gen double " + v + " = " + c.source + "\ngstats hdfe " + rv + " = " + v +
+                            ", absorb(a b c)\ndisplay \"IT=\" r(iter) \" \" r(feval)\n"
+                            "gen double d_" + rv + " = abs(" + rv + "*" + std::to_string(c.scale) +
+                            " - ry)\nquietly summarize d_" + rv +
+                            "\ndisplay \"DMAX=\" %24.17g r(max)\n",
+                        s);
+          char want[64];
+          std::snprintf(want, sizeof(want), "IT=%g %g", c.iter, c.feval);
+          bool itOk = false;
+          for (const auto& d : displays(r.blocks)) itOk = itOk || d == want;
+          const double dmax = displayValue(r.blocks, "DMAX=");
+          const bool exact = c.scale == 1 || c.scale == 256 || dmax == 0.0;
+          check(firstError(r.blocks).is_null() && itOk && exact,
+                std::string("GTOOLS/gstats hdfe CG: ") + c.source + " gives gtools' " + want +
+                    (c.scale > 256 ? " and y's residuals scaled exactly" : ""));
+        }
+        auto pair = exec("gstats hdfe m1=y m2=v4, absorb(a b c)\n"
+                         "display \"IT=\" r(iter) \" \" r(feval)\n", s);
+        bool pairOk = false;
+        for (const auto& d : displays(pair.blocks)) pairOk = pairOk || d == "IT=5 7";
+        check(pairOk, "GTOOLS/gstats hdfe CG: y with y/2^40 solved together counts gtools' 5 7");
+        // Using all maxiter() steps (gtools never reaches its writer): existing targets and
+        // in-place sources keep their values; only a target made anew holds missing.
+        auto mx = exec("gen double keep = y\ngen double old = 5\n"
+                       "capture gstats hdfe y, absorb(a b c) replace maxiter(1)\n"
+                       "capture gstats hdfe old = keep fresh = v1, absorb(a b c) replace maxiter(1)\n"
+                       "quietly count if y == keep\ndisplay \"KEPT=\" r(N)\n"
+                       "quietly count if old == 5\ndisplay \"OLD=\" r(N)\n"
+                       "quietly count if missing(fresh)\ndisplay \"NEW=\" r(N)\n",
+                       s);
+        for (const char* want : {"KEPT=40", "OLD=40", "NEW=40"}) {
+          bool ok = false;
+          for (const auto& d : displays(mx.blocks)) ok = ok || d == want;
+          check(ok, std::string("GTOOLS/gstats hdfe r(430): ") + want);
+        }
+      }
+      {
+        // glevelsof, unsorted (m15 S12c round 3): every missing kind is a level of its own,
+        // hashed as the double Stata holds (.a = 2^1023 + 2^1011); whole numbers whose ranges
+        // multiply past 2^63 - 1 are hashed rather than mapped to the natural numbers.
+        // Expected orders: SpookyHash V2 (seeds 0 0) modelled in debug/lanes/m15_S12c/r3/spooky.py.
+        piet::SessionState s(workdir);
+        auto r = exec("clear\nset obs 7\ngen double x = 1.5 in 1\nreplace x = .a in 2\n"
+                      "replace x = 1.5 in 3\nreplace x = 0.5 in 4\nreplace x = . in 5\n"
+                      "replace x = 7 in 6\nreplace x = 0.5 in 7\n"
+                      "glevelsof x, unsorted missing\ndisplay \"LX=\" r(levels)\n"
+                      "gen double big1 = mod(_n*3, 7)*1e10\ngen double big2 = mod(_n,3)*1e10\n"
+                      "glevelsof big1 big2, unsorted local(bb)\n"
+                      "display \"LB=\" `\"`: word 1 of `bb''\"'\n",
+                      s);
+        bool lx = false, lb = false;
+        for (const auto& d : displays(r.blocks)) {
+          lx = lx || d == "LX=.a 1.5 7 .5 .";
+          lb = lb || d == "LB=60000000000 | 20000000000";
+        }
+        check(lx, "GTOOLS/glevelsof unsorted missing: .a and . are levels of their own, .a 1.5 7 .5 .");
+        check(lb, "GTOOLS/glevelsof unsorted: a range product past 2^63 - 1 is hashed (first level "
+                  "60000000000 | 20000000000)");
+      }
+      for (const char* bad : {"gegen v = mean(make)\n", "fmerge 1:1 make using nosuch, uniqmaster\n"}) {
+        // 3e0be9249e145d58: r(7) "mean(varlist) must call a numeric variable list.";
+        // 68f3851cf2d42bd6: uniqmaster is no fmerge option, r(198).
+        piet::SessionState s(workdir);
+        (void)exec("use \"" + autoFix + "\", clear\n", s);
+        auto r = exec(bad, s);
+        auto err = firstError(r.blocks);
+        const std::string want = std::string(bad).rfind("gegen", 0) == 0 ? "7" : "198";
+        check(!err.is_null() && piet::eval::coarseRc(err) == want,
+              std::string("GTOOLS bank: `") + bad + "` is r(" + want + "), got r(" +
+                  (err.is_null() ? std::string("<none>") : piet::eval::coarseRc(err)) + ")");
+      }
+      piet::SessionState s(workdir);
+      (void)exec("use \"" + autoFix + "\", clear\n", s);
+      auto dir = exec("gstats\n", s);
+      check(firstError(dir.blocks).is_null() && !displays(dir.blocks).empty() &&
+                displays(dir.blocks).front().rfind("Available:", 0) == 0,
+            "GTOOLS/gstats bank ab1493854cdb2cee: `gstats` alone is `gstats dir`, the list, rc 0");
+    }
+  }
 
   fs::remove_all(workdir, ec);
 }
@@ -844,6 +1153,25 @@ void testAerUtilCounts() {
     check(rOf(s, "N") == 8.0,
           "AER-UTIL/counts (iv/missing): ...over a total of 8, not 7 -- the option has to move "
           "BOTH numbers. Got " + fullPrec(rOf(s, "N")));
+  }
+
+  // ── (iv/in) `distinct a b in 1/2`: b's `in` counts rows in the order a's ─
+  // sort left. distinct.ado runs `bysort touse a` before marking b, so the
+  // second variable's `in 1/2` lands on the rows that sorted first (vs-stata
+  // bank c776f1e228a40a8e: `distinct foreign rep78 in 1/30` on auto is 28 / 5,
+  // where the first 30 rows in file order hold only 4 rep78 values).
+  {
+    piet::SessionState s(workdir);
+    seed(s);
+    (void)exec("clear\ninput g v\n1 5\n1 5\n0 7\n0 8\nend\n", s);
+    auto r = exec("distinct g v in 1/2\n", s);
+    check(firstError(r.blocks).is_null(),
+          "AER-UTIL/counts (iv/in): `distinct g v in 1/2` runs clean. Got `" +
+              errText(firstError(r.blocks)) + "`");
+    check(rOf(s, "ndistinct") == 2.0 && rOf(s, "N") == 2.0,
+          "AER-UTIL/counts (iv/in): v's row is 2 of 2 -- after `bysort touse g` the first two "
+          "rows are the g==0 ones (7, 8). 1 distinct means `in` was read in file order. Got " +
+              fullPrec(rOf(s, "ndistinct")) + " of " + fullPrec(rOf(s, "N")));
   }
 
   // ── (v) `joint` is a tuple count, and it is not the last per-variable row. ─
@@ -2933,6 +3261,710 @@ void testBUG105OptNetDataVerbs() {
     (void)piet::dispatch("gen double inc1981 = _n * 20", session2);
     std::string okMsg = firstError(piet::dispatch("reshape long inc, i(id) j(year)", session2));
     check(okMsg.empty(), "BUG-105 reshape: known options i()/j() still work (no regression)");
+  }
+
+  // --- reshape's definitions and subcommands, and `@` stubs (m15 S12e).
+  {
+    auto reasonOf = [](const nlohmann::ordered_json& blocks) -> std::string {
+      for (const auto& b : blocks)
+        if (b.is_object() && b.value("type", std::string()) == "error")
+          return b.contains("reason") && b["reason"].is_string() ? b["reason"].get<std::string>()
+                                                                  : std::string("r(?)");
+      return std::string("r(0)");
+    };
+    auto hasVar = [](piet::SessionState& s, const char* v) {
+      return s.datastore() != nullptr && s.datastore()->has(v);
+    };
+    // `a@b`: j stands between a and b; the long variable is `ab` (vs-stata bank
+    // 0686ba03dc551b68; `x@_` long is `x_`, c528d6382921b305).
+    piet::SessionState s(workdir);
+    (void)piet::dispatch("clear", s);
+    (void)piet::dispatch("set obs 2", s);
+    (void)piet::dispatch("gen double id = _n", s);
+    (void)piet::dispatch("gen double a1b = _n", s);
+    (void)piet::dispatch("gen double a2b = _n + 2", s);
+    const std::string r1 = reasonOf(piet::dispatch("reshape long a@b, i(id) j(t)", s));
+    check(r1 == "r(0)" && hasVar(s, "ab") && hasVar(s, "t") && s.datastore()->nRows() == 4,
+          "m15 S12e reshape: `reshape long a@b, i(id) j(t)` makes ab and t over 4 rows "
+          "(bank 0686ba03dc551b68). Got " + r1);
+    // Going back by the remembered definitions; then the definitions set one by
+    // one (`reshape i/j/xij` then a bare `reshape wide`, bank 178be084f332aacc).
+    const std::string r2 = reasonOf(piet::dispatch("reshape wide", s));
+    check(r2 == "r(0)" && hasVar(s, "a1b") && hasVar(s, "a2b") && !hasVar(s, "t"),
+          "m15 S12e reshape: a bare `reshape wide` restores a1b a2b. Got " + r2);
+    (void)piet::dispatch("reshape clear", s);
+    (void)piet::dispatch("reshape i id", s);
+    (void)piet::dispatch("reshape j t", s);
+    (void)piet::dispatch("reshape xij a@b", s);
+    const std::string r3 = reasonOf(piet::dispatch("reshape long", s));
+    check(r3 == "r(0)" && hasVar(s, "ab"),
+          "m15 S12e reshape: `reshape i/j/xij` then `reshape long` reshapes by them. Got " + r3);
+    // `reshape xij` takes atwl() only: `string` is r(198) (bank 0078c1dda8b0ea8b);
+    // `reshape i` with no names is r(198) (bank 8e35cebcc3de9c48).
+    check(reasonOf(piet::dispatch("reshape xij a@b, string", s)) == "r(198)",
+          "m15 S12e reshape: `reshape xij a@b, string` is r(198)");
+    check(reasonOf(piet::dispatch("reshape i", s)) == "r(198)",
+          "m15 S12e reshape: `reshape i` with no names is r(198)");
+    // `reshape error` after a refused `reshape wide`: the definitions were kept,
+    // z varies within id, and r(N) is the number of such ids (bank ea6ba628b5d75230).
+    piet::SessionState s2(workdir);
+    (void)piet::dispatch("clear", s2);
+    (void)piet::dispatch("set obs 2", s2);
+    (void)piet::dispatch("gen double id = 1", s2);
+    (void)piet::dispatch("gen double t = _n", s2);
+    (void)piet::dispatch("gen double x = _n + 4", s2);
+    (void)piet::dispatch("gen double z = _n - 1", s2);
+    const std::string rw = reasonOf(piet::dispatch("reshape wide x, i(id) j(t)", s2));
+    const std::string re = reasonOf(piet::dispatch("reshape error", s2));
+    const double* rn = s2.eval.rValues.find("N");
+    check(rw == "r(9)" && re == "r(0)" && rn != nullptr && *rn == 1.0,
+          "m15 S12e reshape: refused wide is r(9), `reshape error` then rc 0 with r(N) == 1. "
+          "Got " + rw + " / " + re + " / " + (rn ? std::to_string(*rn) : std::string("unset")));
+    // reshape.ado: j(year 80 81) is `reshape j year 80 81`, the value list kept in
+    // ReS_jv; long then reshapes 80 and 81 only and carries inc82 as a constant.
+    // Without a list a numeric j is the stubs' numeric suffixes: incx is carried
+    // too (FillvalW reads each suffix with real()). A string j holding a value of
+    // two words cannot name a variable: r(111) (NoSpaces).
+    auto rowsOf = [](piet::SessionState& s) {
+      piet::Datastore* d = s.datastore();
+      return d != nullptr ? d->nRows() : -1;
+    };
+    auto charOf = [](piet::SessionState& s, const std::string& name) {
+      for (const auto& c : s.characteristics)
+        if (c.varname == "_dta" && c.charname == name) return c.value;
+      return std::string("<none>");
+    };
+    piet::SessionState s3(workdir);
+    (void)piet::dispatch("clear", s3);
+    (void)piet::dispatch("set obs 2", s3);
+    (void)piet::dispatch("gen double id = _n", s3);
+    for (const char* v : {"inc80", "inc81", "inc82", "incx"})
+      (void)piet::dispatch(std::string("gen double ") + v + " = _n", s3);
+    const std::string rl = reasonOf(piet::dispatch("reshape long inc, i(id) j(year 80 81)", s3));
+    check(rl == "r(0)" && rowsOf(s3) == 4 && hasVar(s3, "inc82") && hasVar(s3, "incx") &&
+              charOf(s3, "ReS_jv") == "80 81",
+          "m15 S12e reshape long j(year 80 81): 4 rows, inc82 and incx carried, ReS_jv \"80 81\". Got " +
+              rl + " rows " + std::to_string(rowsOf(s3)) + " jv " + charOf(s3, "ReS_jv"));
+    piet::SessionState s4(workdir);
+    (void)piet::dispatch("clear", s4);
+    (void)piet::dispatch("set obs 2", s4);
+    (void)piet::dispatch("gen double id = _n", s4);
+    for (const char* v : {"inc80", "inc81", "incx"})
+      (void)piet::dispatch(std::string("gen double ") + v + " = _n", s4);
+    const std::string rx = reasonOf(piet::dispatch("reshape long inc, i(id) j(year)", s4));
+    check(rx == "r(0)" && rowsOf(s4) == 4 && hasVar(s4, "incx") && charOf(s4, "ReS_jv") == "<none>",
+          "m15 S12e reshape long: a non-numeric suffix (incx) is carried as a constant, j = 80 81. Got " +
+              rx + " rows " + std::to_string(rowsOf(s4)));
+    piet::SessionState s5(workdir);
+    (void)piet::dispatch("clear", s5);
+    (void)piet::dispatch("set obs 2", s5);
+    (void)piet::dispatch("gen double id = 1", s5);
+    (void)piet::dispatch("gen str5 g = cond(_n == 1, \"x y\", \"z\")", s5);
+    (void)piet::dispatch("gen double a = _n", s5);
+    check(reasonOf(piet::dispatch("reshape wide a, i(id) j(g) string", s5)) == "r(111)" &&
+              !hasVar(s5, "ax y"),
+          "m15 S12e reshape wide: a string j value with a space is r(111), the data unchanged");
+    // reshape.ado's order of checks (no bank cell; reshape.ado's first data check
+    // runs before the j values are read): a string j that is blank somewhere, or
+    // has a value with a leading or trailing blank, is r(498) ahead of the
+    // r(111) for a value with a space; `" d"` never names a variable `x d`.
+    auto wideOn = [&](piet::SessionState& t, const char* v1, const char* v2, const char* extra) {
+      (void)piet::dispatch("clear", t);
+      (void)piet::dispatch("set obs 3", t);
+      (void)piet::dispatch("gen double id = cond(_n < 3, 1, 2)", t);
+      (void)piet::dispatch(std::string("gen str5 s = cond(_n == 1, \"") + v1 + "\", cond(_n == 2, \"" +
+                               v2 + "\", \"c\"))",
+                           t);
+      (void)piet::dispatch("gen double x = _n", t);
+      if (extra[0] != '\0') (void)piet::dispatch(extra, t);
+    };
+    {
+      piet::SessionState t(workdir);
+      wideOn(t, "a b", "", "");
+      const std::string r1 = reasonOf(piet::dispatch("reshape wide x, i(id) j(s) string", t));
+      piet::SessionState u(workdir);
+      wideOn(u, "a b", " d", "");
+      const std::string r2 = reasonOf(piet::dispatch("reshape wide x, i(id) j(s) string", u));
+      piet::SessionState w(workdir);
+      wideOn(w, "b", "d ", "");
+      const std::string r3 = reasonOf(piet::dispatch("reshape wide x, i(id) j(s) string", w));
+      check(r1 == "r(498)" && r2 == "r(498)" && r3 == "r(498)" && hasVar(w, "s") && !hasVar(w, "xd "),
+            "m15 S12e reshape wide: a blank or padded string j is r(498) before the space check. Got " +
+                r1 + " / " + r2 + " / " + r3);
+    }
+    // `_merge` is refused only by the memory route (favor(memory) / favor(space)),
+    // whose program joins its pieces with merge; the default route, favor(speed)
+    // (the bank's c(reshape_favor) is "speed"), goes through Stata's Mata reshape,
+    // which has no `_merge` check, and reshapes it as any other constant
+    // (coordinator ruling, m15 S12e round 3).
+    {
+      piet::SessionState t(workdir);
+      wideOn(t, "a", "a", "gen byte _merge = 1");
+      (void)piet::dispatch("replace s = \"d\" in 2", t);
+      const std::string rm = reasonOf(piet::dispatch("reshape wide x, i(id) j(s) string favor(memory)", t));
+      const std::string rs = reasonOf(piet::dispatch("reshape wide x, i(id) j(s) string", t));
+      check(rm == "r(110)" && rs == "r(0)" && hasVar(t, "xd") && hasVar(t, "_merge"),
+            "m15 S12e reshape wide: _merge is r(110) under favor(memory) only. Got " + rm + " / " + rs);
+    }
+    // A numeric j from the names is real() of the suffix, and the column is then
+    // sought under that number's own text: x01 x02 give j = 1 2, x1 and x2 are
+    // not found (x all missing, a byte), x01 x02 are carried; y1e1 gives j = 10.
+    {
+      piet::SessionState t(workdir);
+      (void)piet::dispatch("clear", t);
+      (void)piet::dispatch("set obs 1", t);
+      (void)piet::dispatch("gen double id = 1", t);
+      (void)piet::dispatch("gen double x01 = 5", t);
+      (void)piet::dispatch("gen double x02 = 6", t);
+      const std::string rr = reasonOf(piet::dispatch("reshape long x, i(id) j(m)", t));
+      double m1 = -1, m2 = -1, x1 = 0;
+      piet::Datastore* d = t.datastore();
+      if (d != nullptr && d->has("m") && d->has("x") && d->dtype("x") == "f64" && d->nRows() == 2) {
+        m1 = d->col("m").f64()[0];
+        m2 = d->col("m").f64()[1];
+        x1 = d->col("x").f64()[0];
+      }
+      check(rr == "r(0)" && m1 == 1 && m2 == 2 && std::isnan(x1) && hasVar(t, "x01") && hasVar(t, "x02"),
+            "m15 S12e reshape long: x01 x02 give j = 1 2 with x missing and x01/x02 carried. Got " + rr +
+                " m " + std::to_string(m1) + "," + std::to_string(m2));
+      piet::SessionState u(workdir);
+      (void)piet::dispatch("clear", u);
+      (void)piet::dispatch("set obs 1", u);
+      (void)piet::dispatch("gen double id = 1", u);
+      (void)piet::dispatch("gen double y1e1 = 7", u);
+      (void)piet::dispatch("gen double y5 = 8", u);
+      (void)piet::dispatch("reshape long y, i(id) j(k)", u);
+      piet::Datastore* e = u.datastore();
+      const bool ok = e != nullptr && e->nRows() == 2 && e->has("k") && e->col("k").f64()[1] == 10 &&
+                      std::isnan(e->col("y").f64()[1]) && e->has("y1e1");
+      check(ok, "m15 S12e reshape long: y1e1 gives j = 10 (y10 not found), y1e1 carried");
+    }
+    // Wide on a j value list names its columns by the listed text: j(t 01 2)
+    // makes x01 from the rows with t == 1 (reshape names each new variable from
+    // the value as typed).
+    {
+      piet::SessionState t(workdir);
+      (void)piet::dispatch("clear", t);
+      (void)piet::dispatch("set obs 2", t);
+      (void)piet::dispatch("gen double id = 1", t);
+      (void)piet::dispatch("gen double t = _n", t);
+      (void)piet::dispatch("gen double x = 10 * _n", t);
+      const std::string rr = reasonOf(piet::dispatch("reshape wide x, i(id) j(t 01 2)", t));
+      check(rr == "r(0)" && hasVar(t, "x01") && hasVar(t, "x2") && !hasVar(t, "x1"),
+            "m15 S12e reshape wide j(t 01 2): the columns are x01 and x2. Got " + rr);
+    }
+  }
+
+  // --- splitsample balance() and rround (m15 S12e; every assignment matched
+  // Stata's saved after-datasets for bank cells 36cc08914683ad78,
+  // 301512dcb047a36d, 03ba066acb7de7a2, 8e42e49e190d327f).
+  {
+    auto reasonOf = [](const nlohmann::ordered_json& blocks) -> std::string {
+      for (const auto& b : blocks)
+        if (b.is_object() && b.value("type", std::string()) == "error")
+          return b.contains("reason") && b["reason"].is_string() ? b["reason"].get<std::string>()
+                                                                  : std::string("r(?)");
+      return std::string("r(0)");
+    };
+    auto rNum = [](piet::SessionState& s, const char* k) {
+      const double* p = s.eval.rValues.find(k);
+      return p ? *p : std::nan("");
+    };
+    auto countIf = [&](piet::SessionState& s, const std::string& cond) {
+      (void)piet::dispatch("count if " + cond, s);
+      return rNum(s, "N");
+    };
+    // balance(b): a group of 4 splits 2/2, a group of 2 splits 1/1 (round(.5*G)).
+    piet::SessionState s(workdir);
+    (void)piet::dispatch("clear", s);
+    (void)piet::dispatch("set obs 6", s);
+    (void)piet::dispatch("gen double b = cond(_n <= 4, 1, 2)", s);
+    const std::string rb = reasonOf(piet::dispatch("splitsample, generate(g) nsplit(2) balance(b) rseed(1)", s));
+    const double ns = rNum(s, "n_samples");
+    check(rb == "r(0)" && ns == 2.0 && countIf(s, "b == 1 & g == 1") == 2.0 &&
+              countIf(s, "b == 2 & g == 1") == 1.0,
+          "m15 S12e splitsample balance(): each balance group splits evenly, r(n_samples) 2. Got " + rb);
+    // rround: 7 units dealt 1 2 3 1 2 3 1, then the labels permuted: sizes 3, 2, 2.
+    piet::SessionState s2(workdir);
+    (void)piet::dispatch("clear", s2);
+    (void)piet::dispatch("set obs 7", s2);
+    const std::string rr = reasonOf(piet::dispatch("splitsample, generate(g) nsplit(3) rseed(1) rround", s2));
+    const double c1 = countIf(s2, "g == 1"), c2 = countIf(s2, "g == 2"), c3 = countIf(s2, "g == 3");
+    check(rr == "r(0)" && c1 + c2 + c3 == 7.0 && std::max({c1, c2, c3}) == 3.0 &&
+              std::min({c1, c2, c3}) == 2.0,
+          "m15 S12e splitsample rround: subsample sizes 3/2/2. Got " + rr);
+    // rround needs integer split() (bank 83403e406d88484d r(126)).
+    check(reasonOf(piet::dispatch("splitsample, generate(h) split(.5 .5) rseed(1) rround", s2)) == "r(126)",
+          "m15 S12e splitsample rround: non-integer split() is r(126)");
+    // by-prefixed byable ados (m15 S12e): distinct per group sees the group's
+    // rows, not a positional range (bank 3f82fb32df61b0f7: Domestic mpg 52/17);
+    // assert runs per group with no output (9536fce416bcdafc); sample draws
+    // within groups (317fec5ba90dc130); missings' destructive subcommands refuse
+    // the prefix, r(190).
+    {
+      piet::SessionState sb(workdir);
+      (void)piet::dispatch("clear", sb);
+      (void)piet::dispatch("set obs 8", sb);
+      (void)piet::dispatch("gen double grp = _n > 4", sb);
+      (void)piet::dispatch("gen double v = 1", sb);
+      (void)piet::dispatch("gen double w = cond(_n <= 4, _n, 9)", sb);
+      const nlohmann::ordered_json db = piet::dispatch("bysort grp: distinct v w", sb);
+      std::string firstTable;
+      for (const auto& b : db)
+        if (b.is_object() && b.value("type", std::string()) == "display" &&
+            b.value("text", std::string()).find("distinct") != std::string::npos) {
+          firstTable = b.value("text", std::string());
+          break;
+        }
+      check(reasonOf(db) == "r(0)" &&
+                firstTable.find("     w |          4          4") != std::string::npos &&
+                rNum(sb, "ndistinct") == 1.0,
+            "m15 S12e by: distinct: group 0's w is 4 of 4 distinct (a positional replay of "
+            "`in 1/4` after the sort on v reads group 1's constant w, 4 of 1); the last "
+            "group's r(ndistinct) is 1. Got `" + firstTable + "`");
+      check(reasonOf(piet::dispatch("bysort grp: assert w > 0", sb)) == "r(0)",
+            "m15 S12e by: assert runs per group");
+      // by: assert counts _n, _N and x[k] within the group, every group's
+      // contradictions summed over the whole data (bank 0311bef8d30cd2e3 `by
+      // foreign, sort: assert price > 3291`: "1 contradiction in 74 observations").
+      check(reasonOf(piet::dispatch("by grp: assert _N == 4", sb)) == "r(0)" &&
+                reasonOf(piet::dispatch("by grp: assert _n <= 4", sb)) == "r(0)" &&
+                reasonOf(piet::dispatch("by grp: assert v[_n] == v", sb)) == "r(0)",
+            "m15 S12e by: assert _N == 4 / _n <= 4 / v[_n] == v hold within groups of 4");
+      const nlohmann::ordered_json bf = piet::dispatch("by grp: assert w == w[1]", sb);
+      std::string bfMsg;
+      for (const auto& b : bf)
+        if (b.is_object() && b.value("type", std::string()) == "error")
+          bfMsg = b.value("message", std::string());
+      check(reasonOf(bf) == "r(9)" && bfMsg.rfind("3 contradictions in 8 observations", 0) == 0,
+            "m15 S12e by: assert w == w[1]: group 0's w 1..4 has 3 contradictions, reported over "
+            "all 8 observations, r(9). Got " + reasonOf(bf) + " `" + bfMsg + "`");
+      // The observations are those the claim was tested on: `if` (within each
+      // group under by:) and `in` apply ([D] assert: `by idcode (year), sort:
+      // assert age>=age[_n-1]+1 if _n>1` counts the _n>1 rows; bank
+      // 93e6761e898d5179: `assert x > 2 in 1/3` on 4 rows is "2 contradictions in
+      // 3 observations").
+      auto msgOf = [](const nlohmann::ordered_json& blocks) {
+        for (const auto& b : blocks)
+          if (b.is_object() && b.value("type", std::string()) == "error")
+            return b.value("message", std::string());
+        return std::string();
+      };
+      const std::string m1 = msgOf(piet::dispatch("by grp: assert w == w[1] if _n > 1", sb));
+      const std::string m2 = msgOf(piet::dispatch("assert _n > 100 in 1/3", sb));
+      const std::string m3 = msgOf(piet::dispatch("assert _n > 100 if _n <= 2", sb));
+      check(m1.rfind("3 contradictions in 6 observations", 0) == 0 &&
+                m2.rfind("3 contradictions in 3 observations", 0) == 0 &&
+                m3.rfind("2 contradictions in 2 observations", 0) == 0,
+            "m15 S12e assert: the observations count applies if and in. Got `" + m1 + "` `" + m2 +
+                "` `" + m3 + "`");
+      check(reasonOf(piet::dispatch("bysort grp: missings dropobs v", sb)) == "r(190)",
+            "m15 S12e by: missings dropobs is r(190)");
+      // missings table heads its tabulation with the count's label in the stub
+      // (bank fc0610a04e72abb3: "# of" / "missing" / "values"), not the scratch name.
+      {
+        piet::SessionState smt(workdir);
+        (void)piet::dispatch("clear", smt);
+        (void)piet::dispatch("set obs 3", smt);
+        (void)piet::dispatch("gen double x = cond(_n == 2, ., _n)", smt);
+        std::string stub, var0;
+        for (const auto& b : piet::dispatch("missings table", smt))
+          if (b.is_object() && b.value("type", std::string()) == "tabulate") {
+            if (b.contains("stub_lines")) stub = b["stub_lines"].dump();
+            if (b.contains("vars") && !b["vars"].empty()) var0 = b["vars"][0].get<std::string>();
+          }
+        check(stub == "[\"# of\",\"missing\",\"values\"]" && var0 == "# of missing values",
+              "m15 S12e missings table: stub lines # of / missing / values. Got " + stub + " " + var0);
+      }
+      const std::string rs = reasonOf(piet::dispatch("bysort grp: sample 50", sb));
+      check(rs == "r(0)" && countIf(sb, "grp == 0") == 2.0 && countIf(sb, "grp == 1") == 2.0,
+            "m15 S12e by: sample 50 keeps half of each group. Got " + rs);
+    }
+    // sample draws from the session stream as sample.ado does and leaves the rows
+    // in its sort order (the method matched Stata's saved datasets row for row on
+    // bank cells d5063e0df5c93ee6, 2876e3b323fa4444, 4514d312ccb400bb, ...): on
+    // ids 1..10 with seed 1, `sample 50` leaves 4 8 1 2 5.
+    {
+      piet::SessionState sp(workdir);
+      (void)piet::dispatch("clear", sp);
+      (void)piet::dispatch("set obs 10", sp);
+      (void)piet::dispatch("gen double id = _n", sp);
+      (void)piet::dispatch("set seed 1", sp);
+      (void)piet::dispatch("sample 50", sp);
+      std::string ids;
+      for (int k = 1; k <= 5; ++k) {
+        (void)piet::dispatch("scalar __sp = id[" + std::to_string(k) + "]", sp);
+        ids += (k > 1 ? " " : "") + sp.eval.scalars.get("__sp", "?");
+      }
+      check(ids == "4 8 1 2 5", "m15 S12e sample 50 (seed 1, 10 rows) leaves ids 4 8 1 2 5 in that "
+                                "order. Got " + ids);
+    }
+    // collapse: a statistic that overflows a double is missing, not inf (bank
+    // 2653ad5316622224: sd of 1e300 2e300 3e300 is .; the mean 2e300 stays).
+    {
+      piet::SessionState sc(workdir);
+      (void)piet::dispatch("clear", sc);
+      (void)piet::dispatch("set obs 3", sc);
+      (void)piet::dispatch("gen double x = _n * 1e300", sc);
+      const std::string rc = reasonOf(piet::dispatch("collapse (mean) m=x (sd) s=x", sc));
+      check(rc == "r(0)" && countIf(sc, "missing(s)") == 1.0 && countIf(sc, "m == 2e300") == 1.0,
+            "m15 S12e collapse: an overflowing sd is missing and the mean is 2e300. Got " + rc);
+    }
+    // mkspline's cubic basis is c(type), its working variables too: under the
+    // factory float, auto's first row (mpg 22, domestic) gets s2 0x1.37f54ep+1 and
+    // s3 0x1.3248d2p-2 from `mkspline s = mpg if foreign==0, cubic nknots(4)`, the
+    // values of Stata's saved dataset (bank 19b58202851d495b); under `set type
+    // double` s3 is the double 0x1.3248d1dca2e1dp-2.
+    {
+      std::string autoDta = std::string(selftestSourceFile());
+      const auto pos = autoDta.rfind("/piet/native/src/selftest.cpp");
+      autoDta = pos == std::string::npos
+                    ? std::string("tests/validate/dta_fixtures/auto_118.dta")
+                    : autoDta.substr(0, pos) + "/tests/validate/dta_fixtures/auto_118.dta";
+      if (!std::ifstream(cecon::to_native_path(autoDta)).good()) {
+        const char* vd = std::getenv("COBRA_VALIDATE_DIR");
+        autoDta = std::string(vd ? std::string(vd) : selftestValidateDir()) +
+                  "/dta_fixtures/auto_118.dta";
+      }
+      if (!std::ifstream(cecon::to_native_path(autoDta)).good()) {
+        skip("m15 S12e mkspline float basis", "auto fixture not found at " + autoDta);
+      } else {
+        auto firstOf = [](piet::SessionState& s, const char* v) {
+          piet::Datastore* d = s.datastore();
+          return d != nullptr && d->has(v) && d->nRows() > 0 ? d->col(v).f64()[0] : std::nan("");
+        };
+        piet::SessionState sm(workdir);
+        (void)piet::dispatch("use \"" + autoDta + "\", clear", sm);
+        (void)piet::dispatch("mkspline s = mpg if foreign==0, cubic nknots(4)", sm);
+        (void)piet::dispatch("set type double", sm);
+        (void)piet::dispatch("mkspline d = mpg if foreign==0, cubic nknots(4)", sm);
+        (void)piet::dispatch("set type float", sm);
+        check(firstOf(sm, "s2") == 0x1.37f54ep+1 && firstOf(sm, "s3") == 0x1.3248d2p-2 &&
+                  firstOf(sm, "d3") == 0x1.3248d1dca2e1dp-2,
+              "m15 S12e mkspline cubic: float basis equals Stata's s2/s3 on row 1 and the "
+              "double basis under set type double. Got s3 " +
+                  std::to_string(firstOf(sm, "s3")) + " d3 " + std::to_string(firstOf(sm, "d3")));
+        // Two typed knots (mkspline.ado accepts at least 2): the basis is x alone,
+        // k1 = price, no k2, r(N_knots) 2 (no bank cell; the ado's rule).
+        const std::string r2k =
+            reasonOf(piet::dispatch("mkspline k = price, cubic knots(4000 8000)", sm));
+        const double* nkp = sm.eval.rValues.find("N_knots");
+        const double nk = nkp != nullptr ? *nkp : -1.0;  // copied: count replaces r()
+        (void)piet::dispatch("count if k1 == price", sm);
+        const double* same = sm.eval.rValues.find("N");
+        piet::Datastore* kd = sm.datastore();
+        check(r2k == "r(0)" && nk == 2.0 && same != nullptr && *same == 74.0 &&
+                  kd != nullptr && kd->has("k1") && !kd->has("k2"),
+              "m15 S12e mkspline cubic knots(4000 8000): k1 = price only, r(N_knots) 2. Got " + r2k);
+      }
+    }
+    // save / saveold into a folder that takes no new file: Stata's `file X could not be opened`
+    // r(603), the file as typed, as for a folder that does not exist and as zipsave answers
+    // (bank d931c88eeb0ca7f5's PIET r(1) "save: failed writing" on the read-only fixture copy;
+    // m15 S12 follow-up). Nothing is left in the folder. Skipped when the folder stays
+    // writable (a root run ignores the mode).
+    {
+      namespace fs = std::filesystem;
+      const std::string ro = workdir + "/m15_s12fu_readonly";
+      std::error_code rec;
+      fs::remove_all(ro, rec);
+      fs::create_directories(ro, rec);
+      fs::permissions(ro, fs::perms::owner_read | fs::perms::owner_exec, rec);
+      const bool stillWritable = static_cast<bool>(std::ofstream(ro + "/probe"));
+      if (stillWritable) {
+        std::printf("[selftest] note: %s stays writable; the save r(603) arm is skipped\n",
+                    ro.c_str());
+      } else {
+        piet::SessionState sr(workdir);
+        (void)piet::dispatch("clear", sr);
+        (void)piet::dispatch("set obs 2", sr);
+        (void)piet::dispatch("gen double x = _n", sr);
+        for (const std::string& line :
+             {"save \"" + ro + "/s.dta\"", "save \"" + ro + "/s.dta\", replace",
+              "saveold \"" + ro + "/s.dta\"", "save \"" + ro + "/s.hbin\""}) {
+          const nlohmann::ordered_json r = piet::dispatch(line, sr);
+          std::string msg;
+          for (const auto& b : r)
+            if (b.is_object() && b.value("type", std::string()) == "error")
+              msg = b.value("message", std::string());
+          const std::string typed = line.substr(line.find('"') + 1,
+                                                line.rfind('"') - line.find('"') - 1);
+          check(reasonOf(r) == "r(603)" && msg == "file " + typed + " could not be opened",
+                "m15 S12 follow-up: `" + line + "` into a read-only folder is r(603) `file " +
+                    typed + " could not be opened`. Got " + reasonOf(r) + " `" + msg + "`");
+        }
+        std::size_t left = 0;
+        for (auto it = fs::directory_iterator(ro, rec); !rec && it != fs::directory_iterator();
+             it.increment(rec))
+          ++left;
+        check(left == 0, "m15 S12 follow-up: a refused save leaves nothing in the read-only folder");
+      }
+      fs::permissions(ro, fs::perms::owner_all, rec);
+      fs::remove_all(ro, rec);
+    }
+    // save / saveold, replace over an existing file the system marks read-only: Stata's
+    // r(608) `file X is read-only; cannot be modified or erased` ([P] error 608, the words
+    // bank 69be011c / 510e6471 show for erase / rm), the file as typed; the file keeps its
+    // bytes. Without replace it is still r(602). Skipped when the file stays writable (a
+    // root run ignores the mode). (m15 S12 follow-up)
+    {
+      namespace fs = std::filesystem;
+      const std::string dir = workdir + "/m15_s12fu_rofile";
+      std::error_code rec;
+      fs::remove_all(dir, rec);
+      fs::create_directories(dir, rec);
+      const std::string f = dir + "/r.dta";
+      { std::ofstream(f, std::ios::binary) << "keep"; }
+      fs::permissions(f, fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read, rec);
+      if (static_cast<bool>(std::ofstream(f, std::ios::app))) {
+        std::printf("[selftest] note: %s stays writable; the save r(608) arm is skipped\n", f.c_str());
+      } else {
+        piet::SessionState sr(workdir);
+        (void)piet::dispatch("clear", sr);
+        (void)piet::dispatch("set obs 2", sr);
+        (void)piet::dispatch("gen double x = _n", sr);
+        auto errOf = [](const nlohmann::ordered_json& r) {
+          std::string msg = "(none)";
+          for (const auto& b : r)
+            if (b.is_object() && b.value("type", std::string()) == "error")
+              msg = b.value("reason", std::string("r(?)")) + " " + b.value("message", std::string());
+          return msg;
+        };
+        const std::string want = "r(608) file " + f + " is read-only; cannot be modified or erased";
+        for (const std::string& line :
+             {"save \"" + f + "\", replace", "saveold \"" + f + "\", replace version(13)"}) {
+          const std::string got = errOf(piet::dispatch(line, sr));
+          check(got == want, "m15 S12 follow-up: `" + line + "` over a read-only file is `" + want +
+                                 "`. Got `" + got + "`");
+        }
+        const std::string noRep = errOf(piet::dispatch("save \"" + f + "\"", sr));
+        check(noRep.rfind("r(602) ", 0) == 0,
+              "m15 S12 follow-up: save over a read-only file without replace is still r(602). Got " + noRep);
+        (void)piet::dispatch("clear", sr);
+        const std::string empty = errOf(piet::dispatch("save \"" + f + "\", replace emptyok", sr));
+        check(empty == want, "m15 S12 follow-up: `save, replace emptyok` with nothing in memory over a "
+                             "read-only file is `" + want + "`. Got `" + empty + "`");
+        std::ifstream in(f, std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::size_t entries = 0;
+        for (auto it = fs::directory_iterator(dir, rec); !rec && it != fs::directory_iterator(); it.increment(rec))
+          ++entries;
+        check(bytes == "keep" && entries == 1,
+              "m15 S12 follow-up: a refused save leaves the read-only file's bytes and nothing else. Got `" +
+                  bytes + "`, " + std::to_string(entries) + " entries");
+      }
+      fs::permissions(f, fs::perms::owner_all, rec);
+      fs::remove_all(dir, rec);
+    }
+    // save into a writable folder under a long but valid name (245 + ".dta" bytes) saves: the
+    // sibling temp's own name must not push past the folder's name-length limit. A name past
+    // that limit still fails, with the system's own cause rather than the r(603) of a folder
+    // that takes no new file. (m15 S12 follow-up; no bank cell.)
+    {
+      namespace fs = std::filesystem;
+      const std::string dir = workdir + "/m15_s12fu_longname";
+      std::error_code lec;
+      fs::remove_all(dir, lec);
+      fs::create_directories(dir, lec);
+      piet::SessionState sl(workdir);
+      (void)piet::dispatch("clear", sl);
+      (void)piet::dispatch("set obs 2", sl);
+      (void)piet::dispatch("gen double x = _n", sl);
+      const std::string longOk = dir + "/" + std::string(245, 'a') + ".dta";
+      const std::string rOk = reasonOf(piet::dispatch("save \"" + longOk + "\"", sl));
+      check(rOk == "r(0)" && fs::exists(longOk, lec),
+            "m15 S12 follow-up: save under a 249-byte file name saves. Got " + rOk);
+      const std::string rLong = reasonOf(piet::dispatch("save \"" + dir + "/" + std::string(300, 'b') + ".dta\"", sl));
+      check(rLong != "r(0)" && rLong != "r(603)",
+            "m15 S12 follow-up: save under a 304-byte file name fails with the system's cause, not r(603). Got " +
+                rLong);
+      std::size_t entries = 0;
+      for (auto it = fs::directory_iterator(dir, lec); !lec && it != fs::directory_iterator(); it.increment(lec))
+        ++entries;
+      check(entries == 1, "m15 S12 follow-up: the long-name saves leave only the saved file. Got " +
+                              std::to_string(entries) + " entries");
+      fs::remove_all(dir, lec);
+    }
+    // frames save / frames use: the .dtas frameset round trip. The archive holds
+    // .frameinfo ("*! VERSION 1", "*! COMPLEVEL 1", "g g~0000 118"), g~0000.hdr
+    // and g~0000.dta, as Stata's own f2file.dtas (bank 9e78e3cb38b34054); use
+    // brings the frame back unchanged and lists it, r(frames) and r(fn).
+    {
+      piet::SessionState sf(workdir);
+      (void)piet::dispatch("clear", sf);
+      (void)piet::dispatch("set obs 1", sf);
+      (void)piet::dispatch("gen double keep = 1", sf);
+      (void)piet::dispatch("frame create g", sf);
+      (void)piet::dispatch("frame g: set obs 3", sf);
+      (void)piet::dispatch("frame g: gen double x = _n * 2", sf);
+      const std::string file = workdir + "/m15_s12e_set.dtas";
+      std::error_code fec;
+      std::filesystem::remove(file, fec);
+      const std::string rsave =
+          reasonOf(piet::dispatch("frames save \"" + workdir + "/m15_s12e_set\", frames(g)", sf));
+      const std::string* first = sf.eval.rStrings.find("first");
+      check(rsave == "r(0)" && first != nullptr && *first == "g",
+            "m15 S12e frames save: writes the frameset, r(first) g. Got " + rsave);
+      (void)piet::dispatch("frame drop g", sf);
+      const nlohmann::ordered_json use = piet::dispatch("frames use \"" + file + "\"", sf);
+      std::string listing;
+      for (const auto& b : use)
+        if (b.is_object() && b.value("type", std::string()) == "display")
+          listing = b.value("text", std::string());
+      (void)piet::dispatch("frame g: count if x == _n * 2", sf);
+      const double* nOk = sf.eval.rValues.find("N");
+      check(reasonOf(use) == "r(0)" && listing == "  g  3 x 1" && nOk != nullptr && *nOk == 3.0,
+            "m15 S12e frames use: frame g comes back with its 3 rows, listed `  g  3 x 1`. Got `" +
+                listing + "`");
+      check(reasonOf(piet::dispatch("frames use \"" + file + "\"", sf)) == "r(4)" &&
+                reasonOf(piet::dispatch("frames save \"" + workdir + "/m15_s12e_set\", frames(g)",
+                                        sf)) == "r(602)",
+            "m15 S12e frames use/save: a frame already in memory is r(4); an existing file "
+            "without replace is r(602)");
+      // frame_save.ado declares COMPlevel(numlist integer >=0 <10 max=1 min=1):
+      // 12 is r(125), 1.5 r(126), `x` r(121), `1 2` r(123).
+      const std::string base =
+          "frames save \"" + workdir + "/m15_s12e_cl\", frames(g) replace complevel(";
+      const std::string c12 = reasonOf(piet::dispatch(base + "12)", sf));
+      const std::string c15 = reasonOf(piet::dispatch(base + "1.5)", sf));
+      const std::string cx = reasonOf(piet::dispatch(base + "x)", sf));
+      const std::string c2 = reasonOf(piet::dispatch(base + "1 2)", sf));
+      check(c12 == "r(125)" && c15 == "r(126)" && cx == "r(121)" && c2 == "r(123)",
+            "m15 S12e frames save complevel(): 12/1.5/x/`1 2` are r(125)/r(126)/r(121)/r(123). Got " +
+                c12 + " " + c15 + " " + cx + " " + c2);
+      std::filesystem::remove(workdir + "/m15_s12e_cl.dtas", fec);
+      // Lists of frame names are written `a and b`, `a, b, and c` (frames_util's
+      // list format): two frames already in memory are "Frames default and g are".
+      (void)piet::dispatch(
+          "frames save \"" + workdir + "/m15_s12e_set\", frames(default g) replace", sf);
+      std::string conflict;
+      for (const auto& b : piet::dispatch("frames use \"" + file + "\"", sf))
+        if (b.is_object() && b.value("type", std::string()) == "error")
+          conflict = b.value("message", std::string());
+      std::string dupl;
+      for (const auto& b : piet::dispatch(
+               "frames save \"" + workdir + "/m15_s12e_cl\", frames(g default g default)", sf))
+        if (b.is_object() && b.value("type", std::string()) == "error")
+          dupl = b.value("message", std::string());
+      check(conflict.find("Frames default and g are already in memory") != std::string::npos &&
+                dupl.find("Frames g and default are listed more than once") != std::string::npos,
+            "m15 S12e frames: name lists read `default and g`. Got `" + conflict + "` `" + dupl + "`");
+      std::filesystem::remove(file, fec);
+    }
+    // drawnorm, forcepsd: the repaired r(C) is L*diag(Ev)*L', both axes named by
+    // the matrix's rows (bank b1ea1dee59063ffe: columns r1 r2).
+    {
+      piet::SessionState sd(workdir);
+      (void)piet::dispatch("clear", sd);
+      (void)piet::dispatch("set obs 5", sd);
+      (void)piet::dispatch("matrix B = (1, 2 \\ 2, 1)", sd);
+      (void)piet::dispatch("set seed 1", sd);
+      const std::string rd = reasonOf(piet::dispatch("drawnorm z1 z2, cov(B) forcepsd", sd));
+      std::string cols;
+      for (const auto& [nm, mat] : sd.eval.rMatrices)
+        if (nm == "C")
+          for (const auto& c : mat.colnames) cols += (cols.empty() ? "" : " ") + c;
+      check(rd == "r(0)" && cols == "r1 r2",
+            "m15 S12e drawnorm forcepsd: r(C) columns are r1 r2. Got " + rd + " `" + cols + "`");
+    }
+    // fillmissing leaves describe's r(), counting its sample tempvar, when it stops
+    // at the with() check (bank 399e896165ce156b: r(k) 13 on 12 variables).
+    {
+      piet::SessionState sf(workdir);
+      (void)piet::dispatch("clear", sf);
+      (void)piet::dispatch("set obs 3", sf);
+      (void)piet::dispatch("gen double x = .", sf);
+      (void)piet::dispatch("gen double y = 1", sf);
+      const std::string rf = reasonOf(piet::dispatch("fillmissing x, with(zzz)", sf));
+      check(rf == "r(0)" && rNum(sf, "k") == 3.0 && rNum(sf, "N") == 3.0,
+            "m15 S12e fillmissing with(zzz): rc 0 with r(k) 3 (2 variables + the tempvar). Got " +
+                rf + " k=" + std::to_string(rNum(sf, "k")));
+    }
+    // m15 S12e qualifiers and small commands (each matched Stata's saved data):
+    {
+      piet::SessionState sq(workdir);
+      (void)piet::dispatch("clear", sq);
+      (void)piet::dispatch("set obs 4", sq);
+      (void)piet::dispatch("gen double p = 5 - _n", sq);
+      (void)piet::dispatch("gen str4 s = cond(_n <= 2, \"b\", \"a\")", sq);
+      // sort in 1/3 orders rows 1-3 only (bank c492bd60087cd3c0): p = 2 3 4 1
+      (void)piet::dispatch("sort p in 1/3", sq);
+      (void)piet::dispatch("scalar __q = p[1]*1000 + p[2]*100 + p[3]*10 + p[4]", sq);
+      check(sq.eval.scalars.get("__q", "?") == "2341",
+            "m15 S12e sort in 1/3: rows 1-3 sorted, row 4 kept. Got " + sq.eval.scalars.get("__q", "?"));
+      // encode in 2/3: the label holds only the sample's strings (bank 1e998cf5448501e9);
+      // after the sort above s = a b b a, so rows 2-3 carry "b" alone
+      (void)piet::dispatch("encode s in 2/3, gen(e)", sq);
+      const auto set = sq.labelDefs.find("e");
+      check(set != sq.labelDefs.end() && set->second.size() == 1,
+            "m15 S12e encode in 2/3: one label (the sample's strings only)");
+      // range: evenly from 0 to 1 over 4 rows, stored as float (range.ado)
+      check(reasonOf(piet::dispatch("range r 0 1", sq)) == "r(0)" &&
+                countIf(sq, "r == float((_n-1)/3)") == 4.0,
+            "m15 S12e range r 0 1: float((_n-1)/3)");
+      check(reasonOf(piet::dispatch("range , zz", sq)) == "r(198)",
+            "m15 S12e range , zz: r(198) (bank a554eae9c24a4543)");
+      // st: option net first, then data not st (bank 8379959105ec0e32)
+      check(reasonOf(piet::dispatch("st , zz", sq)) == "r(198)" &&
+                reasonOf(piet::dispatch("st", sq)) == "r(119)",
+            "m15 S12e st: r(198) for an unknown option, r(119) on data not stset");
+      // strdist: a quoted literal with a blank is one argument (bank 8b88d5726b7a7d93);
+      // ustrdist counts characters (2 for two 2-byte characters vs none)
+      (void)piet::dispatch("strdist \"a b\" \"a b\"", sq);
+      check(rNum(sq, "d") == 0.0, "m15 S12e strdist \"a b\" \"a b\": d 0");
+      (void)piet::dispatch("ustrdist \"\xc3\xa9\xc3\xa9\" \"\"", sq);
+      check(rNum(sq, "d") == 2.0, "m15 S12e ustrdist: two characters, d 2 (strdist would say 4)");
+      // _pctile n(#) is nquantiles(#) (bank 46c5f25a8a3d7ca7)
+      check(reasonOf(piet::dispatch("_pctile p, n(2)", sq)) == "r(0)",
+            "m15 S12e _pctile p, n(2) runs");
+      // bs / ca / sw with no results: r(301) (banks 08dfec863833f8f1, 1b99e6d596c929f6)
+      check(reasonOf(piet::dispatch("bs , zz", sq)) == "r(301)" &&
+                reasonOf(piet::dispatch("ca , zz", sq)) == "r(301)" &&
+                reasonOf(piet::dispatch("sw , zz", sq)) == "r(301)",
+            "m15 S12e bs/ca/sw replay without results: r(301)");
+      check(reasonOf(piet::dispatch("join , zz", sq)) == "r(198)",
+            "m15 S12e join , zz: r(198) (bank ffd8950c0237ed08)");
+    }
+    // bsample 3, weight(w) on ids 1-5 with seed 3: Stata lists ids 2 4 5 1 3 with
+    // weights 1 0 0 0 2 (vs-stata bank 1cafeba755211e00, its own `list` output).
+    {
+      piet::SessionState sb(workdir);
+      (void)piet::dispatch("clear", sb);
+      (void)piet::dispatch("set obs 5", sb);
+      (void)piet::dispatch("gen id = _n", sb);
+      (void)piet::dispatch("set seed 3", sb);
+      (void)piet::dispatch("gen w = .", sb);
+      (void)piet::dispatch("bsample 3, weight(w)", sb);
+      std::string got;
+      for (int k = 1; k <= 5; ++k) {
+        (void)piet::dispatch("scalar __b = id[" + std::to_string(k) + "]*10 + w[" + std::to_string(k) + "]", sb);
+        got += (k > 1 ? " " : "") + sb.eval.scalars.get("__b", "?");
+      }
+      check(got == "21 40 50 10 32",
+            "m15 S12e bsample 3, weight(w): (id,w) = 21 40 50 10 32 as Stata. Got " + got);
+    }
+    // generate rbinomial(10,.3) under seed 12345: Stata's recorded stream begins
+    // 2 3 4 3 3 2 1 4 3 2 (bank scripted/random rng3_long; all 2,000 draws match).
+    {
+      piet::SessionState sr(workdir);
+      (void)piet::dispatch("clear", sr);
+      (void)piet::dispatch("set obs 10", sr);
+      (void)piet::dispatch("set seed 12345", sr);
+      const std::string rr = reasonOf(piet::dispatch("generate double b = rbinomial(10,.3)", sr));
+      std::string got;
+      for (int k = 1; k <= 10; ++k) {
+        (void)piet::dispatch("scalar __r = b[" + std::to_string(k) + "]", sr);
+        got += (k > 1 ? " " : "") + sr.eval.scalars.get("__r", "?");
+      }
+      check(rr == "r(0)" && got == "2 3 4 3 3 2 1 4 3 2",
+            "m15 S12e rbinomial(10,.3), seed 12345: Stata's stream. Got " + rr + " " + got);
+    }
+    // A negative seed seeds as its magnitude (bank 22f250d640d6dcc2).
+    (void)piet::dispatch("set seed 1", s2);
+    const std::string st1 = s2.seed.stream().state_string();
+    (void)piet::dispatch("set seed -1", s2);
+    check(s2.seed.stream().state_string() == st1,
+          "m15 S12e set seed -1 gives the state set seed 1 gives");
   }
 
   // --- order: first/last/before()/after() known; a residual option token

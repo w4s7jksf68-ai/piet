@@ -7,6 +7,8 @@
 #include "handler_declarations.h"
 #include "piet/handlers/resampling.h"
 #include "piet/regex_scans.h"
+
+#include <cctype>
 namespace piet::dispatch_detail {
 bool interceptResampling(SessionState& session,
     ojson& blocks,
@@ -26,18 +28,21 @@ bool interceptResampling(SessionState& session,
   // locals, e.g. `reps(`R')` or `: regress `depvar' x`).
   {
     dprof::Scope __z(dprof::kResample);
+    // `bs` is bootstrap's own short name (m15 S12e).
     static const std::regex reResamplePrefix(
-        R"(^\s*(bootstrap|jackknife|permute|rolling|statsby)\b(.*)$)", std::regex::icase);
+        R"(^\s*(bootstrap|bs|jackknife|permute|rolling|statsby)\b(.*)$)", std::regex::icase);
     std::smatch rm;
     // The regex runs only on a line that starts with one of its words (every
     // dispatched command came through here; piet/regex_scans.h).
     const bool mayResample = rx::mayStartWithWordCI(rawCmd, "bootstrap") ||
+                             rx::mayStartWithWordCI(rawCmd, "bs") ||
                              rx::mayStartWithWordCI(rawCmd, "jackknife") ||
                              rx::mayStartWithWordCI(rawCmd, "permute") ||
                              rx::mayStartWithWordCI(rawCmd, "rolling") ||
                              rx::mayStartWithWordCI(rawCmd, "statsby");
     if (mayResample && std::regex_match(rawCmd, rm, reResamplePrefix)) {
-      const std::string method = lower(trimWs(rm.str(1)));
+      const std::string typedMethod = lower(trimWs(rm.str(1)));
+      const std::string method = typedMethod == "bs" ? std::string("bootstrap") : typedMethod;
       std::string rest = rm.str(2);
       // The prefix colon is the first one outside quotes AND outside brackets:
       // an exp_list element `_b[treat:lower]` (an equation-striped coefficient)
@@ -57,9 +62,19 @@ bool interceptResampling(SessionState& session,
           }
         }
       }
-      // A bare `bootstrap` (no colon) is not the prefix form — let it fall
-      // through to the unsupported-command path, which is what Stata's own
-      // "command bootstrap is unrecognized" corresponds to here.
+      // A bare `bootstrap` / `bs` (no colon) replays the last bootstrap results;
+      // with no results in memory that is r(301) "last estimates not found"
+      // (vs-stata bank 08dfec863833f8f1 `bs , zzabbrprobe`). A replay of live
+      // results falls through to the unsupported-command path.
+      if (colonPos == std::string::npos && method == "bootstrap") {
+        const std::string* ecmd = session.eval.eStrings.find("cmd");
+        if (!session.eval.eLive() || ecmd == nullptr || ecmd->empty()) {
+          blocks.push_back(ojson(eval::errorBlock("engine_error", "last estimates not found",
+                                                  std::nullopt, std::nullopt, std::nullopt,
+                                                  "r(301)")));
+          return true;
+        }
+      }
       if (colonPos != std::string::npos) {
         std::string headPart = trimWs(rest.substr(0, colonPos));
         std::string innerRaw = trimWs(rest.substr(colonPos + 1));
@@ -91,8 +106,70 @@ bool interceptResampling(SessionState& session,
           return er.line;
         };
         bool failed = false;
+        // jackknife's n(exp) is evaluated after each replicate (like the exp_list),
+        // so its expression is held back from the expansion of the other options: a
+        // bare `r(N)` / `e(N)` there must not become the previous command's value.
+        // Only a local or global inside it is substituted (one pass).
+        std::string nRaw;
+        size_t nAt = std::string::npos;
+        if (method == "jackknife") {
+          int depth = 0;
+          for (size_t i = 0; i < optsRaw.size(); ++i) {
+            const char ch = optsRaw[i];
+            if (ch == '(') {
+              const bool word = depth == 0 && i >= 1 && (optsRaw[i - 1] == 'n' || optsRaw[i - 1] == 'N') &&
+                                (i == 1 || std::isspace(static_cast<unsigned char>(optsRaw[i - 2])) ||
+                                 optsRaw[i - 2] == ',');
+              if (word) {
+                int d = 1;
+                size_t j = i + 1;
+                while (j < optsRaw.size() && d > 0) {
+                  if (optsRaw[j] == '(') ++d;
+                  else if (optsRaw[j] == ')') --d;
+                  if (d > 0) ++j;
+                }
+                if (j < optsRaw.size()) {
+                  nRaw = optsRaw.substr(i + 1, j - i - 1);
+                  nAt = i + 1;
+                  optsRaw = optsRaw.substr(0, i + 1) + '\x02' + optsRaw.substr(j);
+                }
+                break;
+              }
+              ++depth;
+            } else if (ch == ')' && depth > 0) {
+              --depth;
+            }
+          }
+          if (nAt != std::string::npos && nRaw.find_first_of("`$") != std::string::npos) {
+            // A bare r( / e( reference beside the macros (`n(r(N)*`k'/2)`) stays as
+            // written: its letter rides through the pass as a control byte.
+            constexpr char kHeldR = '\x05', kHeldE = '\x06';
+            std::string held = nRaw;
+            for (size_t i = 0; i + 1 < held.size(); ++i) {
+              if ((held[i] != 'r' && held[i] != 'e') || held[i + 1] != '(') continue;
+              const char prev = i == 0 ? ' ' : held[i - 1];
+              if (std::isalnum(static_cast<unsigned char>(prev)) || prev == '_' || prev == '`' || prev == '.')
+                continue;
+              held[i] = held[i] == 'r' ? kHeldR : kHeldE;
+            }
+            eval::ExpandResult er = eval::expandPass(held, session.eval);
+            if (er.isError) {
+              blocks.push_back(er.error);
+              return true;
+            }
+            nRaw = eval::decodeVerbatim(er.line);
+            for (char& c : nRaw) {
+              if (c == kHeldR) c = 'r';
+              else if (c == kHeldE) c = 'e';
+            }
+          }
+        }
         optsRaw = expandHalf(optsRaw, &failed);
         if (failed) return true;
+        if (nAt != std::string::npos) {
+          const size_t ph = optsRaw.find('\x02');
+          if (ph != std::string::npos) optsRaw = optsRaw.substr(0, ph) + nRaw + optsRaw.substr(ph + 1);
+        }
         std::string innerCmd = expandHalf(innerRaw, &failed);
         if (failed) return true;
 

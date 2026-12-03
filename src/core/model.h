@@ -117,6 +117,31 @@ Factor intersect_factors(const Factor& a, const Factor& b);
 int64_t drop_zero_outcome_fe_cells(ModelData& md);
 
 // Data for an IV/2SLS model. Regressors are [exog, endog]; the instrument set is
+// An absorbed slope term of ivregress's absorb() (`cat#c.x`, `c.x`, `a#b#c.x#c.z`):
+// one coefficient on x per level of `group` (the factor parts combined; one level
+// when there is none), x the product of the continuous parts. `dof` is set by the
+// projection (iv_absorb_meanshift): the levels whose x is not all zero.
+struct IvAbsorbSlope {
+    std::string name;
+    Factor group;
+    std::vector<double> x;  // length n
+    int dof = 0;
+    // under dfabsorb with two categorical variables Stata posts no singletons for it
+    bool no_singletons = false;
+};
+
+// A regressor or instrument ivregress's absorb() left out of the fit
+// (iv_absorb_meanshift): its name, its block ('n' endogenous, 'x' exogenous, 'z'
+// excluded instrument kept in the list as `o.name`, 'r' excluded instrument collinear
+// with the regressors, which leaves the list) and whether it lies in the span of the
+// absorbed terms and the constant (absorbed) or was already collinear before the
+// projection.
+struct IvAbsorbOmit {
+    std::string name;
+    char block = 'x';
+    bool absorbed = true;
+};
+
 // W = [exog, excluded instruments]. All column-major, listwise-deleted jointly.
 struct IvModelData {
     int64_t n = 0;
@@ -129,6 +154,9 @@ struct IvModelData {
     // absorption annihilates can be REPORTED by name when it is omitted (§35).
     std::vector<std::string> exog_names, endog_names, inst_names;
     std::vector<Factor> fe, cluster;
+    // ivregress absorb()'s slope terms (an --fe entry with a `c.` part); only the
+    // mean-shift projection (iv_absorb_meanshift) reads them.
+    std::vector<IvAbsorbSlope> fe_slopes;
     bool has_intercept = false;
     // `ivregress ..., noconstant`: no intercept column AND no absorbed effect
     // standing in for it (the small-sample dof base is then 0, not 1).
@@ -154,9 +182,48 @@ struct IvModelData {
     // ivregress's instrument check (ivregress_check2collin): an excluded instrument
     // collinear with [endog exog constant] (or an earlier instrument) is dropped by Stata.
     bool inst_collin_check = false;
+    // [fw=] / [iw=] (ivregress, ivreg): the observation count the fit uses, Stata's
+    // int(sum(w) + .5); set by iv2sls_fit when it applies the weights (-1 = the row count).
+    double n_eff = -1.0;
+    // ivregress `perfect`: the same check against [exog constant] only, so an
+    // instrumented regressor may be its own (or a "perfect") instrument.
+    bool inst_collin_perfect = false;
     // Set by iv2sls_fit when weights meet absorbed effects: the (weighted) within
     // transform has already been applied, so the later demeaning passes are skipped.
     bool fe_absorbed = false;
+    // ivregress's absorb() (estimators/iv_absorb.h): the absorbed variables after the
+    // mean-shift projection (md.fe is then empty), and the small-sample degrees of
+    // freedom they take, the summed (levels - 1).
+    std::vector<Factor> fe_meanshifted;
+    int dof_absorbed = 0;
+    // The same degrees of freedom per absorbed variable (e(dfabsorb)), in fe order.
+    std::vector<int> dof_absorbed_each;
+    // absorb()'s terms (factors and slope terms) in the order given, for the per-term
+    // split of the exact absorbed rank under dfabsorb.
+    std::vector<std::string> absorb_term_order;
+    // The columns the projection left out, in Stata's note order (endogenous,
+    // exogenous, instruments), and the regressor names before they left: the
+    // intercept, the exogenous and the endogenous ones (e(b)'s full column list).
+    std::vector<IvAbsorbOmit> absorb_omitted;
+    std::vector<std::string> absorb_full_names;
+    // ivregress gmm (estimators/iv_absorb.h IvGmmScope): `igmm`'s iteration cap and
+    // tolerances (0 = two-step), and wmatrix(unadjusted)'s weight matrix on the
+    // demeaned residuals' variance.
+    int gmm_iterate = 0;
+    double gmm_eps = 1e-6, gmm_weps = 1e-6;
+    bool gmm_ivregress_homo = false;
+    // ivregress gmm with a cluster weight matrix: refuse (EngineError
+    // "gmm_too_few_clusters") when the clusters in the sample are fewer than the terms
+    // of ivregress's exogenous and instrument lists and the constant: the columns of
+    // [exog constant instruments], the omitted exogenous regressors and the
+    // instruments omitted among themselves (both stay in the lists as o.name), and
+    // gmm_cluster_count_base base levels (b.name) of factor terms.
+    bool gmm_cluster_count_check = false;
+    int gmm_cluster_count_base = 0;
+    // The terms of the exogenous and instrument lists as Stata's fvexpand lists them over
+    // the sample (build_iv_model): a factor term every combination of its parts'
+    // (selected) levels, base and empty cells included; any other term one. -1: not set.
+    int64_t fv_listed_exog = -1, fv_listed_inst = -1;
 
     const double* exog(int j) const { return Xexog.data() + static_cast<int64_t>(j) * n; }
     const double* endog(int j) const { return Xendog.data() + static_cast<int64_t>(j) * n; }

@@ -19,6 +19,7 @@
 #include "core/eng_counters.h"  // W0: patch-vs-full write-plane ledger (P2PERF §W0)
 #include "core/threads.h"   // MAXPERF Stage 3: ThreadPool for morsel-parallel collapse/merge
 #include "data/radix_sort.h"  // C2-F8: value-identical LSD radix for gsort
+#include "data/reshape_suffix.h"  // reshape long: real() of a name's j text
 #include "data/missing.h"     // Stata `.` / `.a`-`.z` kinds + their total order
 #include "data/stata_dates.h"  // BUG-371: %td calendar, shared with PIET's pyeval layer
 #include "data/ts_operators.h"  // BUG-369: L./F./D./S. inside expressions (gen/replace/if)
@@ -2499,45 +2500,112 @@ std::string reshape_num_suffix(double v) {
 
 Frame::ReshapeResult Frame::reshape_long_stata(const std::vector<std::string>& stubs,
                                                const std::vector<std::string>& i_vars,
-                                               const std::string& j_var, bool jstring) const {
+                                               const std::string& j_var, bool jstring,
+                                               const std::string& atwl,
+                                               const std::vector<std::string>& jvalues) const {
     for (const auto& v : i_vars)
         if (!idx_.count(v)) throw EngineError("missing_column", "variable " + v + " not found", v);
-    // A column belongs to the LONGEST stub that prefixes it (see reshape_long).
+    // A stub `lft@rgt` (no `@`: rgt empty) owns every column lft<suffix>rgt with
+    // a non-empty suffix; a column belongs to the stub with the LONGEST fixed
+    // part (see reshape_long).
+    std::vector<std::string> lfts(stubs.size()), rgts(stubs.size());
+    for (size_t si = 0; si < stubs.size(); ++si) {
+        const size_t at = stubs[si].find('@');
+        lfts[si] = at == std::string::npos ? stubs[si] : stubs[si].substr(0, at);
+        rgts[si] = at == std::string::npos ? std::string() : stubs[si].substr(at + 1);
+    }
     std::vector<std::map<std::string, std::string>> stub_cols(stubs.size());  // suffix -> column
+    auto is_number = [](const std::string& sfx, double* out) {
+        size_t used = 0;
+        double v = 0;
+        try { v = std::stod(sfx, &used); } catch (...) { used = 0; }
+        if (sfx.empty() || used != sfx.size() || !std::isfinite(v)) return false;
+        if (out != nullptr) *out = v;
+        return true;
+    };
+    std::vector<std::string> listed;  // the j value list, sorted (empty: found in the names)
+    std::vector<double> jnum_listed;
+    if (!jvalues.empty()) {
+        // The listed values only: each stub's column for a value is the one its
+        // name gives, when it exists; the j order is the values' sort order.
+        std::vector<std::string> vals = jvalues;
+        if (!jstring) {
+            std::stable_sort(vals.begin(), vals.end(), [&](const std::string& a, const std::string& b) {
+                double x = 0, y = 0;
+                is_number(a, &x);
+                is_number(b, &y);
+                return x < y;
+            });
+        } else {
+            std::stable_sort(vals.begin(), vals.end());
+        }
+        for (const auto& v : vals) {
+            double x = 0;
+            if (!jstring && !is_number(v, &x))
+                throw EngineError("bad_input", "reshape: j value `" + v + "' is not a number", j_var);
+            if (!jstring) jnum_listed.push_back(x);
+        }
+        for (size_t si = 0; si < stubs.size(); ++si)
+            for (const auto& v : vals) {
+                const std::string nm = lfts[si] + v + rgts[si];
+                if (idx_.count(nm)) stub_cols[si][v] = nm;
+            }
+        listed = std::move(vals);
+    }
     for (const auto& c : cols_) {
+        if (!listed.empty()) break;
         size_t best = stubs.size();
         for (size_t si = 0; si < stubs.size(); ++si) {
-            if (c.name.size() > stubs[si].size() && c.name.compare(0, stubs[si].size(), stubs[si]) == 0 &&
-                (best == stubs.size() || stubs[si].size() > stubs[best].size()))
+            const size_t fixed = lfts[si].size() + rgts[si].size();
+            if (c.name.size() > fixed && c.name.compare(0, lfts[si].size(), lfts[si]) == 0 &&
+                c.name.compare(c.name.size() - rgts[si].size(), rgts[si].size(), rgts[si]) == 0 &&
+                (best == stubs.size() || fixed > lfts[best].size() + rgts[best].size()))
                 best = si;
         }
-        if (best != stubs.size()) stub_cols[best][c.name.substr(stubs[best].size())] = c.name;
+        if (best != stubs.size())
+            stub_cols[best][c.name.substr(lfts[best].size(),
+                                          c.name.size() - lfts[best].size() - rgts[best].size())] = c.name;
     }
-    for (size_t si = 0; si < stubs.size(); ++si)
+    std::vector<std::string> suffixes;
+    std::vector<double> jnum;
+    if (!listed.empty()) {
+        suffixes = listed;
+        jnum = jnum_listed;
+    }
+    for (size_t si = 0; si < stubs.size() && listed.empty(); ++si)
         if (stub_cols[si].empty())
             throw EngineError("missing_column", "variable " + stubs[si] + " not found", stubs[si]);
-    // j: the union of every stub's suffixes. Without `string` each must be a
-    // number (Stata: r(498)); with it they are text in byte order.
-    std::set<std::string> suf_set;
-    for (const auto& sc : stub_cols) for (const auto& kv : sc) suf_set.insert(kv.first);
-    std::vector<std::string> suffixes(suf_set.begin(), suf_set.end());
-    std::vector<double> jnum;
-    if (!jstring) {
-        for (const auto& sfx : suffixes) {
-            size_t used = 0;
-            double v = 0;
-            try { v = std::stod(sfx, &used); } catch (...) { used = 0; }
-            if (used != sfx.size() || sfx.empty())
-                throw EngineError("reshape_498", "variable " + j_var + " contains all missing values; "
-                                  "the suffix `" + sfx + "' is not numeric (specify string)", j_var);
+    // A numeric j is real() of the suffixes (reshape_suffix.h), and each stub's
+    // column for a value is the one named by the value's own text: `x01` gives
+    // j = 1 and the column sought is x1, so x01 is carried as a constant, as is
+    // a column whose suffix real() does not read (incx beside inc80 inc81). With
+    // no value at all j has none (Stata: r(498)).
+    if (listed.empty() && !jstring) {
+        std::set<double> vals;
+        for (const auto& sc : stub_cols)
+            for (const auto& kv : sc)
+                if (auto v = reshape_suffix_real(kv.first)) vals.insert(*v);
+        if (vals.empty())
+            throw EngineError("reshape_498", "variable " + j_var + " contains all missing values", j_var);
+        for (size_t si = 0; si < stubs.size(); ++si) {
+            stub_cols[si].clear();
+            for (double v : vals) {
+                const std::string txt = reshape_value_text(v);
+                const std::string nm = lfts[si] + txt + rgts[si];
+                if (idx_.count(nm) && nm != j_var) stub_cols[si][txt] = nm;
+            }
+        }
+        for (double v : vals) {
+            suffixes.push_back(reshape_value_text(v));
             jnum.push_back(v);
         }
-        std::vector<size_t> ord(suffixes.size());
-        std::iota(ord.begin(), ord.end(), size_t{0});
-        std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return jnum[a] < jnum[b]; });
-        std::vector<std::string> s2; std::vector<double> j2;
-        for (size_t k : ord) { s2.push_back(suffixes[k]); j2.push_back(jnum[k]); }
-        suffixes.swap(s2); jnum.swap(j2);
+    }
+    // A string j: the union of every stub's suffixes, in byte order (a numeric
+    // one is in numeric order above).
+    if (listed.empty() && jstring) {
+        std::set<std::string> suf_set;
+        for (const auto& sc : stub_cols) for (const auto& kv : sc) suf_set.insert(kv.first);
+        suffixes.assign(suf_set.begin(), suf_set.end());
     }
     // i must identify the wide observations (Stata: r(9)).
     std::vector<int64_t> order(static_cast<size_t>(n_));
@@ -2599,8 +2667,9 @@ Frame::ReshapeResult Frame::reshape_long_stata(const std::vector<std::string>& s
         out.cols_.push_back(std::move(nc));
     }
     for (size_t si = 0; si < stubs.size(); ++si) {
-        // A stub is a string only when every component it has is one.
-        bool all_factor = true;
+        // A stub is a string only when every component it has is one; a stub
+        // with no component at all is numeric (Stata makes it a byte of missings).
+        bool all_factor = !stub_cols[si].empty();
         for (const auto& kv : stub_cols[si]) if (!col(kv.second).is_factor) all_factor = false;
         std::vector<std::pair<const FrameColumn*, int64_t>> src;
         src.reserve(nlong);
@@ -2611,7 +2680,7 @@ Frame::ReshapeResult Frame::reshape_long_stata(const std::vector<std::string>& s
                 if (c != nullptr && c->is_factor != all_factor) c = nullptr;
                 src.emplace_back(c, r);
             }
-        out.cols_.push_back(reshape_gather(stubs[si], all_factor, src));
+        out.cols_.push_back(reshape_gather(lfts[si] + atwl + rgts[si], all_factor, src));
     }
     for (const auto& oc : other_cols) {
         const FrameColumn& c = col(oc);
@@ -2628,11 +2697,22 @@ Frame::ReshapeResult Frame::reshape_long_stata(const std::vector<std::string>& s
 
 Frame::ReshapeResult Frame::reshape_wide_stata(const std::vector<std::string>& stubs,
                                                const std::vector<std::string>& i_vars,
-                                               const std::string& j_var, bool jstring) const {
+                                               const std::string& j_var, bool jstring,
+                                               const std::string& atwl,
+                                               const std::vector<std::string>& jvalues) const {
     for (const auto& v : i_vars)
         if (!idx_.count(v)) throw EngineError("missing_column", "variable " + v + " not found", v);
     if (!idx_.count(j_var)) throw EngineError("missing_column", "variable " + j_var + " not found", j_var);
-    for (const auto& st : stubs)
+    // A stub `lft@rgt`: its long variable is lft<atwl>rgt and its wide ones
+    // lft<j>rgt (no `@`: the j text goes at the end).
+    std::vector<std::string> lfts(stubs.size()), rgts(stubs.size()), longs(stubs.size());
+    for (size_t si = 0; si < stubs.size(); ++si) {
+        const size_t at = stubs[si].find('@');
+        lfts[si] = at == std::string::npos ? stubs[si] : stubs[si].substr(0, at);
+        rgts[si] = at == std::string::npos ? std::string() : stubs[si].substr(at + 1);
+        longs[si] = lfts[si] + atwl + rgts[si];
+    }
+    for (const auto& st : longs)
         if (!idx_.count(st)) throw EngineError("missing_column", "variable " + st + " not found", st);
     const FrameColumn& jc = col(j_var);
     if (jc.is_factor && !jstring)
@@ -2684,7 +2764,7 @@ Frame::ReshapeResult Frame::reshape_wide_stata(const std::vector<std::string>& s
     // The other variables must be constant within i (Stata: r(9)).
     std::unordered_map<std::string, char> skip;
     for (const auto& v : i_vars) skip[v] = 1;
-    for (const auto& st : stubs) skip[st] = 1;
+    for (const auto& st : longs) skip[st] = 1;
     skip[j_var] = 1;
     std::vector<std::string> other_cols;
     for (const auto& c : cols_) if (!skip.count(c.name)) other_cols.push_back(c.name);
@@ -2709,10 +2789,40 @@ Frame::ReshapeResult Frame::reshape_wide_stata(const std::vector<std::string>& s
         for (size_t k = 0; k < byj.size(); ++k)
             if (k == 0 || !reshape_cell_eq(jc, byj[k - 1], byj[k])) jrep.push_back(byj[k]);
     }
+    // A j value list: the listed values that have rows, in list order (a listed
+    // text twice makes its columns once), each naming its columns by the text as
+    // listed: `j(t 01 2)` makes x01 from the rows with t == 1.
+    std::vector<std::string> listed_text;
+    if (!jvalues.empty()) {
+        std::vector<int64_t> picked;
+        for (const auto& v : jvalues) {
+            if (std::find(listed_text.begin(), listed_text.end(), v) != listed_text.end()) continue;
+            for (int64_t r : jrep) {
+                bool hit;
+                if (jc.is_factor) {
+                    hit = jc.levels[static_cast<size_t>(jc.codes[static_cast<size_t>(r)])] == v;
+                } else {
+                    size_t used = 0;
+                    double x = 0;
+                    try { x = std::stod(v, &used); } catch (...) { used = 0; }
+                    hit = used == v.size() && !v.empty() && jc.f64[static_cast<size_t>(r)] == x;
+                }
+                if (hit) {
+                    picked.push_back(r);
+                    listed_text.push_back(v);
+                    break;
+                }
+            }
+        }
+        jrep.swap(picked);
+    }
     std::vector<std::string> jsuf;
-    for (int64_t r : jrep)
-        jsuf.push_back(jc.is_factor ? jc.levels[static_cast<size_t>(jc.codes[static_cast<size_t>(r)])]
-                                    : reshape_num_suffix(jc.f64[static_cast<size_t>(r)]));
+    for (size_t k = 0; k < jrep.size(); ++k) {
+        const int64_t r = jrep[k];
+        jsuf.push_back(!listed_text.empty() ? listed_text[k]
+                       : jc.is_factor ? jc.levels[static_cast<size_t>(jc.codes[static_cast<size_t>(r)])]
+                                      : reshape_num_suffix(jc.f64[static_cast<size_t>(r)]));
+    }
     const size_t G = groups.size();
     Frame out;
     out.n_ = static_cast<int64_t>(G);
@@ -2728,8 +2838,8 @@ Frame::ReshapeResult Frame::reshape_wide_stata(const std::vector<std::string>& s
         out.cols_.push_back(std::move(nc));
     }
     for (size_t jk = 0; jk < jrep.size(); ++jk) {
-        for (const auto& st : stubs) {
-            const FrameColumn& c = col(st);
+        for (size_t si = 0; si < stubs.size(); ++si) {
+            const FrameColumn& c = col(longs[si]);
             std::vector<std::pair<const FrameColumn*, int64_t>> src;
             for (const auto& g : groups) {
                 int64_t hit = -1;
@@ -2737,7 +2847,7 @@ Frame::ReshapeResult Frame::reshape_wide_stata(const std::vector<std::string>& s
                     if (reshape_cell_eq(jc, order[k], jrep[jk])) { hit = order[k]; break; }
                 src.emplace_back(&c, hit);
             }
-            FrameColumn nc = reshape_gather(st + jsuf[jk], c.is_factor, src);
+            FrameColumn nc = reshape_gather(lfts[si] + jsuf[jk] + rgts[si], c.is_factor, src);
             nc.format = c.format;
             out.cols_.push_back(std::move(nc));
         }

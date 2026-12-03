@@ -50,6 +50,17 @@ ojson runQreg(const eval::ParsedCommand& parsed, SessionState& session) {
   }
   std::string y = parsed.varlist[0];
   std::vector<std::string> xs(parsed.varlist.begin() + 1, parsed.varlist.end());
+  // Only the forms runQregNative declines reach this engine path, and it has no
+  // row-range filter: an `in` here is refused, never dropped.
+  if (parsed.inRange.has_value())
+    return engineErrorBlockM4("`qreg ... in " + *parsed.inRange +
+                                  "` with these options is not implemented in this version of PIET.",
+                              "unsupported_option");
+  // An option qreg does not take is named first: runQregNative declined the line
+  // because of it, so a vce() refusal below would name the wrong option
+  // (`qreg price mpg weight, vce(iid, kernel) noheader`). The vocabulary is the
+  // file-scope registration block's one copy (BUG-233).
+  if (auto err = eval::rejectUnknownOptions(parsed.opts, kVocabQreg.known)) return *err;
 
   std::vector<std::string> argv = {"qreg", "--y", y, "--x", joinCommaM4(xs)};
 
@@ -142,14 +153,6 @@ ojson runQreg(const eval::ParsedCommand& parsed, SessionState& session) {
     argv.push_back(*parsed.weightVar);
     argv.push_back("--wtype");
     argv.push_back("pw");
-  }
-
-  // BUG-233: the one copy of this vocabulary now lives in the file-scope
-  // registration block (see top of file); this binding keeps every existing
-  // use — including the reject net below — reading the same set.
-  const std::unordered_set<std::string>& kKnown = kVocabQreg.known;
-  if (auto err = eval::rejectUnknownOptions(parsed.opts, kKnown)) {
-    return *err;
   }
 
   argv.push_back("--data");

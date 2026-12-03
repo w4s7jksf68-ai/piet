@@ -29,10 +29,14 @@ void testW2ProgCtl();  // selftest_language_control_flow_and_temporaries.cpp
 void testW2MergeAppend();  // selftest_data_combine_varlist_options.cpp
 void testW2EsttabNames();  // selftest_tables_esttab_namelists.cpp
 void testW2BsBootstrap();  // selftest_bootstrap_prefix.cpp
+void testM15S6cGmm();  // selftest_gmm_estimation.cpp
 void testW2EgenRename();  // selftest_unimplemented_scaffolds.cpp (empty reserved entry point)
 void testW2Esample();  // selftest_stored_estimates_esample.cpp
 void testR150Ivreg2Surface();  // selftest_iv_ivreg2_first_stage.cpp
 void testR150Xtivreg2Fe();  // selftest_iv_xtivreg2_fe.cpp
+void testM15Ivreg2Native();  // selftest_iv_ivreg2_native.cpp
+void testM15S2intIvreg2StoredStages();  // selftest_iv_ivreg2_native.cpp
+void testM15S2aIvregress();  // selftest_ivregress_bank.cpp
 
 // Further feature cases. Entry points with an empty body are folded into
 // selftest_unimplemented_scaffolds.cpp.
@@ -65,7 +69,10 @@ void testW2Ml();  // selftest_ml_estimation.cpp
 
 // Community commands: swindex, qreg2, lasso/rlasso, suest, ritest, acreg.
 void testW2E3Swindex();  // selftest_datamgmt_swindex.cpp
+void testMiMultipleImputation();  // selftest_multiple_imputation.cpp
 void testW2E3Qreg2();  // selftest_qreg2_estimation.cpp
+void testNlEstimation();  // selftest_nl_estimation.cpp
+void testIvMlEstimation();  // selftest_ivml_estimation.cpp
 void testW2E3Lasso();  // selftest_lasso_estimation.cpp
 void testW2E3Suest();  // selftest_suest_estimation.cpp
 void testW2E3Ritest();  // selftest_ritest_inference.cpp

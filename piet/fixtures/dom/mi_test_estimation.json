@@ -1,0 +1,13 @@
+{
+ "type": "estimation",
+ "estimator": "mi_test",
+ "ufmi": false,
+ "restrictions": [
+  "mpg",
+  "weight"
+ ],
+ "df1": 2,
+ "df2": 76.77345006952203,
+ "F": 14.389575294140093,
+ "p_F": 0.0000049287041756626715
+}

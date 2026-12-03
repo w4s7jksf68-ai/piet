@@ -1,0 +1,137 @@
+{
+ "type": "estimation",
+ "estimator": "ivreghdfe",
+ "depvar": "price",
+ "n_obs": 69.0,
+ "coeftable": [
+  {
+   "b": 1007.0404519330402,
+   "ci_hi": 2423.65004742935,
+   "ci_lo": -409.56914356326934,
+   "name": "mpg",
+   "p": 0.11965847406270678,
+   "se": 510.2242406465263,
+   "t": 1.973721300769594
+  },
+  {
+   "b": 7.982072921951764,
+   "ci_hi": 15.548755498788587,
+   "ci_lo": 0.41539034511494055,
+   "name": "weight",
+   "p": 0.04286235278641802,
+   "se": 2.7253132297379863,
+   "t": 2.9288644089982885
+  }
+ ],
+ "n_clusters": 5.0,
+ "cluster_dof_k": 3,
+ "dof_resid": 62,
+ "first_stage_F": {
+  "mpg": 10.521661377854134
+ },
+ "kp_wald_F": 10.521661377853848,
+ "hansen_j": 0.22089514587613615,
+ "hansen_j_p": 0.6383587069855505,
+ "chi2": 9.75625963510316,
+ "rmse": 4341.804819378217,
+ "chi2_df": 2.0,
+ "absorbed": {
+  "rep78": 5
+ },
+ "vcov_type": "cluster(rep78)",
+ "df_r": 4.0,
+ "r_after_fit": {
+  "scalars": {},
+  "macros": {
+   "mcmethod": "noadjust"
+  }
+ },
+ "ivreg2": {
+  "title": "IV (2SLS) estimation",
+  "model": "iv",
+  "hac_b": "Estimates efficient for homoskedasticity only",
+  "hac_v": "Statistics robust to heteroskedasticity and clustering on rep78",
+  "hac_v2": "",
+  "clusters": [
+   {
+    "var": "rep78",
+    "n": 5.0
+   }
+  ],
+  "N": 69.0,
+  "Fdf1": 2.0,
+  "Fdf2": 4.0,
+  "F": 4.87812981755158,
+  "Fp": 0.0845510985196074,
+  "yyc": 568436416.2416667,
+  "yy": 568436416.2416667,
+  "rss": 1244183759.9120102,
+  "r2c": -1.1887826401731698,
+  "r2u": -1.1887826401731698,
+  "rmse": 4341.804819378217,
+  "robust": true,
+  "has_kernel": false,
+  "endog_ct": 1.0,
+  "idstat": 1.3951206168305772,
+  "iddf": 2.0,
+  "idp": 0.4977982978421952,
+  "cdf": 2.1149279502748564,
+  "widstat": 10.521661377853848,
+  "stock_yogo": [
+   {
+    "label": "10% maximal IV size",
+    "cv": 19.93
+   },
+   {
+    "label": "15% maximal IV size",
+    "cv": 11.59
+   },
+   {
+    "label": "20% maximal IV size",
+    "cv": 8.75
+   },
+   {
+    "label": "25% maximal IV size",
+    "cv": 7.25
+   }
+  ],
+  "j": 0.22089514587613615,
+  "jdf": 1.0,
+  "jp": 0.6383587069855505,
+  "nocollin": false,
+  "lists": {
+   "instd": [
+    "mpg"
+   ],
+   "inexog": [
+    "weight"
+   ],
+   "exexog": [
+    "length",
+    "turn"
+   ],
+   "partial": [
+    "_cons"
+   ],
+   "dups": [],
+   "collin": [],
+   "ecollin": []
+  },
+  "pre": [],
+  "absorbed": {
+   "rows": [
+    {
+     "name": "rep78",
+     "categories": 5.0,
+     "redundant": 5.0,
+     "coefs": 0.0,
+     "mark": "*"
+    }
+   ],
+   "notes": [
+    "* = FE nested within cluster; treated as redundant for DoF computation"
+   ],
+   "iterations": 1
+  }
+ }
+}

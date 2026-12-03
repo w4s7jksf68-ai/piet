@@ -208,6 +208,48 @@ void testW2dInRange() {
     irCheck(rows == "3,4,5,", "W2D inrange list: `list x if x > 2 in 1/5` lists 3,4,5 -- got " + rows);
   }
   {
+    // The Data Browser's selection: every row the `if` keeps, each with its
+    // observation number. It used to stop at the 50-row preview of a plain
+    // browse, so 600 of these 650 rows could not be reached.
+    piet::SessionState s(workdir);
+    for (const char* line : {"clear", "set obs 750", "generate idx = _n", "generate other = -_n"})
+      (void)rcOf(s, line);
+    const auto browseBlock = [&s](const std::string& cmd) {
+      for (const auto& b : piet::dispatch(cmd, s))
+        if (b.is_object() && b.value("type", std::string()) == "browse") return b;
+      return nlohmann::ordered_json();
+    };
+    const auto all = browseBlock("browse idx if idx > 100");
+    const bool allOk = all.is_object() && all.value("windowed", false) &&
+                       all.value("n_rows_total", 0) == 650 && all["rows"].size() == 650 &&
+                       all["columns"].size() == 1 && all["obs"].size() == 650 &&
+                       all["obs"].front() == 101 && all["obs"].back() == 750 &&
+                       all["rows"].back()[0] == 750.0 && !all.contains("n_rows_matched");
+    irCheck(allOk, "browse if: `browse idx if idx > 100` over 750 rows carries all 650 selected "
+                   "rows and their observation numbers 101..750");
+    const auto every = browseBlock("browse if idx > 700");
+    irCheck(every.is_object() && every["columns"].size() == 2 && every["rows"].size() == 50 &&
+                every["rows"].front().size() == 2 && every["obs"].front() == 701,
+            "browse if: with no varlist the selection shows the dataset's own columns, never the "
+            "row-position column of the filtered copy");
+    const auto both = browseBlock("browse idx if mod(idx, 2) == 0 in 601/750");
+    irCheck(both.is_object() && both["rows"].size() == 75 && both["obs"].front() == 602 &&
+                both["obs"].back() == 750 && both["rows"].front()[0] == 602.0,
+            "browse if in: the 75 even rows of 601/750, numbered by their observations");
+    const auto range = browseBlock("browse idx in 325/722");
+    irCheck(range.is_object() && range.value("offset", -1) == 324 && range["rows"].size() == 398 &&
+                !range.contains("obs"),
+            "browse in: a contiguous range still travels as offset + rows");
+    const auto none = browseBlock("browse idx if idx > 750");
+    irCheck(none.is_object() && none.value("n_rows_total", -1) == 0 && none["rows"].empty(),
+            "browse if: a selection of no rows is an empty block, not an error");
+    // `list` draws its own listing and keeps the block's short preview.
+    const auto listBlock = browseBlock("list idx if idx > 100");
+    irCheck(listBlock.is_object() && listBlock["rows"].size() == 50 && listBlock.contains("listing") &&
+                !listBlock.contains("obs"),
+            "list if: the block under a listing is unchanged (50-row preview, no obs)");
+  }
+  {
     // BUG-673 on list/summarize/count/gen/egen: each clamped `1/50` and
     // answered rc 0; the oracle rule (w2d_uncovered.log:5245) is r(198).
     for (const char* cmd : {"list x in 1/50", "summarize x in 1/50", "count in 1/50",

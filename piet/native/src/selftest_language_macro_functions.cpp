@@ -885,6 +885,27 @@ void testW2cMacroFns() {
                             std::to_string(bad) + (bad ? "; first: " + first : std::string()));
     };
     runTable("local_text_rule_18_0g", kRows, sizeof(kRows) / sizeof(kRows[0]), 0);
+    // An exact decimal tie at the last kept digit rounds away from zero (vs-stata bank
+    // 1cd46f49 `binscatter price weight, controls(i.rep78)` and f38245fe `control(mpg)`:
+    // e(graphcmd) writes the bin means 1768.0289306640625, 5242.3331298828125 and
+    // 6702.5426025390625 as ...063, ...813 and ...063; BUG-2016).
+    {
+      std::string bad;
+      for (const auto& [expr, want] : std::vector<std::pair<const char*, const char*>>{
+               {"1768.0289306640625", "1768.028930664063"},
+               {"5242.3331298828125", "5242.333129882813"},
+               {"6702.5426025390625", "6702.542602539063"},
+               {"-1768.0289306640625", "-1768.028930664063"},
+               {"12345.678901234567", "12345.67890123457"}}) {
+        const std::string rc = rcOf(session, std::string("local __m_tie = ") + expr);
+        const std::string got = displayOf(session, "display \"`__m_tie'\"");
+        if (rc != "0" || got != want) bad += std::string(" ") + expr + " -> `" + got + "`";
+      }
+      w2check(bad.empty(),
+              "W2c(macrofns): local_text_rule_18_0g ties -- an exact decimal tie rounds away from "
+              "zero: 1768.0289306640625 -> 1768.028930664063 (bank 1cd46f49), 5242.3331298828125 -> "
+              "5242.333129882813, 6702.5426025390625 -> 6702.542602539063 (f38245fe). Got" + bad);
+    }
     runTable("global_text_rule_18_0g", kGlobalRows, sizeof(kGlobalRows) / sizeof(kGlobalRows[0]), 1);
     runTable("inline_text_rule_18_0g", kInlineRows, sizeof(kInlineRows) / sizeof(kInlineRows[0]), 2);
   }

@@ -131,6 +131,16 @@ bool route_results(std::string& cmd,
       blocks.push_back(*claimErr);
       return true;
     }
+    // Under `by KEYS:` a cell s[k] is the group's k-th row, which a constant read
+    // here would not be (stage_qualifiers.cpp refuses the `if` form the same way).
+    if (!session.assertByKeys.empty() && substituteStringCells(claim, session) != claim) {
+      blocks.push_back(ojson(eval::errorBlock(
+          "unsupported_command",
+          "`by ...: assert` with a subscript (s[k]) of a string variable is not supported yet: "
+          "the subscript would count over the whole data, not the group.",
+          std::nullopt, std::nullopt, std::nullopt, "piet_gap")));
+      return true;
+    }
     claim = substituteStringCells(claim, session);  // BUG-1327 / BUG-1093 (the `if`'s: above)
     // The cells went in after substituteRowExprRefs folded the constant string
     // compares, so the ones they made (`"ab" == "ab"`) are folded here: left as
@@ -152,7 +162,21 @@ bool route_results(std::string& cmd,
     }
     // [D] assert: `null` makes an assertion that checks no observation (an if / in that excludes
     // them all) return code 8, where it is 0 by default.
-    if (assertNull && (parsed.ifExpr.has_value() || parsed.inRange.has_value())) {
+    // Under `by KEYS:` the `if` counts `_n`/`_N` within the group, as the claim does.
+    if (assertNull && parsed.ifExpr.has_value() && !parsed.inRange.has_value() &&
+        !session.assertByKeys.empty()) {
+      int64_t nSample = 0;
+      if (auto err = handlers::countTrueWithinGroups(session, *parsed.ifExpr,
+                                                     session.assertByKeys, nSample)) {
+        blocks.push_back(*err);
+        return true;
+      }
+      if (nSample == 0) {
+        blocks.push_back(ojson(eval::errorBlock("engine_error", "assertion is null", std::nullopt,
+                                                std::nullopt, std::nullopt, "r(8)")));
+        return true;
+      }
+    } else if (assertNull && (parsed.ifExpr.has_value() || parsed.inRange.has_value())) {
       const std::string savedLeaf = session.leafCmdExpanded;
       std::string countLine = "quietly count";
       if (parsed.ifExpr.has_value()) countLine += " if " + *parsed.ifExpr;

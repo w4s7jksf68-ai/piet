@@ -52,6 +52,11 @@ void testD4BS077Newey() {
     }
   }
 
+  (void)piet::dispatch("newey income beertax if t >= 5 in 3/20, lag(2)", session);
+  (void)piet::dispatch("capture assert e(sample) == (t >= 5 & t <= 20)", session);
+  check(session.eval.locals.get("_rc", "") == "0",
+        "newey intersects if and in and marks the original frame rows in e(sample)");
+
   // lag() is REQUIRED (real Stata errors "option lag() required" if omitted).
   (void)piet::dispatch("capture newey income beertax spirits", session);
   check(session.eval.locals.get("_rc", "") != "0",
@@ -116,6 +121,11 @@ void testD4BS078Prais() {
             "D4b corc oracle: rho ~= .8038026, got " + std::to_string(rho));
     }
   }
+
+  (void)piet::dispatch("prais income beertax if t >= 5 in 3/20, twostep", session);
+  (void)piet::dispatch("capture assert e(sample) == (t >= 5 & t <= 20)", session);
+  check(session.eval.locals.get("_rc", "") == "0",
+        "prais intersects if and in and marks the original frame rows in e(sample)");
 
   // corc and twostep may not be combined.
   (void)piet::dispatch("capture prais income beertax, corc twostep", session);

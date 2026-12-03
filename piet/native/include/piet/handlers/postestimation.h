@@ -79,10 +79,11 @@ std::optional<nlohmann::ordered_json> runMarginsGrid(
 // (a factor's base level included, 0 with variance 0), r(table) from
 // `tableRows` (one row per name; a base row's se/t/p/ci null), and the
 // declared set of the runMargins grid (w2v_margins_siblings C8_gamif_dydx_x).
+// `level`: the level the table's intervals were built at (r(level), r(table)).
 void postGlmDydxRClass(SessionState& session, const nlohmann::ordered_json& block,
                        const std::vector<std::string>& names, const std::vector<double>& b,
                        const std::vector<std::vector<double>>& V, const nlohmann::ordered_json& tableRows,
-                       const std::string& xvars, bool cluster,
+                       const std::string& xvars, bool cluster, double level,
                        const std::vector<std::vector<double>>* jacobian = nullptr);
 // Called by the router around runGlmMargins: the fit's e() half of margins'
 // r() set, read while e() is still the glm's (postGlmDydxRClass consumes it;

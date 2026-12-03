@@ -62,7 +62,7 @@ using namespace cecon;
 // pen-holder — bumps when CONTRACT-engine.md changes, independently of the engine release
 // version (COBRA_VERSION). Source of truth mirrored in internal note CONTRACT-engine.md header.
 #ifndef CONTRACT_VERSION
-#define CONTRACT_VERSION "1.28.0"
+#define CONTRACT_VERSION "2.0.0"
 #endif
 
 namespace cecon {

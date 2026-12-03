@@ -5,12 +5,14 @@
 #include "fileio/deflate.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <fstream>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -1213,7 +1215,7 @@ void appendCell(std::string& sheet, const std::string& ref, bool isNumber, doubl
 // write() so writeSheetInto() emits the SAME bytes rather than a second
 // description of the same table.
 std::string rectSheetXml(const std::vector<OutColumn>& cols, bool writeHeader,
-                         const std::map<int, int>& xfOf = {}) {
+                         const std::map<int, int>& xfOf = {}, CellOrigin origin = {}) {
   size_t nRows = 0;
   for (const auto& c : cols) nRows = std::max(nRows, c.isNumber.size());
   const size_t nCols = cols.size();
@@ -1222,11 +1224,12 @@ std::string rectSheetXml(const std::vector<OutColumn>& cols, bool writeHeader,
   sheet.reserve(nRows * nCols * 24 + 512);
   sheet += kSheetOpen;
 
-  size_t rowNo = 1;
+  size_t rowNo = static_cast<size_t>(origin.row);
+  auto colAt = [&](size_t c) { return colRef(static_cast<int>(c) + origin.col); };
   if (writeHeader) {
-    sheet += "<row r=\"1\">";
+    sheet += "<row r=\"" + std::to_string(rowNo) + "\">";
     for (size_t c = 0; c < nCols; ++c) {
-      sheet += "<c r=\"" + colRef(static_cast<int>(c)) + "1\" t=\"inlineStr\"><is><t>";
+      sheet += "<c r=\"" + colAt(c) + std::to_string(rowNo) + "\" t=\"inlineStr\"><is><t>";
       sheet += escapeXml(cols[c].name);
       sheet += "</t></is></c>";
     }
@@ -1240,7 +1243,7 @@ std::string rectSheetXml(const std::vector<OutColumn>& cols, bool writeHeader,
       const OutColumn& oc = cols[c];
       bool blank = r >= oc.isBlank.size() || oc.isBlank[r];
       if (blank) continue;  // an absent cell IS the blank cell
-      std::string ref = colRef(static_cast<int>(c)) + std::to_string(rowNo);
+      std::string ref = colAt(c) + std::to_string(rowNo);
       const bool isNum = r < oc.isNumber.size() && oc.isNumber[r];
       if (isNum && oc.numFmtId != 0 && !std::isnan(oc.numbers[r])) {
         auto xf = xfOf.find(oc.numFmtId);
@@ -1271,13 +1274,387 @@ bool insertBefore(std::string* xml, const std::string& closeTag, const std::stri
   return true;
 }
 
+// The element at `open` (`<row`, `<c`) is that element and not a longer name
+// (`<cols`, `<color`).
+bool tagStartsAt(const std::string& xml, size_t open, size_t nameLen) {
+  if (open + nameLen >= xml.size()) return false;
+  const char after = xml[open + nameLen];
+  return after == ' ' || after == '>' || after == '/' || after == '\t' || after == '\n' ||
+         after == '\r';
+}
+
+// `text` (a start tag's inside) without the attribute `name`.
+std::string withoutAttr(std::string text, const std::string& name) {
+  for (size_t p = 0; (p = text.find(name + "=", p)) != std::string::npos;) {
+    if (p == 0 || !(text[p - 1] == ' ' || text[p - 1] == '\t' || text[p - 1] == '\n')) {
+      p += name.size();
+      continue;
+    }
+    const size_t q = p + name.size() + 1;
+    if (q >= text.size() || (text[q] != '"' && text[q] != '\'')) return text;
+    const size_t close = text.find(text[q], q + 1);
+    if (close == std::string::npos) return text;
+    text.erase(p - 1, close - p + 2);
+    return text;
+  }
+  return text;
+}
+
+// One worksheet row as written: its own attributes (r= and spans= taken out:
+// the writer restates the first and the second may no longer hold) and its
+// cells by 0-based column, each the cell's own XML with an r= reference.
+struct RawRow {
+  std::string attrs;
+  std::map<int, std::string> cells;
+};
+
+// The rows of a worksheet's <sheetData>, by 1-based row number. A row or a
+// cell without r= follows the one before it, as a reader places it.
+std::map<long long, RawRow> rawRows(const std::string& xml) {
+  std::map<long long, RawRow> out;
+  long long prevRow = 0;
+  for (size_t p = 0; (p = xml.find("<row", p)) != std::string::npos;) {
+    if (!tagStartsAt(xml, p, 4)) { p += 4; continue; }
+    const size_t gt = xml.find('>', p);
+    if (gt == std::string::npos) break;
+    const bool selfClosing = xml[gt - 1] == '/';
+    const size_t end = selfClosing ? gt + 1 : xml.find("</row>", gt);
+    if (end == std::string::npos) break;
+    const std::string tag = xml.substr(p, gt - p + 1);
+    const std::string r = attr(tag, "r");
+    long long rowNo = prevRow + 1;
+    if (!r.empty() && r.find_first_not_of("0123456789") == std::string::npos) rowNo = std::stoll(r);
+    prevRow = rowNo;
+    RawRow& row = out[rowNo];
+    std::string inside = tag.substr(4, tag.size() - 4 - (selfClosing ? 2 : 1));
+    row.attrs = withoutAttr(withoutAttr(inside, "r"), "spans");
+    if (!selfClosing) {
+      int prevCol = -1;
+      for (size_t q = gt + 1; (q = xml.find("<c", q)) != std::string::npos && q < end;) {
+        if (!tagStartsAt(xml, q, 2)) { q += 2; continue; }
+        const size_t cGt = xml.find('>', q);
+        if (cGt == std::string::npos || cGt > end) break;
+        const bool cSelf = xml[cGt - 1] == '/';
+        const size_t cEnd = cSelf ? cGt + 1 : xml.find("</c>", cGt);
+        if (cEnd == std::string::npos || cEnd > end) break;
+        const size_t stop = cSelf ? cEnd : cEnd + 4;
+        std::string cell = xml.substr(q, stop - q);
+        const std::string ref = attr(xml.substr(q, cGt - q + 1), "r");
+        const int col = ref.empty() ? prevCol + 1 : colIndexFromRef(ref);
+        if (ref.empty()) cell.insert(2, " r=\"" + colRef(col) + std::to_string(rowNo) + "\"");
+        prevCol = col;
+        row.cells[col] = std::move(cell);
+        q = stop;
+      }
+    }
+    p = selfClosing ? gt + 1 : end + 6;
+  }
+  return out;
+}
+
+// The value of attribute `name` in a start tag, matched as a whole attribute
+// name (`s` is not the tail of `cs`), or nullopt when the tag has none.
+std::optional<std::string> attrOf(const std::string& tag, const std::string& name) {
+  for (size_t p = 0; (p = tag.find(name + "=\"", p)) != std::string::npos; p += name.size()) {
+    if (p == 0 || !(tag[p - 1] == ' ' || tag[p - 1] == '\t' || tag[p - 1] == '\n' ||
+                    tag[p - 1] == '\r'))
+      continue;
+    const size_t at = p + name.size() + 2;
+    const size_t end = tag.find('"', at);
+    if (end == std::string::npos) return std::nullopt;
+    return tag.substr(at, end - at);
+  }
+  return std::nullopt;
+}
+
+// A cell element's style index (its s= attribute), or nullopt.
+std::optional<std::string> cellStyle(const std::string& cell) {
+  return attrOf(cell.substr(0, cell.find('>') + 1), "s");
+}
+
+// `cell` (a whole <c> element) with its s= attribute set to `style`.
+std::string withCellStyle(const std::string& cell, const std::string& style) {
+  const size_t gt = cell.find('>');
+  if (gt == std::string::npos || cell.compare(0, 2, "<c") != 0) return cell;
+  const bool selfClosing = gt > 0 && cell[gt - 1] == '/';
+  const size_t innerEnd = selfClosing ? gt - 1 : gt;
+  const std::string inside = withoutAttr(cell.substr(2, innerEnd - 2), "s");
+  return "<c" + inside + " s=\"" + style + "\"" + cell.substr(innerEnd);
+}
+
+// The A1 grid of a worksheet: 1,048,576 rows by 16,384 (XFD) columns.
+constexpr long long kGridRows = 1048576;
+constexpr long long kGridCols = 16384;
+
+bool formulaNameChar(char c) {
+  return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || c == '.' || c == '\\';
+}
+
+// One side of an A1 reference: [$]letters[$]digits, letters only (a column,
+// as in A:C) or digits only (a row, as in 2:5). `len` is 0 when there is
+// none at `i`, or when a letter or digit run is longer than any reference's.
+struct RefPart {
+  size_t len = 0;
+  bool colAbs = false, rowAbs = false;
+  long long col = 0, row = 0;  // 1-based; 0 = absent
+};
+
+RefPart parseRefPart(const std::string& f, size_t i) {
+  RefPart p;
+  size_t j = i;
+  const bool firstDollar = j < f.size() && f[j] == '$';
+  if (firstDollar) ++j;
+  const size_t l0 = j;
+  while (j < f.size() && std::isalpha(static_cast<unsigned char>(f[j]))) {
+    if (j - l0 == 3) return RefPart{};  // four letters or more: a name
+    p.col = p.col * 26 + (std::toupper(static_cast<unsigned char>(f[j])) - 'A' + 1);
+    ++j;
+  }
+  if (p.col > kGridCols) return RefPart{};
+  if (p.col > 0) {
+    p.colAbs = firstDollar;
+    if (j < f.size() && f[j] == '$') { p.rowAbs = true; ++j; }
+  } else {
+    p.rowAbs = firstDollar;  // `$5`: the dollar sign belongs to the row
+  }
+  const size_t d0 = j;
+  while (j < f.size() && std::isdigit(static_cast<unsigned char>(f[j]))) {
+    p.row = p.row * 10 + (f[j] - '0');
+    if (p.row > kGridRows) return RefPart{};
+    ++j;
+  }
+  const bool hasDigits = j > d0;
+  if (!hasDigits && (p.col == 0 || p.rowAbs)) return RefPart{};  // nothing, or `A$`
+  if (hasDigits && p.row < 1) return RefPart{};
+  p.len = j - i;
+  return p;
+}
+
+// What ends a reference: anything but a name character, a call's `(`, or the
+// `!` that makes the letters before it a sheet name.
+bool refEndsAt(const std::string& f, size_t j) {
+  return j >= f.size() || !(formulaNameChar(f[j]) || f[j] == '(' || f[j] == '!' || f[j] == '$');
+}
+
+// `p` moved by (dRow, dCol) where it is relative; false when it leaves the grid.
+bool shiftPart(RefPart* p, long long dRow, long long dCol) {
+  if (p->col > 0 && !p->colAbs) p->col += dCol;
+  if (p->row > 0 && !p->rowAbs) p->row += dRow;
+  return (p->col == 0 || (p->col >= 1 && p->col <= kGridCols)) &&
+         (p->row == 0 || (p->row >= 1 && p->row <= kGridRows));
+}
+
+std::string spellPart(const RefPart& p) {
+  std::string s;
+  if (p.col > 0) s += (p.colAbs ? "$" : "") + colRef(static_cast<int>(p.col - 1));
+  if (p.row > 0) s += (p.rowAbs ? "$" : "") + std::to_string(p.row);
+  return s;
+}
+
+// A shared formula as one of its child cells reads it ([ECMA-376] 18.3.1.40:
+// the master's formula with every relative reference moved by the child's
+// offset from the master). String literals, quoted sheet names and
+// structured-reference brackets are copied unchanged; a reference moved off
+// the grid becomes #REF!, as Excel spells it.
+std::string shiftFormula(const std::string& f, long long dRow, long long dCol) {
+  std::string out;
+  out.reserve(f.size() + 8);
+  size_t i = 0;
+  while (i < f.size()) {
+    const char c = f[i];
+    if (c == '"' || c == '\'') {  // "text" or 'sheet name', the quote doubled inside
+      size_t j = i + 1;
+      while (j < f.size()) {
+        if (f[j] == c) {
+          if (j + 1 < f.size() && f[j + 1] == c) { j += 2; continue; }
+          break;
+        }
+        ++j;
+      }
+      j = std::min(j + 1, f.size());
+      out.append(f, i, j - i);
+      i = j;
+      continue;
+    }
+    if (c == '[') {  // [1] external book, Table[[#This Row],[Col]]
+      size_t j = i;
+      int depth = 0;
+      do {
+        if (f[j] == '[') ++depth;
+        else if (f[j] == ']') --depth;
+        ++j;
+      } while (j < f.size() && depth > 0);
+      out.append(f, i, j - i);
+      i = j;
+      continue;
+    }
+    const bool boundary = i == 0 || !(formulaNameChar(f[i - 1]) || f[i - 1] == '$');
+    if (boundary && (c == '$' || std::isalnum(static_cast<unsigned char>(c)))) {
+      RefPart a = parseRefPart(f, i);
+      if (a.len > 0) {
+        size_t j = i + a.len;
+        RefPart b;
+        bool range = false;
+        if (j < f.size() && f[j] == ':') {
+          b = parseRefPart(f, j + 1);
+          const bool sameKind = b.len > 0 && (a.col > 0) == (b.col > 0) && (a.row > 0) == (b.row > 0);
+          if (sameKind && refEndsAt(f, j + 1 + b.len)) range = true;
+          else if (sameKind && j + 1 + b.len < f.size() && f[j + 1 + b.len] == '!') {
+            // Sheet1:Sheet3! -- a 3-D reference's sheet span, not cells.
+            out.append(f, i, j + 1 + b.len - i);
+            i = j + 1 + b.len;
+            continue;
+          }
+        }
+        const bool cell = a.col > 0 && a.row > 0;
+        if (range || (cell && refEndsAt(f, j))) {
+          bool onGrid = shiftPart(&a, dRow, dCol);
+          if (range) onGrid = shiftPart(&b, dRow, dCol) && onGrid;
+          out += !onGrid ? std::string("#REF!")
+                         : range ? spellPart(a) + ":" + spellPart(b) : spellPart(a);
+          i = range ? j + 1 + b.len : j;
+          continue;
+        }
+      }
+    }
+    // Not a reference: copy the whole name or number, so that its tail is
+    // never read as one (LOG10, 1E5, Sheet2).
+    size_t j = i + 1;
+    if (formulaNameChar(c) || c == '$')
+      while (j < f.size() && (formulaNameChar(f[j]) || f[j] == '$')) ++j;
+    out.append(f, i, j - i);
+    i = j;
+  }
+  return out;
+}
+
+// A cell's <f> element: where it starts and ends in `cell` and its start tag.
+struct FormulaAt {
+  size_t begin = std::string::npos, end = 0;
+  std::string tag, text;
+};
+
+FormulaAt formulaOf(const std::string& cell) {
+  FormulaAt fa;
+  for (size_t p = 0; (p = cell.find("<f", p)) != std::string::npos; p += 2) {
+    if (!tagStartsAt(cell, p, 2)) continue;
+    const size_t gt = cell.find('>', p);
+    if (gt == std::string::npos) return FormulaAt{};
+    fa.begin = p;
+    fa.tag = cell.substr(p, gt - p + 1);
+    if (cell[gt - 1] == '/') {
+      fa.end = gt + 1;
+    } else {
+      const size_t close = cell.find("</f>", gt);
+      if (close == std::string::npos) return FormulaAt{};
+      fa.text = unescapeXml(cell.substr(gt + 1, close - gt - 1));
+      fa.end = close + 4;
+    }
+    return fa;
+  }
+  return fa;
+}
+
+// `sheetmodify`: `oldXml` with the cells of the rectangle rows [r0, r1] x
+// columns [c0, c1] (1-based rows, 0-based columns) replaced by the cells of
+// `rectXml`, every other cell kept byte for byte. The worksheet's other
+// elements stay; its <dimension> is dropped (optional, and no longer known).
+//
+// `keepFmt` (keepcellfmt, [D] import excel: "preserve the existing
+// worksheet's cell style and format"): every cell of the rectangle that had a
+// style index keeps it -- the index carries the font, fill, border and number
+// format -- also where the value written is blank. Without it a written cell
+// carries only the format export excel gives its column ("By default, export
+// excel does not preserve a cell's style or format").
+//
+// A shared formula whose master cell is overwritten would leave its children
+// outside the rectangle pointing at a master that no longer exists, which is
+// a workbook Excel repairs: each such child is given its own formula, the
+// master's moved by the child's offset.
+std::string mergeIntoSheet(const std::string& oldXml, const std::string& rectXml, long long r0,
+                           long long r1, int c0, int c1, bool keepFmt) {
+  size_t a = oldXml.find("<sheetData");
+  if (a == std::string::npos || !tagStartsAt(oldXml, a, 10))
+    throw std::runtime_error("the worksheet has no <sheetData> — refusing to modify it");
+  const size_t aGt = oldXml.find('>', a);
+  size_t b;
+  if (aGt != std::string::npos && oldXml[aGt - 1] == '/') {
+    b = aGt + 1;
+  } else {
+    const size_t close = oldXml.find("</sheetData>", aGt);
+    if (close == std::string::npos)
+      throw std::runtime_error("the worksheet's <sheetData> is not closed — refusing to modify it");
+    b = close + 12;
+  }
+  std::map<long long, RawRow> rows = rawRows(oldXml.substr(a, b - a));
+  // The overwritten cells' styles, and the shared formulas whose master goes.
+  std::map<std::pair<long long, int>, std::string> oldStyle;
+  struct Master {
+    std::string formula;
+    long long row;
+    int col;
+  };
+  std::map<std::string, Master> lostMasters;  // by si
+  for (auto& [rowNo, row] : rows)
+    if (rowNo >= r0 && rowNo <= r1)
+      for (auto it = row.cells.begin(); it != row.cells.end();) {
+        if (it->first < c0 || it->first > c1) { ++it; continue; }
+        if (auto s = cellStyle(it->second)) oldStyle[{rowNo, it->first}] = *s;
+        const FormulaAt fa = formulaOf(it->second);
+        if (fa.begin != std::string::npos && attrOf(fa.tag, "t").value_or("") == "shared" &&
+            attrOf(fa.tag, "ref") && attrOf(fa.tag, "si"))
+          lostMasters[*attrOf(fa.tag, "si")] = Master{fa.text, rowNo, it->first};
+        it = row.cells.erase(it);
+      }
+  for (auto& [rowNo, row] : rawRows(rectXml))
+    for (auto& [col, cell] : row.cells) {
+      auto s = oldStyle.find({rowNo, col});
+      rows[rowNo].cells[col] =
+          keepFmt && s != oldStyle.end() ? withCellStyle(cell, s->second) : std::move(cell);
+    }
+  if (keepFmt)
+    for (const auto& [at, style] : oldStyle)
+      if (!rows[at.first].cells.count(at.second))  // a blank written over a styled cell
+        rows[at.first].cells[at.second] =
+            "<c r=\"" + colRef(at.second) + std::to_string(at.first) + "\" s=\"" + style + "\"/>";
+  if (!lostMasters.empty())
+    for (auto& [rowNo, row] : rows)
+      for (auto& [col, cell] : row.cells) {
+        const FormulaAt fa = formulaOf(cell);
+        if (fa.begin == std::string::npos || attrOf(fa.tag, "t").value_or("") != "shared" ||
+            attrOf(fa.tag, "ref"))
+          continue;
+        auto m = lostMasters.find(attrOf(fa.tag, "si").value_or(""));
+        if (m == lostMasters.end()) continue;
+        const std::string own = shiftFormula(m->second.formula, rowNo - m->second.row,
+                                             static_cast<long long>(col) - m->second.col);
+        cell = cell.substr(0, fa.begin) + "<f>" + escapeXml(own) + "</f>" + cell.substr(fa.end);
+      }
+  std::string data = "<sheetData>";
+  for (const auto& [rowNo, row] : rows) {
+    if (row.cells.empty() && row.attrs.find_first_not_of(" \t\r\n") == std::string::npos) continue;
+    data += "<row r=\"" + std::to_string(rowNo) + "\"" + row.attrs + ">";
+    for (const auto& [col, cell] : row.cells) data += cell;
+    data += "</row>";
+  }
+  data += "</sheetData>";
+  std::string out = oldXml.substr(0, a) + data + oldXml.substr(b);
+  const size_t dim = out.find("<dimension");
+  if (dim != std::string::npos && tagStartsAt(out, dim, 10)) {
+    const size_t dimEnd = out.find('>', dim);
+    if (dimEnd != std::string::npos && dimEnd < out.find("<sheetData")) out.erase(dim, dimEnd - dim + 1);
+  }
+  return out;
+}
+
 }  // namespace
 
 void write(const std::string& path, const std::vector<OutColumn>& cols, bool writeHeader,
-           const std::string& sheetName) {
+           const std::string& sheetName, CellOrigin origin) {
   const bool styled = needsStyles(cols);
   packageWorkbook(path, sheetName.empty() ? std::string("Sheet1") : sheetName,
-                  rectSheetXml(cols, writeHeader, styled ? ownXfIndex() : std::map<int, int>()),
+                  rectSheetXml(cols, writeHeader, styled ? ownXfIndex() : std::map<int, int>(),
+                               origin),
                   styled);
 }
 
@@ -1291,12 +1668,37 @@ void write(const std::string& path, const std::vector<OutColumn>& cols, bool wri
 // `sheet("S", replace)`.
 //
 // What it does NOT do, stated rather than pretended: the repackaged workbook is
-// STORED, not DEFLATEd (this writer has no deflate), and no styles part is
-// authored, so `keepcellfmt` remains unimplemented -- a sheet written here
-// carries values only. Parts it does not understand (styles, theme, calcChain)
-// pass through byte-for-byte.
+// STORED, not DEFLATEd (this writer has no deflate). Parts it does not
+// understand (styles, theme) pass through byte-for-byte; the calculation chain
+// is dropped when an existing sheet is rewritten (see dropCalcChain).
+//
+// The calculation chain (xl/calcChain.xml) lists every formula cell in the
+// order Excel last computed them; it is optional, and Excel rebuilds it when
+// it is absent, but one that names a cell which no longer holds a formula is
+// a workbook Excel offers to repair. Rewriting a sheet can remove formula
+// cells, so the part goes, together with its content type and its
+// relationship.
+namespace {
+void dropCalcChain(std::map<std::string, std::string>* parts) {
+  if (parts->erase("xl/calcChain.xml") == 0) return;
+  auto dropElement = [](std::string* xml, const std::string& element, const std::string& needle) {
+    for (size_t p; (p = xml->find(needle)) != std::string::npos;) {
+      const size_t lt = xml->rfind("<" + element, p);
+      const size_t gt = xml->find('>', p);
+      if (lt == std::string::npos || gt == std::string::npos) return;
+      xml->erase(lt, gt - lt + 1);
+    }
+  };
+  auto ct = parts->find("[Content_Types].xml");
+  if (ct != parts->end()) dropElement(&ct->second, "Override", "\"/xl/calcChain.xml\"");
+  auto rels = parts->find("xl/_rels/workbook.xml.rels");
+  if (rels != parts->end()) dropElement(&rels->second, "Relationship", "calcChain.xml\"");
+}
+}  // namespace
+
 void writeSheetInto(const std::string& path, const std::string& sheetName,
-                    const std::vector<OutColumn>& cols, bool writeHeader) {
+                    const std::vector<OutColumn>& cols, bool writeHeader, CellOrigin origin,
+                    bool modify, bool keepFmt) {
   if (sheetName.empty()) throw std::runtime_error("sheetreplace needs a sheet name");
   std::map<std::string, std::string> parts = readZip(path);
   if (parts.find("xl/workbook.xml") == parts.end()) {
@@ -1371,7 +1773,7 @@ void writeSheetInto(const std::string& path, const std::string& sheetName,
       }
     }
   }
-  const std::string sheetXml = rectSheetXml(cols, writeHeader, xfOf);
+  const std::string sheetXml = rectSheetXml(cols, writeHeader, xfOf, origin);
 
   const std::vector<SheetInfo> existing = workbookSheets(parts);
   std::string targetPart;
@@ -1379,10 +1781,26 @@ void writeSheetInto(const std::string& path, const std::string& sheetName,
     if (si.name == sheetName) { targetPart = si.part; break; }
   }
 
-  if (!targetPart.empty()) {
-    // The sheet is there: replace its part and touch NOTHING else. workbook.xml,
-    // the rels and [Content_Types].xml already describe it correctly.
+  if (!targetPart.empty() && modify) {
+    // sheetmodify: only the exported rectangle changes; the cells around it
+    // (their shared strings and styles included) stay as they are.
+    size_t nRows = 0;
+    for (const auto& c : cols) nRows = std::max(nRows, c.isNumber.size());
+    const long long r0 = origin.row;
+    const long long r1 = r0 + (writeHeader ? 1 : 0) + static_cast<long long>(nRows) - 1;
+    const int c0 = origin.col;
+    const int c1 = origin.col + static_cast<int>(cols.size()) - 1;
+    auto part = parts.find(targetPart);
+    if (part == parts.end())
+      throw std::runtime_error(targetPart + " is missing from " + path + " — refusing to modify it");
+    parts[targetPart] = mergeIntoSheet(part->second, sheetXml, r0, r1, c0, c1, keepFmt);
+    dropCalcChain(&parts);
+  } else if (!targetPart.empty()) {
+    // The sheet is there: replace its part. workbook.xml, the rels and
+    // [Content_Types].xml already describe it correctly; only the calculation
+    // chain can now name formula cells that are gone.
     parts[targetPart] = sheetXml;
+    dropCalcChain(&parts);
   } else {
     // A new sheet. Four documents have to agree about it, and a package where
     // they disagree is one Excel offers to "repair" -- which is a data-loss

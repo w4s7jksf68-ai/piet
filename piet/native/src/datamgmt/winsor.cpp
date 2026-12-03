@@ -271,8 +271,78 @@ ojson runWinsorCox(const eval::ParsedCommand& parsed, SessionState& session) {
     return wcError("winsor: variable " + genName + " already defined");
   }
   if (ds->dtype(varname) != "f64") {
-    return wcError("winsor: " + varname +
-                   " is a string variable; winsor needs a numeric variable");
+    // winsor.ado "works with strings" (its own header; marksample, strok): the
+    // sample is the if/in rows whose string is not empty, sorted bytewise, and
+    // the h smallest / largest become the (h+1)-th smallest / largest string
+    // (vs-stata bank c3d0262b3a38a0a2 `winsor make, gen(pw) p(0.1)` rc 0, r(N) 74).
+    const std::vector<std::string> text = dataset_shape_detail::columnAsStrings(*ds, varname);
+    std::vector<std::string> sortedS;
+    for (size_t i = 0; i < text.size(); ++i)
+      if (!text[i].empty() && inSample[i]) sortedS.push_back(text[i]);
+    eval::replaceRClass(session.eval);
+    session.eval.rValues.set("N", static_cast<double>(sortedS.size()));
+    eval::declareRPosted(session.eval, "winsor", {"N"});
+    if (sortedS.empty()) return wcErrorRc("no observations", 2000);
+    std::sort(sortedS.begin(), sortedS.end());
+    const int64_t ns = static_cast<int64_t>(sortedS.size());
+    if (haveH && !(hOpt >= 0.0 && hOpt <= static_cast<double>(ns)))
+      return wcError("winsor: h(" + fmtNum(hOpt) + ") is out of range for N = " +
+                     std::to_string(ns) + " non-missing observations");
+    const int64_t hs = haveH ? static_cast<int64_t>(hOpt)
+                             : static_cast<int64_t>(std::floor(pOpt * static_cast<double>(ns)));
+    if (hs <= 0) return wcErrorRc("0 values to be Winsorized", 198);
+    if (hs * 2 >= ns)
+      return wcErrorRc(std::to_string(hs) + " values to be Winsorized, " + std::to_string(ns) +
+                           " in data",
+                       198);
+    const std::string& loS = sortedS[static_cast<size_t>(hs)];
+    const std::string& hiS = sortedS[static_cast<size_t>(ns - hs - 1)];
+    const std::string csvPathS = mintCsvPath(session.workdir(), "winsor_cox_str");
+    {
+      std::ofstream csv(cecon::to_native_path(csvPathS), std::ios::binary);
+      if (!csv) return wcError("winsor: could not write the winsorized values");
+      for (size_t i = 0; i < text.size(); ++i) {
+        std::string v;
+        if (!text[i].empty() && inSample[i]) {
+          v = text[i];
+          if (!highOnly && v < loS) v = loS;
+          if (!lowOnly && v > hiS) v = hiS;
+        }
+        std::string esc = "\"";
+        for (char c : v) esc += c == '"' ? std::string("\"\"") : std::string(1, c);
+        csv << esc << "\"\n";
+      }
+      csv.flush();
+      if (!csv) return wcError("winsor: could not write the winsorized values");
+    }
+    const std::string outPathS = mintScratchPath(session.workdir(), "winsor_cox");
+    const CobraRunResult rs =
+        runCobra({"setcol", "--data", *session.currentHbin(), "--var", genName, "--values",
+                  csvPathS, "--dtype", "factor", "--new", "--out", outPathS});
+    if (!rs.ok) return wcError("winsor: " + cobraFailure(rs));
+    if (!cecon::native_exists(outPathS))
+      return wcError("winsor: failed writing output dataset (disk full or I/O error)");
+    // the new variable is the source's type (`gen `type' generate = varlist`)
+    const auto srcMeta = session.varMeta.find(varname);
+    std::optional<std::string> srcType;
+    if (srcMeta != session.varMeta.end()) srcType = srcMeta->second.stataType;
+    session.load(outPathS);
+    if (srcType.has_value()) session.varMeta[genName].stataType = srcType;
+    std::string pText;
+    {
+      char b[64];
+      std::snprintf(b, sizeof(b), "%.15g", pOpt);
+      pText = b;
+      if (pText.rfind("0.", 0) == 0) pText.erase(0, 1);
+    }
+    session.varMeta[genName].label =
+        varname + ", " + (haveP ? "Winsorized fraction " + pText
+                                : "Winsorized extreme " + std::to_string(hs)) +
+        (lowOnly ? ", low only" : highOnly ? ", high only" : "");
+    eval::replaceRClass(session.eval);
+    session.eval.rValues.set("N", static_cast<double>(ns));
+    eval::declareRPosted(session.eval, "winsor", {"N"});
+    return mutationResult(session, "gen", {genName});
   }
 
   const cecon::Column& column = ds->col(varname);

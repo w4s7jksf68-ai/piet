@@ -449,27 +449,29 @@ void testW2PredictFrame() {
   }
   // The ONE kept refusal: a model PIET records no mask for is a NAMED r(198)
   // that writes nothing -- never a guess, and never the mask an earlier fit left
-  // on the rows. PIET limit by design (SPEC §5.5/§7). The fit is `qreg ...,
-  // vce(robust)`, whose engine path has no admitted-rows output; this arm used `pca`,
-  // then `ivregress liml`, until each recorded its sample (liml since the vs-stata bank
-  // wave, bank 447495d2 `ivregress liml ...` ESAMPLE 74). When qreg's is wired too, move
-  // the arm to a fit that still is not -- the property is the refusal, not the command.
+  // on the rows. PIET limit by design (SPEC §5.5/§7). The fit is `mediate`, whose
+  // engine path has no admitted-rows output; this arm used `pca`, then `ivregress
+  // liml`, then `qreg ..., vce(robust)`, until each recorded its sample (liml since
+  // the vs-stata bank wave, bank 447495d2 ESAMPLE 74; qreg since m15 S6a, bank
+  // b140a6f8 `qreg price mpg weight, vce(robust)` ESAMPLE 74). When mediate's is
+  // wired too, move the arm to a fit that still is not -- the property is the
+  // refusal, not the command.
   {
     piet::SessionState session(workdir);
     w2pfSmallsData(session);
     (void)piet::dispatch("quietly regress y x2 t if id < 4", session);
     auto before = w2pfRun("count if e(sample)", session);
-    auto fit = w2pfRun("quietly qreg y x2 t, vce(robust)", session);
+    auto fit = w2pfRun("quietly mediate (y) (x2) (t, continuous(1 2))", session);
     const int cols = w2pfCols(session);
     auto g = w2pfRun("generate z = 1 if e(sample)", session);
     auto c = w2pfRun("count if e(sample)", session);
     const bool named = g.second.find("e(sample)") != std::string::npos &&
-                       g.second.find("qreg") != std::string::npos;
+                       g.second.find("mediate") != std::string::npos;
     w2check(before.first == "0" && fit.first == "0" && g.first == "198" && named &&
                 !w2pfHas(session, "z") && c.first == "198" && w2pfCols(session) == cols,
-            "W2 predictframe (e(sample) T2): after `qreg ..., vce(robust)` -- a fit with no "
+            "W2 predictframe (e(sample) T2): after `mediate` -- a fit with no "
             "recorded sample mask -- `generate z = 1 if e(sample)` and `count if e(sample)` are a "
-            "NAMED r(198) naming qreg, and nothing is written, although the regress before it "
+            "NAMED r(198) naming mediate, and nothing is written, although the regress before it "
             "left its mask on the rows. Main: r(198) for the regress too (count before = " +
                 before.first + "). Got fit " + fit.first + ", generate " + g.first + " `" +
                 g.second + "`, count " + c.first);

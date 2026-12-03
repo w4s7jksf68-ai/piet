@@ -1101,8 +1101,8 @@ bool route_describe(std::string& cmd,
       blocks.push_back(ojson(handlers::runListStata(names, parsed, session, lo)));
       return true;
     }
-    blocks.push_back(
-        ojson(handlers::runList(vl, parsed.ifExpr, parsed.inRange, session, listNoLabel)));
+    blocks.push_back(ojson(handlers::runList(vl, parsed.ifExpr, parsed.inRange, session,
+                                             listNoLabel, /*wholeSelection=*/true)));
     return true;
   }
 

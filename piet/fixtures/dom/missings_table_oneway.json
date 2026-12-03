@@ -1,0 +1,1 @@
+{"type": "tabulate", "vars": ["# of missing values"], "table": {"rows": ["0.0", "1.0", "2.0"], "values": {"0.0": 1, "1.0": 1, "2.0": 1}, "margins": {"total": 3}}, "stub_lines": ["# of", "missing", "values"]}

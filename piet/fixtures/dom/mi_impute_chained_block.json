@@ -1,0 +1,35 @@
+{
+ "type": "mi",
+ "subcommand": "impute",
+ "title": "Multivariate imputation",
+ "title2": "Chained equations",
+ "imputations": 2,
+ "added": 2,
+ "updated": 0,
+ "first_m": 1,
+ "last_m": 2,
+ "header2": [
+  {
+   "left": "Initialization: monotone",
+   "label": "Iterations",
+   "value": 0.0
+  },
+  {
+   "left": "",
+   "label": "burn-in",
+   "value": 0.0
+  }
+ ],
+ "legend": [
+  "             price: linear regression"
+ ],
+ "rows": [
+  {
+   "variable": "price",
+   "complete": 68,
+   "incomplete": 6,
+   "imputed": 6,
+   "total": 74
+  }
+ ]
+}

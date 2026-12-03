@@ -24,7 +24,7 @@ struct TsRegInputs {
 };
 TsRegInputs load_tsreg(const Dataset& ds, const char* cmd, const std::string& y,
                        const std::vector<std::string>& xs, const std::string& tvar,
-                       const std::string& pvar) {
+                       const std::string& pvar, bool addConstant = true) {
     TsRegInputs r;
     const double* traw = require_num(ds, cmd, tvar);
     int64_t n_raw = ds.n_rows();
@@ -39,15 +39,17 @@ TsRegInputs load_tsreg(const Dataset& ds, const char* cmd, const std::string& y,
     GlmInputs& g = r.g;
     g.keep = keep;
     g.n = static_cast<int64_t>(keep.size());
-    g.k = kx + 1;
+    g.k = kx + (addConstant ? 1 : 0);
     g.X.assign(static_cast<size_t>(g.n) * g.k, 0.0);
     for (int c = 0; c < kx; ++c) {
         auto col = gather_rows(xraw[c], keep);
         std::copy(col.begin(), col.end(), g.X.data() + static_cast<int64_t>(c) * g.n);
         g.names.push_back(xs[static_cast<size_t>(c)]);
     }
-    for (int64_t i = 0; i < g.n; ++i) g.X[static_cast<int64_t>(kx) * g.n + i] = 1.0;
-    g.names.push_back("(intercept)");
+    if (addConstant) {
+        for (int64_t i = 0; i < g.n; ++i) g.X[static_cast<int64_t>(kx) * g.n + i] = 1.0;
+        g.names.push_back("(intercept)");
+    }
     g.y = gather_rows(yraw, keep);
     r.time = gather_rows(traw, keep);
     if (praw) r.panel = gather_rows(praw, keep);
@@ -61,7 +63,7 @@ int cmd_newey(const std::vector<std::string>& a) {
     std::string data = opt(a, "--data"), y = opt(a, "--y"), xcsv = opt(a, "--x"), tvar = opt(a, "--timevar");
     if (data_missing(data) || y.empty() || xcsv.empty() || tvar.empty() || opt(a, "--lag").empty()) {
         std::fprintf(stderr, "usage: cobra newey --data f.hbin --y Y --x X1,X2 --timevar T --lag M "
-                             "[--panelvar P] [--force] [--delta D] [--keepif EXPR] "
+                             "[--panelvar P] [--force] [--nocons] [--delta D] [--keepif EXPR] "
                              "[--esample-out PATH [--esample-index COL --esample-n N]] [--out f.json]\n"
                              "  Newey-West HAC SE (Bartlett kernel, lag M); lag 0 == robust OLS.\n"
                              "  --panelvar P  xtset panel: lags pair rows of one panel only.\n"
@@ -77,7 +79,8 @@ int cmd_newey(const std::vector<std::string>& a) {
     const std::string src_data = data, keepif = opt(a, "--keepif");
     data = maybe_keepif(data, keepif);
     const Dataset& ds = acquire_data(data);
-    TsRegInputs in = load_tsreg(ds, "newey", y, split_csv(xcsv), tvar, pvar);
+    const bool noConstant = has(a, "--nocons");
+    TsRegInputs in = load_tsreg(ds, "newey", y, split_csv(xcsv), tvar, pvar, !noConstant);
     // BUG-1269: r(2000) "no observations". One row is not r(2001) here: StataBE
     // refuses it as "t is regularly spaced, but does not have intervals of 1"
     // (the Checkt block below).
@@ -125,7 +128,7 @@ int cmd_newey(const std::vector<std::string>& a) {
     // e(df_m)/e(F): newey.ado's `test indv, min` on the HAC V, the slopes (every
     // coefficient but the intercept, which is last) jointly zero; F = W / q over df_r.
     // StataBE 19.5 (BUG-1503 i3.do): F(2, 197) = 187.20427640633693.
-    const int q = r.k - 1;
+    const int q = noConstant ? r.k : r.k - 1;
     if (q > 0) {
         std::vector<double> R(static_cast<size_t>(q) * r.k, 0.0);  // q x k row-major
         for (int j = 0; j < q; ++j) R[static_cast<size_t>(j) * r.k + j] = 1.0;

@@ -1782,6 +1782,11 @@ mark.find-hit-current {
 
 .browser-spacer { width: 100%; }
 
+.browser-empty {
+  margin: var(--s-md);
+  color: var(--neutral-text-muted);
+}
+
 .browser-cell {
   flex: 1;
   padding: 1px var(--s-xs);
@@ -1831,6 +1836,11 @@ mark.find-hit-current {
   color: #fff;
   background: var(--graph-accent-2);
   border-color: transparent;
+}
+.browser-note {
+  margin-left: var(--s-sm);
+  font-size: var(--fs-ui-sm);
+  color: var(--neutral-text-muted);
 }
 /* In edit mode, cells show they're clickable */
 .grid-editable .browser-row .browser-cell:not(.browser-gutter) { cursor: cell; }

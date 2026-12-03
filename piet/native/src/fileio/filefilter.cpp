@@ -50,7 +50,47 @@ namespace {
 // `unicode` asks for a UTF-16 one, which would change which bytes match, so it
 // is refused rather than ignored.
 const piet::eval::OptVocab& kVocabFilefilter = piet::eval::registerOptVocab(
-    {"filefilter"}, {{"from", "to", "replace", "ascii"}, {"unicode"}});
+    {"filefilter"},
+    {{"from", "to", "replace", "ascii", "ascii2ebcdic", "ebcdic2ascii"}, {"unicode"}});
+
+// ascii2ebcdic / ebcdic2ascii translate byte by byte through the POSIX `dd`
+// conv=ebcdic / conv=ascii tables; StataBE's output matches them byte for byte
+// (vs-stata bank ea84f3bf2a1482c5, 42d8a1eca66ee546: tab -> 5, newline -> 37,
+// and back 9 -> 141, 10 -> 142).
+const unsigned char kAsciiToEbcdic[256] = {
+      0,   1,   2,   3,  55,  45,  46,  47,  22,   5,  37,  11,  12,  13,  14,  15,
+     16,  17,  18,  19,  60,  61,  50,  38,  24,  25,  63,  39,  28,  29,  30,  31,
+     64,  90, 127, 123,  91, 108,  80, 125,  77,  93,  92,  78, 107,  96,  75,  97,
+    240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 122,  94,  76, 126, 110, 111,
+    124, 193, 194, 195, 196, 197, 198, 199, 200, 201, 209, 210, 211, 212, 213, 214,
+    215, 216, 217, 226, 227, 228, 229, 230, 231, 232, 233, 173, 224, 189, 154, 109,
+    121, 129, 130, 131, 132, 133, 134, 135, 136, 137, 145, 146, 147, 148, 149, 150,
+    151, 152, 153, 162, 163, 164, 165, 166, 167, 168, 169, 192,  79, 208,  95,   7,
+     32,  33,  34,  35,  36,  21,   6,  23,  40,  41,  42,  43,  44,   9,  10,  27,
+     48,  49,  26,  51,  52,  53,  54,   8,  56,  57,  58,  59,   4,  20,  62, 225,
+     65,  66,  67,  68,  69,  70,  71,  72,  73,  81,  82,  83,  84,  85,  86,  87,
+     88,  89,  98,  99, 100, 101, 102, 103, 104, 105, 112, 113, 114, 115, 116, 117,
+    118, 119, 120, 128, 138, 139, 140, 141, 142, 143, 144, 106, 155, 156, 157, 158,
+    159, 160, 170, 171, 172,  74, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183,
+    184, 185, 186, 187, 188, 161, 190, 191, 202, 203, 204, 205, 206, 207, 218, 219,
+    220, 221, 222, 223, 234, 235, 236, 237, 238, 239, 250, 251, 252, 253, 254, 255};
+const unsigned char kEbcdicToAscii[256] = {
+      0,   1,   2,   3, 156,   9, 134, 127, 151, 141, 142,  11,  12,  13,  14,  15,
+     16,  17,  18,  19, 157, 133,   8, 135,  24,  25, 146, 143,  28,  29,  30,  31,
+    128, 129, 130, 131, 132,  10,  23,  27, 136, 137, 138, 139, 140,   5,   6,   7,
+    144, 145,  22, 147, 148, 149, 150,   4, 152, 153, 154, 155,  20,  21, 158,  26,
+     32, 160, 161, 162, 163, 164, 165, 166, 167, 168, 213,  46,  60,  40,  43, 124,
+     38, 169, 170, 171, 172, 173, 174, 175, 176, 177,  33,  36,  42,  41,  59, 126,
+     45,  47, 178, 179, 180, 181, 182, 183, 184, 185, 203,  44,  37,  95,  62,  63,
+    186, 187, 188, 189, 190, 191, 192, 193, 194,  96,  58,  35,  64,  39,  61,  34,
+    195,  97,  98,  99, 100, 101, 102, 103, 104, 105, 196, 197, 198, 199, 200, 201,
+    202, 106, 107, 108, 109, 110, 111, 112, 113, 114,  94, 204, 205, 206, 207, 208,
+    209, 229, 115, 116, 117, 118, 119, 120, 121, 122, 210, 211, 212,  91, 214, 215,
+    216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227, 228,  93, 230, 231,
+    123,  65,  66,  67,  68,  69,  70,  71,  72,  73, 232, 233, 234, 235, 236, 237,
+    125,  74,  75,  76,  77,  78,  79,  80,  81,  82, 238, 239, 240, 241, 242, 243,
+     92, 159,  83,  84,  85,  86,  87,  88,  89,  90, 244, 245, 246, 247, 248, 249,
+     48,  49,  50,  51,  52,  53,  54,  55,  56,  57, 250, 251, 252, 253, 254, 255};
 
 }  // namespace
 
@@ -202,6 +242,14 @@ ojson runFilefilter(const eval::ParsedCommand& parsed, SessionState& session) {
                        198);
     (isFrom ? fromDecoded : toDecoded) = t;
   }
+  const bool toEbcdic = hasFlag(parsed.opts, "ascii2ebcdic");
+  const bool toAscii = hasFlag(parsed.opts, "ebcdic2ascii");
+  if (toEbcdic && toAscii)
+    return ioErrorRc("options ascii2ebcdic and ebcdic2ascii may not be combined", 198);
+  if ((toEbcdic || toAscii) && (fromOpt.has_value() || toOpt.has_value()))
+    return ioErrorRc(std::string("options from() and to() may not be combined with ") +
+                         (toEbcdic ? "ascii2ebcdic" : "ebcdic2ascii"),
+                     198);
   // No from(): nothing to look for, so the file is copied as it is (StataBE,
   // bank 09cfff54ecf6fec8). No to(): the matches are removed (26116b92884118b6).
   const bool fromEmpty = fromDecoded.empty();
@@ -237,6 +285,22 @@ ojson runFilefilter(const eval::ParsedCommand& parsed, SessionState& session) {
   }
   auto bytes = readWholeFile(inPath);
   if (!bytes.has_value()) return ioError("filefilter: cannot read " + inSpelling, "data_io");
+
+  if (toEbcdic || toAscii) {
+    // Every byte is translated and counted; the pattern sizes Stata reports are
+    // the 256-entry table's (bank ea84f3bf2a1482c5: a 32-byte file gives
+    // r(occurrences) 32, r(bytes_from) = r(bytes_to) = 256). Nothing is shown.
+    const unsigned char* table = toEbcdic ? kAsciiToEbcdic : kEbcdicToAscii;
+    std::string converted = *bytes;
+    for (char& c : converted) c = static_cast<char>(table[static_cast<unsigned char>(c)]);
+    if (auto err = commitBytes("filefilter", outPath, outSpelling, converted)) return *err;
+    eval::replaceRClass(session.eval);
+    session.eval.rValues.set("occurrences", static_cast<double>(converted.size()));
+    session.eval.rValues.set("bytes_from", 256.0);
+    session.eval.rValues.set("bytes_to", 256.0);
+    eval::declareRPosted(session.eval, "filefilter", {"occurrences", "bytes_from", "bytes_to"});
+    return silent();
+  }
 
   std::string result;
   result.reserve(bytes->size());

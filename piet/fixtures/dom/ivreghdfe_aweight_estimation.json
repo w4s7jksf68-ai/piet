@@ -1,0 +1,128 @@
+{
+ "type": "estimation",
+ "estimator": "ivreghdfe",
+ "depvar": "price",
+ "n_obs": 69.0,
+ "coeftable": [
+  {
+   "b": 1123.1549567311138,
+   "ci_hi": 2830.386416359426,
+   "ci_lo": -584.0765028971987,
+   "name": "mpg",
+   "p": 0.19332454379633368,
+   "se": 854.0549202831938,
+   "t": 1.3150851661374303
+  },
+  {
+   "b": 8.700536481957549,
+   "ci_hi": 18.20802092736436,
+   "ci_lo": -0.8069479634492627,
+   "name": "weight",
+   "p": 0.07216290257226941,
+   "se": 4.756188051902134,
+   "t": 1.8293087630288207
+  }
+ ],
+ "n_clusters": 0.0,
+ "cluster_dof_k": 0,
+ "dof_resid": 62,
+ "first_stage_F": {
+  "mpg": 1.2937153963471848
+ },
+ "kp_wald_F": null,
+ "chi2": 11.331245626223453,
+ "rmse": 4786.576239858801,
+ "chi2_df": 2.0,
+ "absorbed": {
+  "rep78": 5
+ },
+ "vcov_type": "iid",
+ "df_r": 62.0,
+ "r_after_fit": {
+  "scalars": {},
+  "macros": {
+   "mcmethod": "noadjust"
+  }
+ },
+ "ivreg2": {
+  "title": "IV (2SLS) estimation",
+  "model": "iv",
+  "hac_b": "Estimates efficient for homoskedasticity only",
+  "hac_v": "Statistics consistent for homoskedasticity only",
+  "hac_v2": "",
+  "N": 69.0,
+  "sum_w": 142.0,
+  "Fdf1": 2.0,
+  "Fdf2": 62.0,
+  "F": 5.665622813111726,
+  "Fp": 0.00549770520910424,
+  "yyc": 550109080.4253701,
+  "yy": 550109080.4253701,
+  "rss": 1420501350.1988108,
+  "r2c": -1.5822176014626277,
+  "r2u": -1.5822176014626277,
+  "rmse": 4786.576239858801,
+  "robust": false,
+  "has_kernel": false,
+  "endog_ct": 1.0,
+  "idstat": 2.8076731906020513,
+  "iddf": 2.0,
+  "idp": 0.24565268375723454,
+  "cdf": 1.2937153963471835,
+  "widstat": 1.2937153963471835,
+  "stock_yogo": [
+   {
+    "label": "10% maximal IV size",
+    "cv": 19.93
+   },
+   {
+    "label": "15% maximal IV size",
+    "cv": 11.59
+   },
+   {
+    "label": "20% maximal IV size",
+    "cv": 8.75
+   },
+   {
+    "label": "25% maximal IV size",
+    "cv": 7.25
+   }
+  ],
+  "j": 0.40484248186562183,
+  "jdf": 1.0,
+  "jp": 0.5245989345672759,
+  "nocollin": false,
+  "lists": {
+   "instd": [
+    "mpg"
+   ],
+   "inexog": [
+    "weight"
+   ],
+   "exexog": [
+    "length",
+    "turn"
+   ],
+   "partial": [
+    "_cons"
+   ],
+   "dups": [],
+   "collin": [],
+   "ecollin": []
+  },
+  "pre": [],
+  "absorbed": {
+   "rows": [
+    {
+     "name": "rep78",
+     "categories": 5.0,
+     "redundant": 0.0,
+     "coefs": 5.0,
+     "mark": ""
+    }
+   ],
+   "notes": [],
+   "iterations": 1
+  }
+ }
+}

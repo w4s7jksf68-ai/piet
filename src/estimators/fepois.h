@@ -4,6 +4,7 @@
 // IRLS where each step is a weighted HDFE-demeaned WLS. Matches fepois/ppmlhdfe.
 #pragma once
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -65,6 +66,14 @@ struct FepoisResult {
 
     int demean_iters = 0;
     bool demean_converged = true;
+    // ppmlhdfe's e(ic) (the iteration at which the package's own stopping rule is met
+    // on these iterates; 0 when not tracked: two or more absorbed groups, or no
+    // convergence) and e(rss), the normalized weighted residual sum of squares of that
+    // iteration's regression (of the last one when the rule is not tracked; NaN without
+    // convergence). The fit runs at least to that iteration. See PpmlStoppingRule in
+    // fepois.cpp.
+    int ppml_ic = 0;
+    double ppml_rss = std::numeric_limits<double>::quiet_NaN();
     int64_t n_dropped = 0;
     bool has_offset = false;
 

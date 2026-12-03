@@ -490,7 +490,6 @@ ojson runRegress(const eval::ParsedCommand& parsed, SessionState& session,
   bool sawRobustFlag = false;
   std::optional<std::string> clusterOpt;
   bool noConstant = false;
-  std::optional<double> level;
   bool keepSingletons = false;
   // BUG-539: reghdfe's `residuals[(newvar)]`. Bare -> `_reghdfe_resid`
   // (w2_smalls.log reghdfe_bare_resid/residuals/res/residual/resi, all rc 0
@@ -526,13 +525,6 @@ ojson runRegress(const eval::ParsedCommand& parsed, SessionState& session,
       // `noAbsorb2` and never reads it: `has_standard_fe` (:212) is decided
       // by absorb() ALONE, so the flag is consumed here and absorb() still
       // wins when both are typed. Nothing to push -- no absorb(), no --fe.
-    } else if (k == "level" && !v.isBool) {
-      try {
-        // a non-integer level is Stata's too (bank ca997ce5 `level(99.9)`: r(table)
-        // crit 3.2934, the 99.9% interval); stoi read 99
-        level = std::stod(v.strValue);
-      } catch (...) {
-      }
     } else if (k == "keepsingletons" && v.isBool && v.boolValue) {
       // BS-068: reghdfe's own option name — real Stata has no
       // `keepsingletons` on plain regress/feols at all (that gate is below,
@@ -877,30 +869,8 @@ ojson runRegress(const eval::ParsedCommand& parsed, SessionState& session,
   const bool feNoCons = noConstant && stataCmd == "reghdfe" &&
                         std::find(argv.begin(), argv.end(), "--fe") != argv.end();
   if (noConstant && !feNoCons) argv.push_back("--no-intercept");
-  // BS-048 (BETA A4) — session.level fallback NOT added here: verified
-  // cobra's own feols CLI (cmd_feols, apps/cmds/cmds_linear.cpp) never
-  // reads `opt(a, "--level", ...)` at all — the ONLY apps/cmds/*.cpp sites
-  // that do are qreg/sdtest/ttest/mediate, and only ttest is wired into
-  // PIET's dispatch surface today (runTtest carries the session.level
-  // fallback instead). Forwarding --level to a command that never consumes
-  // it trips cobra's E6 unconsumed-flag net (common.cpp::
-  // check_unconsumed_flags) and turns an otherwise-successful regression
-  // into a hard error — a session.level fallback here would make an
-  // ordinary `set level 90` + subsequent plain `regress` newly error where
-  // it worked before. The pre-existing explicit `level(#)` handling below
-  // has the SAME latent gap (untested by any freeze fixture — no
-  // `level(...)` usage anywhere in debug_all.do) but is OUT of this phase's
-  // 4-mechanism scope to fix; flagged for the operator.
-  if (level.has_value()) {
-    if (!(*level >= 1 && *level <= 99.99)) {
-      return engineErrorBlock("level(#) must be between 1 and 99.99.",
-                              "unsupported_option");
-    }
-    char buf[64];
-    std::snprintf(buf, sizeof buf, "%.17g", *level);
-    argv.push_back("--level");
-    argv.push_back(buf);
-  }
+  const auto level = est_detail::appendFitLevel(parsed, session.level, argv);
+  if (!level) return stataRefusalBlock("level() must be between 10 and 99.99 inclusive", 198);
 
   // P3 weights wave: registry.cpp's AllWeights row for regress/reghdfe/feols
   // means the tokenizer already let aw/fw/iw/pw all the way through here —
@@ -1386,6 +1356,7 @@ ojson runRegress(const eval::ParsedCommand& parsed, SessionState& session,
     }
   }
   ojson block = cobraToEstimation(raw, "feols", &session);
+  if (*level != 95.0) block["level"] = *level;
   if (feNoCons && block.contains("coeftable") && block["coeftable"].is_array()) {
     ojson kept = ojson::array();
     for (const auto& row : block["coeftable"]) {
@@ -1755,99 +1726,9 @@ ojson runRegress(const eval::ParsedCommand& parsed, SessionState& session,
   // an absorbed term that is not a plain numeric variable, or a fit whose e(sample) is
   // not on the working frame when the count needs it. Cached reply only, like df_a
   // above; the strings and e(dof_table) are posted with the model below.
-  struct HdfeDof {
-    std::vector<std::string> names;  // e(extended_absvars), the dof_table rows
-    std::vector<double> K, M, inexact, nested;
-  };
-  std::optional<HdfeDof> hdfeDof;
-  if (stataCmd == "reghdfe" && lm.result.has_value() && lm.result->is_object()) {
-    const ojson& rr = *lm.result;
-    HdfeDof d;
-    bool ok = true;
-    if (lm.fe.empty()) {
-      d = HdfeDof{{"_cons"}, {1.0}, {0.0}, {0.0}, {0.0}};
-    } else if (rr.contains("absorbed") && rr["absorbed"].is_object() &&
-               rr["absorbed"].size() == lm.fe.size()) {
-      std::set<std::string> nestedSet;
-      if (rr.contains("nested_fe") && rr["nested_fe"].is_array()) {
-        for (const auto& n : rr["nested_fe"]) {
-          if (n.is_string()) nestedSet.insert(n.get<std::string>());
-          else ok = false;
-        }
-      }
-      // in absorb() order (lm.fe), which the reply's `absorbed` object does not keep
-      for (const std::string& name : lm.fe) {
-        ok = cecon::ident::isValidName(name) && rr["absorbed"].contains(name) &&
-             rr["absorbed"][name].is_number();
-        if (!ok) break;
-        const bool nst = nestedSet.count(name) > 0;
-        d.names.push_back(name);
-        d.K.push_back(rr["absorbed"][name].get<double>());
-        d.M.push_back(nst ? d.K.back() : 0.0);
-        d.inexact.push_back(0.0);
-        d.nested.push_back(nst ? 1.0 : 0.0);
-      }
-      std::vector<size_t> rest;  // the variables not nested in a cluster, in order
-      for (size_t g = 0; ok && g < d.names.size(); ++g)
-        if (d.nested[g] == 0.0) rest.push_back(g);
-      const bool anyNested = rest.size() < d.names.size();
-      for (size_t r = 0; ok && r < rest.size(); ++r) {
-        if (r > 0 || anyNested) d.M[rest[r]] = 1.0;
-        if (r > 1) d.inexact[rest[r]] = 1.0;
-      }
-      if (ok && rest.size() >= 2) {
-        // comp[a][b], a < b: the connected components of rest[a] and rest[b]
-        std::vector<std::vector<double>> comp(rest.size(), std::vector<double>(rest.size(), 0.0));
-        if (d.names.size() == 2 && rr.contains("k_absorbed") && rr["k_absorbed"].is_number()) {
-          comp[0][1] = d.K[0] + d.K[1] - rr["k_absorbed"].get<double>();
-        } else {
-          const auto rows = est_detail::esampleRowsM4(session, lm);
-          const char* rowsKey = rr.contains("n_rows") ? "n_rows" : "n_obs";
-          ok = rows.has_value() && rr.contains(rowsKey) && rr[rowsKey].is_number() &&
-               static_cast<double>(rows->size()) == rr[rowsKey].get<double>();
-          // each variable's categories coded 0..K-1 over e(sample)'s rows
-          std::vector<std::vector<size_t>> codes(rest.size());
-          std::vector<size_t> levels(rest.size(), 0);
-          for (size_t r = 0; ok && r < rest.size(); ++r) {
-            const double* v = est_detail::f64ColumnM4(session, d.names[rest[r]]);
-            ok = v != nullptr;
-            if (!ok) break;
-            std::map<double, size_t> lev;
-            codes[r].reserve(rows->size());
-            for (const int64_t i : *rows)
-              codes[r].push_back(lev.emplace(v[i], lev.size()).first->second);
-            levels[r] = lev.size();
-            ok = static_cast<double>(levels[r]) == d.K[rest[r]];  // the engine's categories
-          }
-          // a pair's components: union-find over its categories, joined by every row
-          for (size_t a = 0; ok && a < rest.size(); ++a) {
-            for (size_t b = a + 1; b < rest.size(); ++b) {
-              std::vector<size_t> parent(levels[a] + levels[b]);
-              std::iota(parent.begin(), parent.end(), size_t{0});
-              const auto find = [&parent](size_t x) {
-                while (parent[x] != x) x = parent[x] = parent[parent[x]];  // path halving
-                return x;
-              };
-              size_t groups = parent.size();
-              for (size_t i = 0; i < codes[a].size(); ++i) {
-                const size_t p = find(codes[a][i]), q = find(levels[a] + codes[b][i]);
-                if (p != q) {
-                  parent[p] = q;
-                  --groups;
-                }
-              }
-              comp[a][b] = static_cast<double>(groups);
-            }
-          }
-        }
-        for (size_t b = 1; ok && b < rest.size(); ++b)
-          for (size_t a = 0; a < b; ++a) d.M[rest[b]] = std::max(d.M[rest[b]], comp[a][b]);
-      }
-    } else {
-      ok = false;
-    }
-    if (ok) hdfeDof = d;
-  }
+  std::optional<est_detail::HdfeDofM4> hdfeDof;
+  if (stataCmd == "reghdfe" && lm.result.has_value() && lm.result->is_object())
+    hdfeDof = est_detail::hdfeAbsorbedDofM4(session, lm, *lm.result);
   if (hdfeDof.has_value()) {
     ojson& rr = *lm.result;
     double initial = 0.0, redundant = 0.0, nested = 0.0;

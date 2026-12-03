@@ -30,6 +30,10 @@ bool commandNeedsNoData(const std::string& cmd) {
       // idiom's first two steps; version/compress/set are pure no-ops;
       // egen/bysort/postfile/label define et al. can run before `use` too).
       "clear",     "set",    "version",   "compress", "exit",   "egen",
+      // m15 S12e: insobs on nothing is `set obs` (vs-stata bank 73f6155599664d00
+      // `insobs 3`: "(3 observations added)"), and range sets the observations
+      // itself when there are none (range.ado).
+      "insobs",    "range",
       "bysort",    "by",     "postfile",  "post",     "postclose",
       // BUG-028 + U7/S9 offline shims: `log using`/`log close|off|on`, plus
       // which/ssc/confirm/mkdir/erase, must all work before any `use`
@@ -151,10 +155,13 @@ bool commandNeedsNoData(const std::string& cmd) {
       // `saveold`, which WRITE the frame out, so running them with nothing in
       // memory is a genuine no-data error rather than a blocked route.
       "insheet", "infile",   "infix",    "putexcel", "filefilter", "copy",
-      "unzipfile", "zipfile", "odbc",    "spshape2dta",
+      "unzipfile", "zipfile", "odbc",    "spshape2dta", "spset", "xmluse",
       // AER tier-1: file, estimate-store, label-store, matrix-store and display
       // verbs that read no dataset (zipsave alone needs one, and checks itself).
       "zipuse", "require", "_dots", "postutil", "lrtest", "matsort", "matselrc", "numlabel",
+      // zipsave judges an empty memory itself: r(111), or with emptyok the empty
+      // file (bank bd7a49328339f972).
+      "zipsave",
       "findname",  // rc 0 and silent with no data (StataBE, lane-meta probe mx5)
       // AER-SCOPE1 bundle I (UTIL): `filelist` builds its dataset FROM the
       // filesystem, so like `use` it must run with nothing in memory. Every

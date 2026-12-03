@@ -182,12 +182,18 @@ ojson runEstimatesSave(const std::string& fileArg, bool replace, SessionState& s
   doc["last_model"] = session.lastModel().has_value() ? lastModelToJson(*session.lastModel())
                                                       : ojson(nullptr);
   doc["added"] = session.estAdded;
+  // The e() stores travel in the file, as Stata's `estimates save` writes the whole
+  // e() and `estimates use` reads it back (bank 6026847c: `estimates use` then
+  // `ereturn list` lists regress's e(title), e(model), e(ll), ... as before the save).
   // eb-order T-P3: a posting with no fitted model behind it (estpost) has no
-  // LastModel to republish its e() on `use`, so its e() stores travel in the
-  // file -- e(cmd)/e(subcmd), e(N), e(mean)/e(sd)/... (w2v_estpost_ematrix.log
-  // ep14s_ecmd `estpost|summarize`, ep14s_emean_12). A fit's stores come back
-  // from its LastModel, as before.
-  if (!session.lastModel().has_value()) {
+  // LastModel at all -- e(cmd)/e(subcmd), e(N), e(mean)/e(sd)/...
+  // (w2v_estpost_ematrix.log ep14s_ecmd `estpost|summarize`, ep14s_emean_12). A
+  // fit's LastModel republishes only what setLastModel derives from it (e(cmd),
+  // e(depvar), e(vce), the reply's scalars); what the fit posted on top of it
+  // (ivreg2's e(S), e(model), e(k_eq), a stored stage's e(V), estimates_title, ...)
+  // comes back from these stores, with the names that sit on top of the fit, exactly
+  // as `estimates restore` reinstalls a stored snapshot.
+  {
     ojson strs = ojson::object(), scs = ojson::object(), mats = ojson::object();
     for (const auto& [k, v] : session.eval.eStrings.items()) strs[k] = v;
     for (const auto& [k, v] : session.eval.eScalars.items())
@@ -202,6 +208,7 @@ ojson runEstimatesSave(const std::string& fileArg, bool replace, SessionState& s
       mats[k] = {{"rownames", m.rownames}, {"colnames", m.colnames}, {"data", data}};
     }
     doc["e_posted"] = {{"strings", strs}, {"scalars", scs}, {"matrices", mats}};
+    if (session.lastModel().has_value()) doc["e_on_fit"] = session.eOnFitNames;
   }
 
   std::ofstream f(cecon::to_native_path(fp), std::ios::binary);
@@ -243,6 +250,46 @@ ojson runEstimatesUse(const std::string& fileArg, SessionState& session) {
         "so refusing rather than restoring a model this file does not describe.");
   }
 
+  // The e() stores as the file wrote them replace the live ones whole (Stata's
+  // `estimates use` clears e() and reads the file's). For a fit, two hidden names are
+  // left out: e(_estimates_name) binds the results to a stored name in THIS session,
+  // and e(_estimates_sample) "user" describes a sample the file does not carry
+  // (results read from a file have no e(sample)).
+  auto skipHidden = [](const std::string& k) {
+    return k == "_estimates_name" || k == "_estimates_sample";
+  };
+  auto loadEStores = [&](const ojson& ep, bool fit) {
+    session.eval.eScalars = eval::OrderedFloatDict();
+    session.eval.eStrings.clear();
+    session.eval.eMatrices.clear();
+    if (ep.contains("strings") && ep["strings"].is_object())
+      for (const auto& [k, v] : ep["strings"].items())
+        if (v.is_string() && !(fit && skipHidden(k))) session.eval.setEString(k, v.get<std::string>());
+    if (ep.contains("scalars") && ep["scalars"].is_object())
+      for (const auto& [k, v] : ep["scalars"].items())
+        session.eval.setEScalar(k, v.is_number() ? v.get<double>()
+                                                 : std::numeric_limits<double>::quiet_NaN());
+    if (ep.contains("matrices") && ep["matrices"].is_object()) {
+      for (const auto& [k, mj] : ep["matrices"].items()) {
+        eval::EvalMatrix em;
+        if (mj.contains("rownames") && mj["rownames"].is_array())
+          em.rownames = mj["rownames"].get<std::vector<std::string>>();
+        if (mj.contains("colnames") && mj["colnames"].is_array())
+          em.colnames = mj["colnames"].get<std::vector<std::string>>();
+        if (mj.contains("data") && mj["data"].is_array()) {
+          for (const auto& row : mj["data"]) {
+            std::vector<double> r;
+            if (row.is_array())
+              for (const auto& c : row)
+                r.push_back(c.is_number() ? c.get<double>()
+                                          : std::numeric_limits<double>::quiet_NaN());
+            em.data.push_back(std::move(r));
+          }
+        }
+        session.eval.eMatrices.emplace_back(k, std::move(em));
+      }
+    }
+  };
   // Order matters: setLastModel() republishes e(cmd)/e(depvar)/e(vce) and
   // re-points eval.lastModelResult, so it must run before anything reads e().
   if (doc.contains("last_model") && doc["last_model"].is_object()) {
@@ -252,6 +299,18 @@ ojson runEstimatesUse(const std::string& fileArg, SessionState& session) {
     // `estimates esample:` may then set one without `replace` (:1542 G7).
     const LastModel& used = *session.lastModel();
     session.setLastModelEsample(LastModel::EsampleState::kNone, 0, std::string(), used.dataPath);
+    // A fit's file carries its e() stores and the names on top of the fit (written
+    // since the stores travel for fits; an older file has neither and keeps what
+    // setLastModel republished). The names go back on the fit so the next fit drops
+    // them again, as after `estimates restore`.
+    if (doc.contains("e_posted") && doc["e_posted"].is_object() && doc.contains("e_on_fit") &&
+        doc["e_on_fit"].is_array()) {
+      loadEStores(doc["e_posted"], true);
+      session.eOnFitNames.clear();
+      for (const auto& n : doc["e_on_fit"])
+        if (n.is_string() && !skipHidden(n.get<std::string>()))
+          session.noteEOnFit(n.get<std::string>());
+    }
   } else {
     // eb-order T-P3: a file with no fitted model behind it (an estpost
     // posting) replaces the whole e() -- the previous fit's LastModel, its
@@ -262,36 +321,7 @@ ojson runEstimatesUse(const std::string& fileArg, SessionState& session) {
     session.eval.eStrings.clear();
     session.eval.eMatrices.clear();
     session.ePostedLive = doc.contains("est_block") && doc["est_block"].is_object();
-    if (doc.contains("e_posted") && doc["e_posted"].is_object()) {
-      const ojson& ep = doc["e_posted"];
-      if (ep.contains("strings") && ep["strings"].is_object())
-        for (const auto& [k, v] : ep["strings"].items())
-          if (v.is_string()) session.eval.setEString(k, v.get<std::string>());
-      if (ep.contains("scalars") && ep["scalars"].is_object())
-        for (const auto& [k, v] : ep["scalars"].items())
-          session.eval.setEScalar(k, v.is_number() ? v.get<double>()
-                                                   : std::numeric_limits<double>::quiet_NaN());
-      if (ep.contains("matrices") && ep["matrices"].is_object()) {
-        for (const auto& [k, mj] : ep["matrices"].items()) {
-          eval::EvalMatrix em;
-          if (mj.contains("rownames") && mj["rownames"].is_array())
-            em.rownames = mj["rownames"].get<std::vector<std::string>>();
-          if (mj.contains("colnames") && mj["colnames"].is_array())
-            em.colnames = mj["colnames"].get<std::vector<std::string>>();
-          if (mj.contains("data") && mj["data"].is_array()) {
-            for (const auto& row : mj["data"]) {
-              std::vector<double> r;
-              if (row.is_array())
-                for (const auto& c : row)
-                  r.push_back(c.is_number() ? c.get<double>()
-                                            : std::numeric_limits<double>::quiet_NaN());
-              em.data.push_back(std::move(r));
-            }
-          }
-          session.eval.eMatrices.emplace_back(k, std::move(em));
-        }
-      }
-    }
+    if (doc.contains("e_posted") && doc["e_posted"].is_object()) loadEStores(doc["e_posted"], false);
   }
   if (doc.contains("est_block") && doc["est_block"].is_object()) {
     session.lastEstBlock = doc["est_block"];

@@ -177,7 +177,7 @@ enum {
     // Order-dependent: not a per-row function at all. See materialize_sums.
     F_sum,
     // Draws. Pure functions of (seed, stream, node, row) -- see core/rng_uniform.h.
-    F_runiform, F_runiformint, F_rnormal, F_uniform,
+    F_runiform, F_runiformint, F_rnormal, F_uniform, F_rbinomial,
     // Distribution functions (core/distributions.h) and sign().
     F_normal, F_invnormal, F_ttail, F_invttail, F_invt, F_sign, F_normalden,
     // invlogit()/logit() (w2c_ml_getmata.do:21 `generate yb = invlogit(...)`).
@@ -245,6 +245,8 @@ const FnInfo FNS[] = {
     // is Stata's old spelling of runiform() and takes NO arguments (uniform(1,2) is
     // r(198), measured); rnormal() takes 0-2 (a third is r(198)).
     {"rnormal", F_rnormal, 0, 2}, {"uniform", F_uniform, 0, 0},
+    // rbinomial(n,p): see its case below (m15 S12e).
+    {"rbinomial", F_rbinomial, 2, 2},
     // Same oracle, arms normal_data_hi/_lo, invnormal_data_tail/_ctl, ttail_data,
     // invttail_data, invt_data, sign_data, group_data.
     {"normal", F_normal, 1, 1}, {"invnormal", F_invnormal, 1, 1},
@@ -601,6 +603,55 @@ double ev(const Node* n, const EvalCtx& c) {
                     return cecon::rng_uniform_int(g_rng_seed, g_rng_stream,
                                                   static_cast<int64_t>(n->num), c.row, lo, hi);
                 }
+                case F_rbinomial: {
+                    // [FN] rbinomial(n,p): n 1 to 1e11 (whole), p 1e-8 to 1-1e-8, else `.`
+                    // (the vs-stata bank's generated streams: rbinomial(10,0) and (10,1) are
+                    // `.`). Stata uses inversion for small means and other generators
+                    // (Kachitvichyanukul and Schmeiser's BTPE, Kemp's modal method) for
+                    // larger ones. Inversion -- BINV of Kachitvichyanukul and Schmeiser
+                    // (1988) on p' = min(p,1-p), answering n-X when p > .5, one uniform per
+                    // try, a new try past 110 steps -- reproduced every recorded draw with
+                    // n*p' <= 10 (2,000 of rbinomial(10,.3) under seed 12345, and 100 each
+                    // of (1,.5) (5,.05) (40,.2) (1000,.01) (100,.9) under seed 1). Larger
+                    // means are refused: the bank shows Stata switches generator there
+                    // ((100,.5), (1000,.5) differ) and does not identify where.
+                    const double nn = a0(), pr = arg(1);
+                    if (std::isnan(nn) || std::isnan(pr) || nn < 1 || nn > 1e11 ||
+                        nn != std::floor(nn) || pr < 1e-8 || pr > 1 - 1e-8)
+                        return NAd;
+                    const double pp = std::min(pr, 1.0 - pr);
+                    if (nn * pp > 10.0)
+                        throw EngineError("unsupported",
+                                          "rbinomial(n,p) with n*min(p,1-p) above 10 is drawn "
+                                          "by a Stata generator this version of PIET does not "
+                                          "reproduce");
+                    auto draw = [&]() -> double {
+                        if (g_mt64_on) return mt64_uniform();
+                        return cecon::rng_uniform(g_rng_seed, g_rng_stream,
+                                                  static_cast<int64_t>(n->num), c.row);
+                    };
+                    const double q = 1.0 - pp;
+                    const double qn = std::pow(q, nn);
+                    const double rr = pp / q;
+                    const double gg = rr * (nn + 1.0);
+                    double ix = 0;
+                    for (;;) {
+                        ix = 0;
+                        double f = qn;
+                        double u = draw();
+                        bool done = false;
+                        for (;;) {
+                            if (u < f) { done = true; break; }
+                            if (ix > 110) break;
+                            u -= f;
+                            ix += 1;
+                            f *= (gg / ix - rr);
+                        }
+                        if (done) break;
+                        if (!g_mt64_on) break;  // the counter stream has one draw per row
+                    }
+                    return pr > 0.5 ? nn - ix : ix;
+                }
                 case F_uniform:
                     if (g_mt64_on) return mt64_uniform();  // Stata: runiform()'s stream and transform
                     return cecon::rng_uniform(g_rng_seed, g_rng_stream,
@@ -693,7 +744,7 @@ bool vectorizable(const Node* n) {
             // A draw needs its ROW index, which only the scalar evaluator carries.
             if (n->fn == F_cond || n->fn == F_sum || n->fn == F_runiform ||
                 n->fn == F_runiformint || n->fn == F_rnormal || n->fn == F_uniform ||
-                n->fn == F_group) return false;
+                n->fn == F_rbinomial || n->fn == F_group) return false;
             break;
         default: break;
     }
@@ -1101,7 +1152,8 @@ std::vector<double> eval_column_node(const Node* ast, int64_t n) {
 bool has_draw(const Node* n) {
     if (!n) return false;
     if (n->kind == Node::Fn && (n->fn == F_runiform || n->fn == F_runiformint ||
-                                n->fn == F_rnormal || n->fn == F_uniform))
+                                n->fn == F_rnormal || n->fn == F_uniform ||
+                                n->fn == F_rbinomial))
         return true;
     if (has_draw(n->a.get()) || has_draw(n->b.get())) return true;
     for (const auto& q : n->args) if (has_draw(q.get())) return true;
@@ -1142,7 +1194,7 @@ bool mark_arg_draws(Node* n) {
     if (n->fn == F_sum) return false;
     n->arg_draws = args;
     return args || n->fn == F_runiform || n->fn == F_runiformint || n->fn == F_rnormal ||
-           n->fn == F_uniform;
+           n->fn == F_uniform || n->fn == F_rbinomial;
 }
 
 std::vector<double> eval_column(const Node* ast, int64_t n) {
@@ -1615,14 +1667,15 @@ struct Parser {
                 int na = static_cast<int>(args.size());
                 if (na < fi->amin || na > fi->amax) err("wrong number of arguments to " + id);
                 auto n = mk(Node::Fn); n->fn = fi->id; n->args = std::move(args);
-                if ((n->fn == F_rnormal || n->fn == F_uniform) && !g_rng_coords_set && !g_mt64_on)
+                if ((n->fn == F_rnormal || n->fn == F_uniform || n->fn == F_rbinomial) &&
+                    !g_rng_coords_set && !g_mt64_on)
                     err(id + "() needs draw coordinates: the call carried no --rng-seed/"
                         "--rng-stream, and without them two successive draws would repeat "
                         "each other");
                 // Every draw site gets its own ordinal, so two runiform() calls in
                 // one expression are independent rather than identical.
                 if (n->fn == F_runiform || n->fn == F_runiformint || n->fn == F_rnormal ||
-                    n->fn == F_uniform)
+                    n->fn == F_uniform || n->fn == F_rbinomial)
                     n->num = static_cast<double>(g_rng_node_counter++);
                 return n;
             }
@@ -1663,40 +1716,35 @@ double stata_pctile(const std::vector<double>& sorted, double p) {
     return sorted[idx - 1];
 }
 
-// Weighted Stata percentile (W:P5). `sorted` is ascending non-missing values
-// paired index-for-index with their (positive) weights; W is their sum.
-//
-// This is the same rule stata_pctile above implements, written in cumulative
-// weight rather than in rank — [R] summarize's weighted case is the unweighted
-// one with the running count replaced by the running weight. Target = p·W/100;
-// walk until the cumulative weight reaches it. Landing EXACTLY on a boundary
-// averages with the next distinct observation (the unweighted branch's
-// `fl == Pi` case); otherwise the observation that straddles the target is the
-// percentile. With every wᵢ == 1 this reduces to stata_pctile term for term,
-// which is what the aw/fw parity checks pin.
-double stata_pctile_weighted(const std::vector<double>& sorted, const std::vector<double>& w,
-                             double W, double p) {
-    const int64_t N = static_cast<int64_t>(sorted.size());
-    if (N == 0 || W <= 0.0) return NAd;
-    if (N == 1) return sorted[0];
-    const double target = W * p / 100.0;
-    // Tolerance for "cumulative weight landed exactly on the target": weights
-    // are doubles, so an exact == would make the boundary case unreachable for
-    // non-integer weights while firing for integer ones (fweight). Scale it to
-    // the magnitudes involved rather than using a fixed epsilon.
-    const double tol = 1e-9 * std::max(1.0, std::fabs(W));
-    double cum = 0.0;
-    for (int64_t i = 0; i < N; ++i) {
-        cum += w[i];
-        if (cum > target + tol) return sorted[i];
-        if (std::fabs(cum - target) <= tol) {
-            // Boundary: average with the next observation, mirroring the
-            // unweighted midpoint rule. At the top edge there is no next one.
-            return (i + 1 < N) ? (sorted[i] + sorted[i + 1]) / 2.0 : sorted[i];
+// [R] summarize weighted percentiles over (value, weight) pairs sorted by value.
+// Call at() in ascending percentile order. A row below one target cannot be
+// the first to reach a higher one. Keep the current row for ties and for a
+// single heavy observation spanning multiple targets.
+class WeightedPercentileCursor {
+public:
+    WeightedPercentileCursor(const std::vector<std::pair<double, double>>& sorted, double total)
+        : sorted_(sorted), total_(total), tolerance_(1e-9 * std::max(1.0, std::fabs(total))),
+          cumulative_(sorted.empty() ? 0.0 : sorted.front().second) {}
+
+    double at(double percent) {
+        if (sorted_.empty() || total_ <= 0.0) return NAd;
+        const double target = total_ * percent / 100.0;
+        while (index_ + 1 < sorted_.size()) {
+            if (cumulative_ > target + tolerance_) return sorted_[index_].first;
+            if (std::fabs(cumulative_ - target) <= tolerance_)
+                return (sorted_[index_].first + sorted_[index_ + 1].first) / 2.0;
+            ++index_;
+            cumulative_ += sorted_[index_].second;
         }
+        return sorted_.back().first;
     }
-    return sorted[N - 1];
-}
+
+private:
+    const std::vector<std::pair<double, double>>& sorted_;
+    const double total_, tolerance_;
+    size_t index_ = 0;
+    double cumulative_;
+};
 
 }  // namespace
 
@@ -3808,15 +3856,27 @@ namespace {
 // the value), missing in -> missing out. Keeping this in one place is what makes
 // `nquantiles()` and `cutpoints()` provably the same command with a different
 // source of edges.
-std::vector<double> xtile_assign(const double* x, int64_t n, const std::vector<double>& cut) {
-    std::vector<double> o(static_cast<size_t>(n), NAd);
+std::vector<double> xtile_assign(const double* x, int64_t n, std::vector<double> cut,
+                                 const double* weights = nullptr) {
+    // A missing cut never contributes to the count. A midpoint of two large
+    // numbers can overflow and fall outside the order of the other cuts.
+    cut.erase(std::remove_if(cut.begin(), cut.end(), [](double v) { return std::isnan(v); }), cut.end());
+    if (!std::is_sorted(cut.begin(), cut.end())) std::sort(cut.begin(), cut.end());
+    std::vector<double> groups(static_cast<size_t>(n), NAd);
     for (int64_t i = 0; i < n; ++i) {
-        if (std::isnan(x[i])) continue;
-        int g = 1;
-        for (double c : cut) if (x[i] > c) ++g;
-        o[static_cast<size_t>(i)] = static_cast<double>(g);
+        if (std::isnan(x[i]) || (weights && !(weights[i] > 0.0))) continue;
+        // For a handful of cuts (e.g. quartiles) a straight count avoids a
+        // search branch on every comparison.
+        if (cut.size() <= 8) {
+            int group = 1;
+            for (double boundary : cut) group += x[i] > boundary;
+            groups[i] = group;
+        } else {
+            const auto boundary = std::lower_bound(cut.begin(), cut.end(), x[i]);
+            groups[i] = static_cast<double>(1 + (boundary - cut.begin()));
+        }
     }
-    return o;
+    return groups;
 }
 }  // namespace
 
@@ -3829,25 +3889,22 @@ void Frame::xtile(const std::string& out, const std::string& var, int nq, const 
         for (int64_t i = 0; i < n_; ++i) if (!std::isnan(x[i])) sorted.push_back(x[i]);
         std::sort(sorted.begin(), sorted.end());
         for (int i = 1; i < nq; ++i) cut.push_back(stata_pctile(sorted, 100.0 * i / nq));
-        set_or_replace(out, xtile_assign(x, n_, cut));
+        set_or_replace(out, xtile_assign(x, n_, std::move(cut)));
         return;
     }
     const double* w = require_f64(wvar);
     std::vector<std::pair<double, double>> vw;
-    std::vector<double> xs(x, x + n_);
-    for (int64_t i = 0; i < n_; ++i) {
-        if (std::isnan(w[i]) || !(w[i] > 0.0)) { xs[static_cast<size_t>(i)] = NAd; continue; }
-        if (!std::isnan(x[i])) vw.emplace_back(x[i], w[i]);
-    }
+    for (int64_t i = 0; i < n_; ++i)
+        if (w[i] > 0.0 && !std::isnan(x[i])) vw.emplace_back(x[i], w[i]);
     std::stable_sort(vw.begin(), vw.end(),
                      [](const std::pair<double, double>& a, const std::pair<double, double>& b) {
                          return a.first < b.first;
                      });
-    std::vector<double> pv, pw;
     ExactSum W;
-    for (const auto& p : vw) { pv.push_back(p.first); pw.push_back(p.second); W.add(p.second); }
-    for (int i = 1; i < nq; ++i) cut.push_back(stata_pctile_weighted(pv, pw, W.value(), 100.0 * i / nq));
-    set_or_replace(out, xtile_assign(xs.data(), n_, cut));
+    for (const auto& p : vw) W.add(p.second);
+    WeightedPercentileCursor pctile(vw, W.value());
+    for (int i = 1; i < nq; ++i) cut.push_back(pctile.at(100.0 * i / nq));
+    set_or_replace(out, xtile_assign(x, n_, std::move(cut), w));
 }
 
 void Frame::xtile_cuts(const std::string& out, const std::string& var,
@@ -3863,7 +3920,7 @@ void Frame::xtile_cuts(const std::string& out, const std::string& var,
     cut.erase(std::unique(cut.begin(), cut.end()), cut.end());
     if (cut.empty())
         throw std::runtime_error("xtile: cutpoints(" + cutvar + ") has no non-missing values");
-    set_or_replace(out, xtile_assign(x, n_, cut));
+    set_or_replace(out, xtile_assign(x, n_, std::move(cut)));
 }
 
 void Frame::ipolate(const std::string& out, const std::string& yvar, const std::string& xvar,
@@ -3933,7 +3990,8 @@ void Frame::ipolate(const std::string& out, const std::string& yvar, const std::
 }
 
 std::vector<std::string> Frame::mkspline_cubic(const std::string& stub, const std::string& var,
-                                               int nknots, std::vector<double> knots) {
+                                               int nknots, std::vector<double> knots,
+                                               StoreType st) {
     const double* xp = require_f64(var);
     std::vector<double> x(xp, xp + n_);  // stable copy (set_or_replace may grow cols_)
 
@@ -3973,27 +4031,46 @@ std::vector<std::string> Frame::mkspline_cubic(const std::string& stub, const st
     }
 
     const int nk = static_cast<int>(tk.size());
-    if (nk < 3) throw std::runtime_error("mkspline: need at least 3 knots");
+    // Two knots (only typed ones: default placement makes 3-7) are a restricted
+    // cubic spline with no cubic term: the basis is x alone (mkspline's rule).
+    if (nk < 2) throw std::runtime_error("mkspline: need at least 2 knots");
     if (!(tk[0] < tk[1]) || !(tk[nk - 1] > tk[nk - 2]))
         throw std::runtime_error("mkspline: sample size too small for this many knots");
     const double t1 = tk[0], tnk = tk[nk - 1], tkm1 = tk[nk - 2];
-    const double span2 = (tnk - t1) * (tnk - t1);
 
+    // mkspline's method: the first term is x itself; for every knot t_k a working
+    // column u_k = max(x - t_k, 0), the difference stored in `st` before the
+    // clamp; then term j+1 = (u_j^3 - u_{k-1}^3*(t_K-t_j)/(t_K-t_{K-1})
+    // + u_K^3*(t_{K-1}-t_j)/(t_K-t_{K-1})) / (t_K-t_1)^2, evaluated left to right
+    // in double from the stored working columns (a*b/c is (a*b)/c, x^n repeated
+    // multiplication as the expression evaluator does it) and stored in `st`.
+    auto store = [&](double v) { return frame_detail::round_to_store(v, st); };
+    std::vector<std::vector<double>> u(static_cast<size_t>(nk), std::vector<double>(n_));
+    for (int k = 0; k < nk; ++k)
+        for (int64_t i = 0; i < n_; ++i) {
+            const double d = store(x[i] - tk[k]);
+            u[k][i] = std::isnan(d) ? NAd : (d <= 0 ? 0.0 : d);
+        }
+    const double span2 = stata_pow_value(tnk - t1, 2.0);
     std::vector<std::string> names;
-    set_or_replace(stub + "1", x);  // first term = raw x (linear)
+    {
+        std::vector<double> first(n_);
+        for (int64_t i = 0; i < n_; ++i) first[i] = std::isnan(x[i]) ? NAd : store(x[i]);
+        set_or_replace(stub + "1", std::move(first));  // first term = raw x (linear)
+    }
     names.push_back(stub + "1");
+    const std::vector<double>& ukm1 = u[nk - 2];
+    const std::vector<double>& unk = u[nk - 1];
     for (int j = 1; j <= nk - 2; ++j) {
         const double tj = tk[j - 1];
-        const double c2 = (tnk - tj) / (tnk - tkm1);
-        const double c3 = (tkm1 - tj) / (tnk - tkm1);
+        const std::vector<double>& uj = u[j - 1];
         std::vector<double> v(n_);
         for (int64_t i = 0; i < n_; ++i) {
-            double xi = x[i];
-            if (std::isnan(xi)) { v[i] = NAd; continue; }
-            double uj = xi - tj;     if (uj < 0) uj = 0;
-            double ukm1 = xi - tkm1; if (ukm1 < 0) ukm1 = 0;
-            double unk = xi - tnk;   if (unk < 0) unk = 0;
-            v[i] = (uj * uj * uj - ukm1 * ukm1 * ukm1 * c2 + unk * unk * unk * c3) / span2;
+            if (std::isnan(x[i])) { v[i] = NAd; continue; }
+            const double a = stata_pow_value(uj[i], 3.0);
+            const double b = stata_pow_value(ukm1[i], 3.0) * (tnk - tj) / (tnk - tkm1);
+            const double c = stata_pow_value(unk[i], 3.0) * (tkm1 - tj) / (tnk - tkm1);
+            v[i] = store(fin((a - b + c) / span2));
         }
         std::string nm = stub + std::to_string(j + 1);
         set_or_replace(nm, std::move(v));
@@ -4126,7 +4203,7 @@ Frame::Summary Frame::summarize(const std::string& var, bool detail, const std::
                                 bool analytic, const std::vector<char>* keep, bool importance) const {
     // A row outside `keep` is treated exactly as a row with a missing value.
     auto out = [keep](int64_t i) { return keep != nullptr && !(*keep)[static_cast<size_t>(i)]; };
-    // W:P5: weighted detail/percentiles now land (stata_pctile_weighted, above)
+    // W:P5: weighted detail/percentiles now land (WeightedPercentileCursor, above)
     // for BOTH weight kinds — the previous honest reject was a real gap, not a
     // semantic one: `summarize [aw=w] var, detail` is a legal Stata command and
     // the answerbook pins its full table.
@@ -4284,19 +4361,16 @@ Frame::Summary Frame::summarize(const std::string& var, bool detail, const std::
                   [](const std::pair<double, double>& a, const std::pair<double, double>& b) {
                       return a.first < b.first;
                   });
-        std::vector<double> pv, pw;
-        pv.reserve(wvals.size());
-        pw.reserve(wvals.size());
-        for (const auto& vw : wvals) { pv.push_back(vw.first); pw.push_back(vw.second); }
-        s.p1 = stata_pctile_weighted(pv, pw, sumw, 1);
-        s.p5 = stata_pctile_weighted(pv, pw, sumw, 5);
-        s.p10 = stata_pctile_weighted(pv, pw, sumw, 10);
-        s.p25 = stata_pctile_weighted(pv, pw, sumw, 25);
-        s.p50 = stata_pctile_weighted(pv, pw, sumw, 50);
-        s.p75 = stata_pctile_weighted(pv, pw, sumw, 75);
-        s.p90 = stata_pctile_weighted(pv, pw, sumw, 90);
-        s.p95 = stata_pctile_weighted(pv, pw, sumw, 95);
-        s.p99 = stata_pctile_weighted(pv, pw, sumw, 99);
+        WeightedPercentileCursor pctile(wvals, sumw);
+        s.p1 = pctile.at(1);
+        s.p5 = pctile.at(5);
+        s.p10 = pctile.at(10);
+        s.p25 = pctile.at(25);
+        s.p50 = pctile.at(50);
+        s.p75 = pctile.at(75);
+        s.p90 = pctile.at(90);
+        s.p95 = pctile.at(95);
+        s.p99 = pctile.at(99);
         // Weighted population moments about the weighted mean — the same
         // Stata convention the unweighted branch uses, with the row count
         // replaced by the weight total. Both weight kinds share this: the
@@ -4777,6 +4851,9 @@ Frame Frame::collapse(const std::vector<CollapseSpec>& specs,
                 }
                 else throw std::runtime_error("collapse: unknown stat '" + st + "'");
             }
+            // A statistic that overflows a double is missing, as Stata stores it
+            // (vs-stata bank 2653ad5316622224: sd/semean of 1e300 2e300 3e300 are .).
+            if (std::isinf(agg)) agg = stata_missing(kMissSys);
             outcols[by.size() + si].second[gi] = agg;
         }
       }

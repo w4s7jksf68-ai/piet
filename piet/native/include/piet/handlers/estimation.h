@@ -68,6 +68,9 @@ nlohmann::ordered_json runAreg(const eval::ParsedCommand& parsed, SessionState& 
 // typed, which is what the estimator label and the community gate both read.
 nlohmann::ordered_json runIvreg2(const eval::ParsedCommand& parsed, SessionState& session,
                                   const std::string& stataCmd);
+// `xtivreg` (Stata's official panel IV command): its replay rule and vce-prefix s();
+// its estimators are refused as not implemented (estimation/xtivreg_official.cpp).
+nlohmann::ordered_json runXtivreg(const eval::ParsedCommand& parsed, SessionState& session);
 // E2, computed PIET-side with no engine call.
 nlohmann::ordered_json runSpearman(const eval::ParsedCommand& parsed, SessionState& session);
 nlohmann::ordered_json runKtau(const eval::ParsedCommand& parsed, SessionState& session);
@@ -171,11 +174,17 @@ nlohmann::ordered_json runMi(const eval::ParsedCommand& parsed, SessionState& se
 // --- P7 wave: dynamic panel -------------------------------------------------
 nlohmann::ordered_json runXtabond(const eval::ParsedCommand& parsed, SessionState& session);
 
+// nl under a by prefix (`subRaw` the line after the colon): Stata's r(190) for a
+// bootstrap or jackknife vce(), else nullopt (estimation/nl_estimation.cpp).
+std::optional<nlohmann::ordered_json> nlByVceRefusal(const std::string& subRaw);
+
 // --- P7 wave: nonlinear -----------------------------------------------------
 // The parenthesised expression goes to the engine VERBATIM off the raw line —
 // PIET must not grow a second parser for it.
 nlohmann::ordered_json runNlGmm(const std::string& cobraCmd, const std::string& rawLine,
                                  const eval::ParsedCommand& parsed, SessionState& session);
+// gmm under a by prefix: Stata's r(190) for a bootstrap or jackknife vce(), else nullopt.
+std::optional<nlohmann::ordered_json> gmmByVceRefusal(const eval::ParsedCommand& parsed);
 
 // --- P7 wave: multilevel ----------------------------------------------------
 // Random INTERCEPT only; random slopes and a second `||` level reject.

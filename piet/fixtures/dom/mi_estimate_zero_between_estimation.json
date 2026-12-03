@@ -1,0 +1,49 @@
+{
+ "type": "estimation",
+ "estimator": "mi_estimate",
+ "depvar": "mpg",
+ "level": 95,
+ "mi": {
+  "title": "Multiple-imputation estimates",
+  "title2": "Linear regression",
+  "M": 3,
+  "N": 74,
+  "rvi_avg": 0,
+  "fmi_max": null,
+  "df_c": 72,
+  "df_min": null,
+  "df_avg": null,
+  "df_max": null,
+  "dfnote": true,
+  "dfadjust": "Small sample",
+  "modeltest": "Equal FMI",
+  "F": 134.6182422412375,
+  "df_m": 1,
+  "df_r": null,
+  "p": 4.001657605280612e-31,
+  "vcetype": "",
+  "vce": "ols"
+ },
+ "coeftable": [
+  {
+   "name": "weight",
+   "b": -0.006008686811999339,
+   "se": 0.0005178781767085724,
+   "t": -11.602510169839867,
+   "p": 4.001657605280612e-31,
+   "ci_lo": -0.007023709386727412,
+   "ci_hi": -0.004993664237271267,
+   "df": null
+  },
+  {
+   "name": "_cons",
+   "b": 39.44028353071799,
+   "se": 1.6140031021260255,
+   "t": 24.436312098016273,
+   "p": 7.035920348195392e-132,
+   "ci_lo": 36.27689557961506,
+   "ci_hi": 42.603671481820925,
+   "df": null
+  }
+ ]
+}

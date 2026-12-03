@@ -158,7 +158,9 @@ void testW2T1Env() {
                   "capture noisily require estout distinct\nlocal r4 = _rc\n"
                   "capture noisily require zz_missing_pkg>=1, install\nlocal r5 = _rc\n"
                   "capture noisily require reghdfe, install\nlocal r6 = _rc\n"
-                  "capture noisily require regre\nlocal r7 = _rc\n");
+                  "capture noisily require regre\nlocal r7 = _rc\n"
+                  "capture noisily require reghdfe>=abc\nlocal r8 = _rc\n"
+                  "capture noisily require reghdfe>=1.2.3.4\nlocal r9 = _rc\n");
     w2check(L("r1") == "0" && L("r2") == "0" && L("r3") == "0" &&
                 hasText(displayTexts(b), "(require estout>=3.23: PIET bundles its own implementations"),
             "T1 Env require (require_ge, require_eq, require_bare `|0|`): rc 0 with the "
@@ -171,6 +173,8 @@ void testW2T1Env() {
             "require rejects an unavailable package even with install");
     w2check(L("r6") == "0" && L("r7") == "601",
             "require recognizes a registered community implementation, but not a short command spelling");
+    w2check(L("r8") == "2225" && L("r9") == "2224",
+            "require rejects nonnumeric and overlong version requirements");
   }
 
   // ── _dots ─────────────────────────────────────────────────────────────────

@@ -1,0 +1,27 @@
+{
+ "type": "mi",
+ "subcommand": "impute",
+ "title": "Univariate imputation",
+ "title2": "Predictive mean matching",
+ "imputations": 2,
+ "added": 2,
+ "updated": 0,
+ "first_m": 1,
+ "last_m": 2,
+ "header2": [
+  {
+   "left": "",
+   "label": "Nearest neighbors",
+   "value": 3.0
+  }
+ ],
+ "rows": [
+  {
+   "variable": "price",
+   "complete": 68,
+   "incomplete": 6,
+   "imputed": 6,
+   "total": 74
+  }
+ ]
+}

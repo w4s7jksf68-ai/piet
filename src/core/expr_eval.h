@@ -53,6 +53,7 @@
 #include "core/ident.h"  // non-ASCII bytes are identifier bytes (Unicode names)
 #include "core/stata_arith.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <functional>
@@ -127,6 +128,17 @@ struct Node {
     int idx = -1;       // ParamRef / VarRef: index into params()/variables()
     std::string name;   // VarRef / CoefRef: the name, for the resolver and diagnostics
     NodeP a, b, c;
+    // eval_grad() bookkeeping, filled by compile(): the node's slot in a
+    // GradWork, the parameters its value depends on (sorted) and the same set
+    // as a k-long mask.
+    int slot = -1;
+    std::vector<int> deps;
+    std::vector<char> has;
+};
+
+// Per-thread scratch of Program::eval_grad: one k-long gradient per node.
+struct GradWork {
+    std::vector<double> buf;
 };
 
 class Program {
@@ -147,6 +159,33 @@ class Program {
         return eval(params, VarSource{}, &coefs);
     }
 
+    // EXACT first derivatives (forward mode): the value, as eval() computes it
+    // with the same operations in the same order, and d value / d params[j] in
+    // grad[0 .. params().size()). Every node carries the partials of the
+    // parameters it depends on; a subtree free of parameters is evaluated by
+    // eval_node(). The rules: sums, products and quotients as usual; x^y as
+    // y x^(y-1) dx + x^y ln(x) dy (the second term only where y depends on a
+    // parameter); ln 1/x, exp exp(x), sqrt 1/(2 sqrt x), abs sign(x) (0 at 0),
+    // invlogit p(1-p), logit 1/(x(1-x)), normal normalden(x), normalden
+    // -x normalden(x), tanh 1 - tanh(x)^2; cond() the chosen arm's; float() of a
+    // parameter has no derivative here (it is a rounding: piecewise constant) --
+    // differentiable() is false for a Program that contains one and eval_grad()
+    // must not be used; float() of a constant or of data is a parameter-free
+    // subtree (zero tangent) and leaves the Program differentiable.
+    // At x = 0, y > 0 the exponent's partial of x^y is 0. A zero tangent times an
+    // infinite or NaN slope (sqrt or x^(y<1) at 0, a quotient's) contributes 0: the
+    // operand does not move in that direction. Any other non-finite value or
+    // partial is returned as such, never cleaned up.
+    bool differentiable() const { return differentiable_; }
+    double eval_grad(const double* params, const VarSource& vars, double* grad, GradWork& work) const {
+        const size_t k = params_.size();
+        if (work.buf.size() < static_cast<size_t>(nslots_) * k) work.buf.resize(static_cast<size_t>(nslots_) * k);
+        const double v = ad_node(*root_, params, vars, work.buf.data(), k);
+        for (size_t j = 0; j < k; ++j) grad[j] = 0.0;
+        for (int p : root_->deps) grad[p] = work.buf[static_cast<size_t>(root_->slot) * k + static_cast<size_t>(p)];
+        return v;
+    }
+
     const std::vector<Param>& params() const { return params_; }
     const std::vector<std::string>& variables() const { return vars_; }
     const std::string& text() const { return text_; }
@@ -164,6 +203,127 @@ class Program {
     NodeP root_;
     std::vector<Param> params_;
     std::vector<std::string> vars_;
+    int nslots_ = 0;
+    bool differentiable_ = true;
+
+    // compile()'s last pass: slots and parameter dependencies for eval_grad().
+    void prepare_grad(Node& n) {
+        n.slot = nslots_++;
+        for (Node* c : {n.a.get(), n.b.get(), n.c.get()})
+            if (c) prepare_grad(*c);
+        // float() of a parameter is a rounding of it (piecewise constant): no exact
+        // derivative. float() of a constant or of data does not move with the
+        // parameters: its tangent is exactly zero and the Program stays exact.
+        if (n.op == Op::Float && n.a && !n.a->deps.empty()) differentiable_ = false;
+        std::vector<int> d;
+        if (n.op == Op::ParamRef) d.push_back(n.idx);
+        // cond(): the value is one arm's; the condition only selects it
+        for (Node* c : {n.op == Op::Cond ? nullptr : n.a.get(), n.b.get(), n.c.get()})
+            if (c) d.insert(d.end(), c->deps.begin(), c->deps.end());
+        std::sort(d.begin(), d.end());
+        d.erase(std::unique(d.begin(), d.end()), d.end());
+        n.deps = std::move(d);
+    }
+    void prepare_masks(Node& n, size_t k) {
+        n.has.assign(k, 0);
+        for (int p : n.deps) n.has[static_cast<size_t>(p)] = 1;
+        for (Node* c : {n.a.get(), n.b.get(), n.c.get()})
+            if (c) prepare_masks(*c, k);
+    }
+
+    // eval_grad()'s walk: returns the node's value and leaves its partials in
+    // W[slot * k + p] for p in deps.
+    double ad_node(const Node& n, const double* P, const VarSource& V, double* W, size_t k) const {
+        if (n.deps.empty()) return eval_node(n, P, V, nullptr);
+        double* g = W + static_cast<size_t>(n.slot) * k;
+        auto D = [W, k](const Node& c, int p) {
+            return c.has[static_cast<size_t>(p)] ? W[static_cast<size_t>(c.slot) * k + static_cast<size_t>(p)] : 0.0;
+        };
+        // coefficient x tangent, where a zero tangent (the operand does not move in
+        // this direction) contributes exactly 0 even against an infinite or NaN
+        // coefficient: sqrt(x {a}) at x = 0, {a} x^{b} with x = 0 and 0 < b < 1
+        auto T = [](double coef, double tangent) { return tangent == 0.0 ? 0.0 : coef * tangent; };
+        switch (n.op) {
+            case Op::ParamRef:
+                g[n.idx] = 1.0;
+                return P[n.idx];
+            case Op::Add: {
+                const double x = ad_node(*n.a, P, V, W, k), y = ad_node(*n.b, P, V, W, k);
+                for (int p : n.deps) g[p] = D(*n.a, p) + D(*n.b, p);
+                return x + y;
+            }
+            case Op::Sub: {
+                const double x = ad_node(*n.a, P, V, W, k), y = ad_node(*n.b, P, V, W, k);
+                for (int p : n.deps) g[p] = D(*n.a, p) - D(*n.b, p);
+                return x - y;
+            }
+            case Op::Mul: {
+                const double x = ad_node(*n.a, P, V, W, k), y = ad_node(*n.b, P, V, W, k);
+                for (int p : n.deps) g[p] = T(y, D(*n.a, p)) + T(x, D(*n.b, p));
+                return x * y;
+            }
+            case Op::Div: {
+                const double x = ad_node(*n.a, P, V, W, k), y = ad_node(*n.b, P, V, W, k);
+                const double q = x / y;
+                for (int p : n.deps) g[p] = (D(*n.a, p) - T(q, D(*n.b, p))) / y;
+                return q;
+            }
+            case Op::Pow: {
+                const double x = ad_node(*n.a, P, V, W, k), y = ad_node(*n.b, P, V, W, k);
+                const double v = stata_pow_value(x, y);
+                const bool yVaries = !n.b->deps.empty();
+                const double dx = y == 0.0 ? 0.0 : y * stata_pow_value(x, y - 1.0);
+                // d x^y / dy = x^y ln x; at x = 0 it is 0 for y > 0 (x^y = 0 on a
+                // neighbourhood of y), and undefined (NaN stays) for y <= 0 or x < 0
+                const double dy = !yVaries ? 0.0 : (x == 0.0 && y > 0.0) ? 0.0 : v * std::log(x);
+                for (int p : n.deps) g[p] = T(dx, D(*n.a, p)) + T(dy, D(*n.b, p));
+                return v;
+            }
+            case Op::Neg: {
+                const double x = ad_node(*n.a, P, V, W, k);
+                for (int p : n.deps) g[p] = -D(*n.a, p);
+                return -x;
+            }
+            case Op::Cond: {
+                const bool yes = eval_node(*n.a, P, V, nullptr) != 0.0;
+                const Node& arm = yes ? *n.b : *n.c;
+                const double v = ad_node(arm, P, V, W, k);
+                for (int p : n.deps) g[p] = D(arm, p);
+                return v;
+            }
+            default: break;
+        }
+        // one argument: value v = f(x), slope f'(x)
+        const double x = ad_node(*n.a, P, V, W, k);
+        double v = 0.0, slope = 0.0;
+        switch (n.op) {
+            case Op::Ln: v = std::log(x); slope = 1.0 / x; break;
+            case Op::Exp: v = stata_exp_value(x); slope = v; break;
+            case Op::Sqrt: v = std::sqrt(x); slope = 0.5 / v; break;
+            case Op::Abs: v = std::fabs(x); slope = x > 0.0 ? 1.0 : x < 0.0 ? -1.0 : 0.0; break;
+            case Op::Float:  // not differentiable (see differentiable()); the identity's slope
+                v = static_cast<double>(static_cast<float>(x));
+                slope = 1.0;
+                break;
+            case Op::Invlogit: v = stata_invlogit_value(x); slope = v * (1.0 - v); break;
+            case Op::Logit:
+                v = (x > 0.0 && x < 1.0) ? std::log(x / (1.0 - x)) : std::nan("");
+                slope = 1.0 / (x * (1.0 - x));
+                break;
+            case Op::Normal:
+                v = cecon::stata_normal(x);
+                slope = 0.3989422804014327 * std::exp(-0.5 * x * x);
+                break;
+            case Op::Normalden:
+                v = 0.3989422804014327 * std::exp(-0.5 * x * x);
+                slope = -x * v;
+                break;
+            case Op::Tanh: v = std::tanh(x); slope = 1.0 - v * v; break;
+            default: die("internal: unhandled node in eval_grad");
+        }
+        for (int p : n.deps) g[p] = T(slope, D(*n.a, p));
+        return v;
+    }
 
     double eval_node(const Node& n, const double* params, const VarSource& vars,
                      const Resolver* coefs) const {
@@ -574,6 +734,8 @@ inline Program Program::compile(const std::string& text, const Options& opts) {
     p.text_ = text;
     Parser parser(p.text_, p);
     p.root_ = parser.parse();
+    p.prepare_grad(*p.root_);
+    p.prepare_masks(*p.root_, p.params_.size());
     return p;
 }
 

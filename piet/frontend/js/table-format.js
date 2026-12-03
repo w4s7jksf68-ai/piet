@@ -126,6 +126,7 @@ export function formatCorrelate(block) {
 // ─── Summary stats ────────────────────────────────────────────────────────────
 
 export function formatSummarize(block) {
+  if (block.gtools && typeof block.gtools === 'object') return formatGtoolsSummarize(block.gtools);
   const { stats } = block;
   if (!stats) return '(no summary)';
   if (Array.isArray(block.fvrows)) return formatSummarizeFv(block);
@@ -176,6 +177,129 @@ export function formatSummarize(block) {
     lines.push(row);
   }
   return lines.join('\n');
+}
+
+// gtools' gstats summarize / gstats tabstat (the native side, gstats_compute.cpp, keys the block
+// on its `gtools` object and sends every cell as the text gtools' sprintf makes of it; this lays
+// the cells out the way gtools prints them, ASCII `|` and `+` included):
+//   detail  a 61-column panel per variable, the title centred (a label longer than 50 broken at
+//           a blank), a rule, then 12 rows -- 14 with weights, "(weighted)" over the Smallest and
+//           Largest columns (vs-stata bank 7f3c1b6a6a0bb9b4, 26c680b8d972df2e);
+//   normal  Variable | Obs Mean Std. Dev. Min Max, a rule every `separator` rows;
+//   table   by() columns, the stub column, the value columns, each as wide as its widest cell
+//           plus one; a rule after the header and after each group, a short one (without the stub
+//           column) where only the header and the end get one (928d089a9811ed74,
+//           1b66187bb94bf186). A rule wider than 255 is printed as Stata printed it in
+//           928d089a9811ed74: the literal `{hline N}`.
+function gtHline(n) { return n > 255 ? `{hline ${n}}` : '─'.repeat(Math.max(0, n)); }
+
+function gtCentre(s, w) {
+  const extra = Math.max(0, w - s.length);
+  const left = Math.floor(extra / 2);
+  return ' '.repeat(left) + s + ' '.repeat(extra - left);
+}
+
+function gtSplit(txt, maxl) {
+  if (txt.length <= maxl) return [txt];
+  const out = [];
+  let rest = txt;
+  while (rest !== '') {
+    let cut = 0;
+    if (rest.length > maxl) {
+      for (let k = maxl; k >= 0; k--) if (rest[k] === ' ') { cut = k; break; }
+    }
+    if (rest.length > maxl && cut > 0) {
+      out.push(rest.slice(0, cut));
+      rest = rest.slice(cut + 1);
+    } else {
+      out.push(rest.slice(0, maxl));
+      rest = rest.slice(maxl);
+    }
+  }
+  return out;
+}
+
+function formatGtoolsDetail(g) {
+  const out = [];
+  const wc = g.weighted ? 2 : 0, w1 = g.weighted ? 1 : 0;
+  (g.panels || []).forEach((p, i) => {
+    const rows = Array.from({ length: 12 + wc }, () => [' ', ' ', ' ', ' ', ' ']);
+    const at = (r, c, v) => { rows[r - 1][c - 1] = v ?? ' '; };
+    at(1, 2, 'Percentiles'); at(1, 3, 'Smallest'); at(8 + w1, 3, 'Largest');
+    at(4 + w1, 4, 'Obs'); at(5 + w1, 4, 'Sum of Wgt.'); at(7 + w1, 4, 'Mean');
+    at(8 + w1, 4, 'Std. Dev.'); at(10 + wc, 4, 'Variance'); at(11 + wc, 4, 'Skewness');
+    at(12 + wc, 4, 'Kurtosis');
+    ['1%', '5%', '10%', '25%'].forEach((t, l) => at(2 + l + w1, 1, t));
+    at(7 + w1, 1, '50%');
+    ['75%', '90%', '95%', '99%'].forEach((t, l) => at(9 + l + wc, 1, t));
+    if (g.weighted) { at(2, 3, '(weighted)'); at(10, 3, '(weighted)'); }
+    const pct = p.pct || [], sm = p.smallest || [], lg = p.largest || [];
+    for (let l = 1; l <= 4; l++) at(1 + l + w1, 2, pct[l - 1]);
+    at(7 + w1, 2, pct[4]);
+    for (let l = 1; l <= 4; l++) at(8 + l + wc, 2, pct[4 + l]);
+    at(2 + w1, 3, sm[0]);
+    at(12 + wc, 3, lg[0]);
+    for (let l = 1; l <= 3; l++) at(2 + l + w1, 3, sm[l]);
+    for (let l = 1; l <= 3; l++) at(8 + l + wc, 3, lg[4 - l]);
+    at(4 + w1, 5, p.obs); at(5 + w1, 5, p.sum_w); at(7 + w1, 5, p.mean); at(8 + w1, 5, p.sd);
+    at(10 + wc, 5, p.var); at(11 + wc, 5, p.skewness); at(12 + wc, 5, p.kurtosis);
+    if (i > 0) out.push('');
+    gtSplit(String(p.title ?? ''), 50).forEach(t => out.push(gtCentre(t, 61)));
+    out.push(gtHline(61));
+    rows.forEach(r => out.push(padL(r[0], 4) + ' ' + padL(r[1], 12) + '  ' + padL(r[2], 12) +
+      '      ' + padR(r[3], 12) + padL(r[4], 12)));
+  });
+  return out.join('\n');
+}
+
+function formatGtoolsNormal(g) {
+  const rows = g.rows || [];
+  const l = Math.max(12, ...rows.map(r => String(r.name).length));
+  const out = [padL('Variable', l) + ' | ' + padL('Obs', 12) + ' ' + padL('Mean', 11) +
+    padL(' Std. Dev.', 11) + padL('Min', 11) + padL('Max', 11)];
+  out.push('─'.repeat(l + 1) + '+' + '─'.repeat(58));
+  const sep = Number(g.separator ?? 5);
+  rows.forEach((r, k) => {
+    out.push(padL(r.name, l) + ' | ' + r.obs + ' ' + padL(r.mean, 11) + padL(r.sd, 11) +
+      padL(r.min, 11) + padL(r.max, 11));
+    if (sep > 0 && (k + 1) % sep === 0) out.push(gtHline(58 + 1 + l + 1));
+  });
+  return out.join('\n');
+}
+
+function formatGtoolsTable(g) {
+  const head = g.head || [], rows = g.rows || [];
+  const kby = Number(g.kby || 0), per = Math.max(1, Number(g.per || 1));
+  const all = [head, ...rows];
+  const ncol = head.length;
+  const width = Array.from({ length: ncol }, (_, c) =>
+    Math.max(...all.map(r => String(r[c] ?? '').length)) + 1);
+  const nvals = ncol - kby - 1;
+  const widthrow = width.reduce((a, b) => a + b, 0) + 3 + (g.show_stub ? 2 : 0) + nvals;
+  const extrasep = g.extrasep || [];
+  const out = [];
+  all.forEach((r, sel) => {
+    if (extrasep[sel] && !g.nosep) out.push(gtHline(widthrow - width[kby]));
+    let line = '';
+    for (let l = 0; l < kby; l++) line += padL(r[l], width[l]);
+    if (g.show_stub) line += '  ' + padL(r[kby], width[kby]);
+    line += ' | ';
+    for (let c = kby + 1; c < ncol; c++) line += ' ' + padL(r[c], width[c]);
+    out.push(line);
+    if ((g.show_stub || kby === 0) && !g.nosep) {
+      if (sel % per === 0) out.push(gtHline(widthrow));
+    } else if ((sel === 0 || sel === all.length - 1) && !g.nosep) {
+      out.push(gtHline(widthrow - width[kby]));
+    }
+  });
+  return out.join('\n');
+}
+
+export function formatGtoolsSummarize(g) {
+  if (g.layout === 'detail') return formatGtoolsDetail(g);
+  if (g.layout === 'normal') return formatGtoolsNormal(g);
+  if (g.layout === 'table') return formatGtoolsTable(g);
+  return '';
 }
 
 // summarize with factor variables / time-series operators: the native side sends
@@ -263,8 +387,17 @@ function formatTabulateOneway(vars, table, chi2, block = {}) {
   const values = table.values;
   const total = table.margins?.total ?? Object.values(values).reduce((a, b) => a + b, 0);
   const keys = Object.keys(values);
-  const keyW = Math.max(v.length, ...keys.map(k => k.length));
+  // `stub_lines`: a heading the handler wrapped for the stub (missings table's
+  // "# of" / "missing" / "values"), each line right-aligned as Stata prints a
+  // variable label there; the last line carries the column titles.
+  const stub = Array.isArray(block.stub_lines) && block.stub_lines.length ? block.stub_lines : null;
+  const keyW = Math.max(...(stub ?? [v]).map(s => s.length), ...keys.map(k => k.length));
   const numW = Math.max(5, String(total).length);
+  const headStub = () => {
+    if (!stub) return padR(v, keyW);
+    for (const s of stub.slice(0, -1)) lines.push(padL(s, keyW) + ' │');
+    return padL(stub[stub.length - 1], keyW);
+  };
 
   // `plot`: Stata replaces Percent and Cum. by a bar of asterisks, one per observation while the
   // largest frequency fits the line (80 columns less the stub and frequency columns), otherwise
@@ -274,7 +407,7 @@ function formatTabulateOneway(vars, table, chi2, block = {}) {
     const barW = Math.max(10, 79 - (keyW + 3) - (numW + 3));
     const maxN = Math.max(0, ...keys.map(k => values[k]));
     const scale = maxN > barW ? barW / maxN : 1;
-    lines.push(padR(v, keyW) + ' │ ' + padL('Freq.', numW) + ' │');
+    lines.push(headStub() + ' │ ' + padL('Freq.', numW) + ' │');
     const rule = '─'.repeat(keyW) + '─┼─' + '─'.repeat(numW) + '─┼' + '─'.repeat(barW);
     lines.push(rule);
     for (const k of keys) {
@@ -286,7 +419,7 @@ function formatTabulateOneway(vars, table, chi2, block = {}) {
     return lines.join('\n');
   }
 
-  lines.push(padR(v, keyW) + ' │ ' + padL('Freq.', numW) + '   Percent   Cum.');
+  lines.push(headStub() + ' │ ' + padL('Freq.', numW) + '   Percent   Cum.');
   lines.push('─'.repeat(keyW) + '─┼─' + '─'.repeat(numW + 22));
 
   let cum = 0;
@@ -764,3 +897,54 @@ function formatEstimatesTable(block) {
 }
 
 export { formatEstimatesTable };
+
+// ─── mi impute ────────────────────────────────────────────────────────────────
+// The accounting table `mi impute` prints (StataBE 19.5, vs-stata bank
+// 0b7660f3 `mi impute regress price = mpg weight, add(2) rseed(1)`): the title
+// block with Imputations / added / updated, then Complete / Incomplete / Imputed
+// / Total per imputed variable and the legend. The block is the handler's
+// (mi_impute_commands.cpp imputeTableBlock): title, title2, imputations, added,
+// updated, first_m, last_m, rows[{variable, complete, incomplete, imputed, total}],
+// and, by method, header2[{left, label, value}] -- the lines after a blank one
+// (pmm: Nearest neighbors; chained: Initialization / Iterations / burn-in; mvn:
+// Prior / Iterations / burn-in / between, bank beff5dd8, c0153257, 344c75e2) --
+// and legend[] (chained: "price: linear regression") after another blank line.
+// Every label ends in column 55, its value right-aligned in the 8 after " = ".
+export function formatMiImpute(block) {
+  const n = (v) => String(v ?? '');
+  const line = (left, label, value) => {
+    const l = String(left ?? '');
+    return padR(l, Math.max(l.length + 1, 55 - label.length)) + label + ' = ' + padL(n(value), 8);
+  };
+  const first = block.first_m, last = block.last_m;
+  const range = first === last ? `m=${first}` : `m=${first} through m=${last}`;
+  const head = [
+    line(block.title || '', 'Imputations', block.imputations),
+    line(block.title2 || '', 'added', block.added),
+    line(`Imputed: ${range}`, 'updated', block.updated),
+  ];
+  const head2 = (block.header2 || []).map(h => line(h.left, h.label, h.value));
+  const legend = block.legend || [];
+  const rule = '─'.repeat(19) + '─'.repeat(47);
+  const lines = [
+    '',
+    ...head,
+    '',
+    ...(head2.length ? [...head2, ''] : []),
+    ...(legend.length ? [...legend, ''] : []),
+    rule,
+    padL('', 19) + '│' + padR(padL('Observations per m', 33), 46),
+    padL('', 19) + '├' + '─'.repeat(46),
+    padL('Variable', 18) + ' │' + padL('Complete', 11) + padL('Incomplete', 13) + padL('Imputed', 10) +
+      ' │' + padL('Total', 10),
+    '─'.repeat(19) + '┼' + '─'.repeat(35) + '┼' + '─'.repeat(10),
+  ];
+  for (const r of block.rows || []) {
+    lines.push(padL(r.variable, 18) + ' │' + padL(n(r.complete), 11) + padL(n(r.incomplete), 13) +
+      padL(n(r.imputed), 10) + ' │' + padL(n(r.total), 10));
+  }
+  lines.push(rule);
+  lines.push('(Complete + Incomplete = Total; Imputed is the minimum across m');
+  lines.push(' of the number of filled-in observations.)');
+  return lines.join('\n');
+}

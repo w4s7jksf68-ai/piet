@@ -183,20 +183,28 @@ InsheetRows parseInsheet(const std::string& text, char delim) {
       f.push_back(trimBlanks(line));
       w.push_back(line.size());
     } else {
+      // One field at a time, character by character. A quote opens a quoted
+      // run and drops what the field held before it; the text after the
+      // closing quote is kept up to the delimiter. StataBE 19.5 insheet reads
+      // `1,"a ""quoted"" word"` as txt = " word" (bank cell d7f1869cc192c379,
+      // Stata's saved dataset) and the tab-less line `"b"' (a backtick, a
+      // quoted b, an apostrophe) as "b'" (667f5d8c15d27080: str2, label b').
       size_t pos = 0;
       while (true) {
-        size_t j = pos;
-        while (j < line.size() && line[j] == ' ') ++j;
-        if (j < line.size() && line[j] == '"') {
-          size_t q = line.find('"', j + 1);
-          // A quote still open at the end of the line runs on into the next
-          // line that is not empty, the line end read as a blank. StataBE 19.5
-          // insheet: `"multi` / `line",2` is one record with a = "multi line"
-          // (strlen 10), `"p` / `` / `q",2` gives "p q", and a quote the file
-          // never closes keeps that last blank (`1,"open` / `2,3` gives b =
-          // "open 2,3 ", str9).
-          while (q == std::string::npos) {
-            line += ' ';
+        std::string buf;
+        bool quoted = false, inQuote = false;
+        size_t closedAt = std::string::npos;  // buf's length at the last closing quote
+        size_t i = pos;
+        while (true) {
+          if (i >= line.size()) {
+            if (!inQuote) break;
+            // A quote still open at the end of the line runs on into the next
+            // line that is not empty, the line end read as a blank. StataBE
+            // 19.5 insheet: `"multi` / `line",2` is one record with a = "multi
+            // line" (strlen 10), `"p` / `` / `q",2` gives "p q", and a quote
+            // the file never closes keeps that last blank (`1,"open` / `2,3`
+            // gives b = "open 2,3 ", str9).
+            buf += ' ';
             std::string more;
             while (more.empty() && start < n) {
               size_t next = text.find('\n', start);
@@ -206,38 +214,46 @@ InsheetRows parseInsheet(const std::string& text, char delim) {
               if (!more.empty() && more.back() == '\r') more.pop_back();
             }
             if (more.empty()) break;
+            line += ' ';
             line += more;
-            q = line.find('"', j + 1);
+            i = line.size() - more.size();
+            continue;
           }
-          const std::string content =
-              line.substr(j + 1, (q == std::string::npos ? line.size() : q) - (j + 1));
-          size_t k = q == std::string::npos ? line.size() : q + 1;
-          while (k < line.size() && line[k] == ' ') ++k;
-          if (k >= line.size() || line[k] == delim) {
-            f.push_back(content);
-            w.push_back(content.size());
-          } else {
-            f.push_back(std::string());
-            w.push_back(0);
-            k = line.find(delim, k);
-            if (k == std::string::npos) k = line.size();
-          }
-          if (k >= line.size()) break;
-          pos = k + 1;
-          if (pos >= line.size()) {  // a trailing delimiter: one more empty field
-            f.push_back(std::string());
-            w.push_back(0);
+          const char c = line[i++];
+          if (inQuote) {
+            if (c == '"') {
+              inQuote = false;
+              closedAt = buf.size();
+            } else {
+              buf += c;
+            }
+          } else if (c == '"') {
+            inQuote = quoted = true;
+            buf.clear();
+            closedAt = std::string::npos;
+          } else if (c == delim) {
+            --i;
             break;
+          } else {
+            buf += c;
           }
-          continue;
         }
-        const size_t d = line.find(delim, pos);
-        const std::string raw = line.substr(pos, (d == std::string::npos ? line.size() : d) - pos);
-        f.push_back(trimBlanks(raw));
-        w.push_back(raw.size());
-        if (d == std::string::npos) break;
-        pos = d + 1;
-        if (pos >= line.size()) {
+        if (!quoted) {
+          f.push_back(trimBlanks(buf));
+          w.push_back(buf.size());
+        } else {
+          std::string value = buf;
+          if (closedAt != std::string::npos) {
+            size_t end = value.size();
+            while (end > closedAt && (value[end - 1] == ' ' || value[end - 1] == '\t')) --end;
+            value.resize(end);
+          }
+          w.push_back(value.size());
+          f.push_back(std::move(value));
+        }
+        if (i >= line.size()) break;
+        pos = i + 1;
+        if (pos >= line.size()) {  // a trailing delimiter: one more empty field
           f.push_back(std::string());
           w.push_back(0);
           break;
@@ -268,19 +284,26 @@ char detectDelimiter(const std::string& text) {
   return counts[best] == 0 ? ',' : kCand[best];
 }
 
-bool firstRecordNamesColumns(const std::vector<std::vector<std::string>>& records) {
+bool firstRecordNamesColumns(const std::vector<std::vector<std::string>>& records,
+                             const std::function<std::optional<std::string>(const std::string&)>&
+                                 normalizeNumber) {
   // A file with no record after the first has no column to tell by: the
   // caller's own first-record test decides alone (unmeasured either way).
   if (records.size() < 2) return true;
   const std::vector<std::string>& first = records.front();
-  for (size_t c = 0; c < first.size(); ++c) {
+  const auto isData = [&](const std::string& cell) {
     double v = 0.0;
-    if (isMissingToken(first[c]) || parseNumber(first[c], &v)) continue;  // not a word
+    if (normalizeNumber) {
+      if (auto number = normalizeNumber(cell)) return parseNumber(*number, &v);
+    }
+    return isMissingToken(cell) || parseNumber(cell, &v);
+  };
+  for (size_t c = 0; c < first.size(); ++c) {
+    if (isData(first[c])) continue;
     bool numeric = true;
     for (size_t r = 1; r < records.size() && numeric; ++r) {
       if (c >= records[r].size()) continue;
-      const std::string& cell = records[r][c];
-      if (!isMissingToken(cell) && !parseNumber(cell, &v)) numeric = false;
+      numeric = isData(records[r][c]);
     }
     if (numeric) return true;
   }
@@ -542,6 +565,14 @@ ColumnType typeColumn(const std::vector<const std::string*>& cells, bool forceSt
   bool allNum = true, anyNum = false, allInt = true, floatLoses = false, zeroLed = false;
   double lo = 0.0, hi = 0.0;
   for (const std::string* s : cells) {
+    // A cell of blanks only is text, not a missing value: StataBE 19.5 types
+    // `NULL, ` (a lone blank in the last column) as str1 (bank cells
+    // b8693325f787ba6c, eaf5a1246a6ea1e0) and a line of three blanks read
+    // under emptylines(include) as str3 (3f14a46117a688b8).
+    if (!s->empty() && s->find_first_not_of(" \t") == std::string::npos) {
+      allNum = false;
+      continue;
+    }
     if (isMissingToken(*s)) continue;
     double v = 0.0;
     if (!parseNumber(*s, &v)) {

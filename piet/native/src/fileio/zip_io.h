@@ -13,6 +13,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -38,5 +39,15 @@ std::string build(const std::vector<Entry>& entries, int deflateLevel = -1,
 // Write `bytes` to `path` through a sibling temp file and rename(2); an existing
 // file is never truncated by a failed write. Throws std::runtime_error.
 void commit(const std::string& path, const std::string& bytes);
+
+// The complevel() option of zipfile and frames save, `numlist integer >=0 <10
+// max=1 min=1`: nullopt when `spec` is one such number, else numlist's message
+// ("complevel() invalid -- ...") and return code (121, 122, 123, 125, 126).
+// Defined in zip_commands.cpp.
+struct SpecError {
+  std::string message;
+  int rc;
+};
+std::optional<SpecError> complevelSpecError(const std::string& spec);
 
 }  // namespace piet::zipio

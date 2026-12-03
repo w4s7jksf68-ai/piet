@@ -22,6 +22,7 @@
 #ifndef PIET_NATIVE_DELIMITED_IO_H
 #define PIET_NATIVE_DELIMITED_IO_H
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -87,7 +88,9 @@ bool isMissingToken(const std::string& field);
 // columns are all text cannot be told apart and keeps its first line as data:
 // `a,b` over `x,zzz` and `y,short` reads v1 v2 with 3 observations, a tab file
 // read with `comma` one string variable with 3; `a;b;c` over `1,5;x;...` too.
-bool firstRecordNamesColumns(const std::vector<std::vector<std::string>>& records);
+bool firstRecordNamesColumns(const std::vector<std::vector<std::string>>& records,
+                             const std::function<std::optional<std::string>(const std::string&)>&
+                                 normalizeNumber = {});
 
 enum class Case { kPreserve, kLower, kUpper };
 

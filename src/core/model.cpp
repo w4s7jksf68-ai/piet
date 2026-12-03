@@ -1369,11 +1369,52 @@ IvModelData build_iv_model(const Dataset& ds, const std::string& yname,
     std::vector<const double*> en;
     for (const auto& nm : enn) en.push_back(require_f64(ds, nm, &extra));
 
+    // An --fe entry is a variable, or an interaction term of ivregress's absorb():
+    // `a#b` (the factors' combinations, one absorbed variable) or a slope term with
+    // `c.` parts (`cat#c.x`, `c.x`; IvAbsorbSlope). Every part's variable joins the
+    // listwise deletion.
+    struct AbsSpec {
+        std::string name;
+        std::vector<std::string> fparts;
+        std::vector<size_t> fkeys;
+        std::vector<const double*> cont;
+    };
     std::vector<KeyCol> keys;
+    std::vector<AbsSpec> specs;
     for (const auto& nm : fenames) {
-        const Column& c = ds.col(nm);
-        keys.push_back({&c, c.dtype == DType::Factor});
+        AbsSpec sp;
+        sp.name = nm;
+        // A term of grouping variables only is read as build_model reads it
+        // (fe_interaction_parts: `i.` prefixes dropped, `##` spanning what `#` does,
+        // ivreghdfe's absorb(i.a#i.b) / a##b); a term with a `c.` part is split as is.
+        if (nm.rfind("c.", 0) != 0 && nm.find("#c.") == std::string::npos) {
+            for (const auto& part : fe_interaction_parts(nm)) {
+                const Column& c = ds.col(part);
+                sp.fparts.push_back(part);
+                sp.fkeys.push_back(keys.size());
+                keys.push_back({&c, c.dtype == DType::Factor});
+            }
+            specs.push_back(std::move(sp));
+            continue;
+        }
+        size_t b = 0;
+        while (b <= nm.size()) {
+            size_t e = nm.find('#', b);
+            if (e == std::string::npos) e = nm.size();
+            const std::string part = nm.substr(b, e - b);
+            if (part.rfind("c.", 0) == 0) {
+                sp.cont.push_back(require_f64(ds, part.substr(2), &extra));
+            } else {
+                const Column& c = ds.col(part);
+                sp.fparts.push_back(part);
+                sp.fkeys.push_back(keys.size());
+                keys.push_back({&c, c.dtype == DType::Factor});
+            }
+            b = e + 1;
+        }
+        specs.push_back(std::move(sp));
     }
+    const size_t n_fe_keys = keys.size();
     for (const auto& nm : clusternames) {
         const Column& c = ds.col(nm);
         keys.push_back({&c, c.dtype == DType::Factor});
@@ -1389,6 +1430,10 @@ IvModelData build_iv_model(const Dataset& ds, const std::string& yname,
         if (ok) for (const double* p : en) if (std::isnan(p[i])) { ok = false; break; }
         if (ok) for (const double* p : zi_src) if (std::isnan(p[i])) { ok = false; break; }
         if (ok) for (const auto& k : keys) if (!valid(k, i)) { ok = false; break; }
+        if (ok)
+            for (const auto& sp : specs)
+                for (const double* p : sp.cont)
+                    if (std::isnan(p[i])) { ok = false; break; }
         if (ok) keep.push_back(i);
     }
 
@@ -1402,6 +1447,25 @@ IvModelData build_iv_model(const Dataset& ds, const std::string& yname,
     // Expand exog & instrument terms into concrete columns (empty cells omitted).
     auto excols = fvterm_columns(ex, keep, &md.warnings);
     auto zicols = fvterm_columns(zi, keep, &md.warnings);
+    // The lists' terms as fvexpand counts them over the sample (ivregress gmm's cluster
+    // check, IvModelData::fv_listed_exog): each factor part's selected levels, its base
+    // among them, multiplied across the parts of a term.
+    auto fv_listed = [&keep](const std::vector<FvTerm>& terms) {
+        std::vector<std::vector<std::vector<double>>> lv;
+        std::vector<std::vector<LevelPlan>> pl;
+        (void)fvterm_ncols(terms, keep, lv, pl);
+        int64_t total = 0;
+        for (size_t t = 0; t < terms.size(); ++t) {
+            int64_t m = 1;
+            for (size_t p = 0; p < terms[t].parts.size(); ++p)
+                if (terms[t].parts[p].factor)
+                    m *= static_cast<int64_t>(pl[t][p].emit.size()) + (pl[t][p].base_idx >= 0 ? 1 : 0);
+            total += m;
+        }
+        return total;
+    };
+    md.fv_listed_exog = fv_listed(ex);
+    md.fv_listed_inst = fv_listed(zi);
     int kexog_x = static_cast<int>(excols.size());
     int kinst_x = static_cast<int>(zicols.size());
     md.kexog = kexog_x + (md.has_intercept ? 1 : 0);
@@ -1445,8 +1509,46 @@ IvModelData build_iv_model(const Dataset& ds, const std::string& yname,
     }
     for (int64_t r = 0; r < n; ++r) md.y[r] = yp[keep[r]];
 
-    size_t ki = 0;
-    for (const auto& nm : fenames) md.fe.push_back(make_factor(nm, keys[ki++], keep));
+    for (const auto& sp : specs) {
+        md.absorb_term_order.push_back(sp.name);
+        // the factor parts combined: one code per distinct combination, in order of
+        // first appearance (one level when the term has no factor part)
+        Factor g;
+        g.name = sp.name;
+        g.codes.assign(keep.size(), 0);
+        g.n_levels = keep.empty() ? 0 : 1;
+        for (size_t p = 0; p < sp.fkeys.size(); ++p) {
+            const Factor f = make_factor(sp.fparts[p], keys[sp.fkeys[p]], keep);
+            if (p == 0) {
+                g.codes = f.codes;
+                g.n_levels = f.n_levels;
+                continue;
+            }
+            std::unordered_map<int64_t, int32_t> remap;
+            int32_t next = 0;
+            for (size_t r = 0; r < keep.size(); ++r) {
+                const int64_t key = static_cast<int64_t>(g.codes[r]) * f.n_levels + f.codes[r];
+                auto it = remap.find(key);
+                if (it == remap.end()) it = remap.emplace(key, next++).first;
+                g.codes[r] = it->second;
+            }
+            g.n_levels = next;
+        }
+        g.count.assign(static_cast<size_t>(g.n_levels), 0.0);
+        for (int32_t c : g.codes) g.count[static_cast<size_t>(c)] += 1.0;
+        if (sp.cont.empty()) {
+            md.fe.push_back(std::move(g));
+            continue;
+        }
+        IvAbsorbSlope s;
+        s.name = sp.name;
+        s.x.assign(keep.size(), 1.0);
+        for (const double* p : sp.cont)
+            for (size_t r = 0; r < keep.size(); ++r) s.x[r] *= p[keep[r]];
+        s.group = std::move(g);
+        md.fe_slopes.push_back(std::move(s));
+    }
+    size_t ki = n_fe_keys;
     for (const auto& nm : clusternames)
         md.cluster.push_back(make_factor(nm, keys[ki++], keep));
     md.keep = std::move(keep);
