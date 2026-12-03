@@ -261,7 +261,7 @@ void testMiMultipleImputation() {
     auto eS = [](piet::SessionState& s, const char* k) {
       return piet::evalScalarExpr(std::string("e(") + k + ")", s).value_or(std::nan(""));
     };
-    auto near = [](double got, double want) { return std::fabs(got - want) <= 1e-9 * std::fabs(want); };
+    auto nearRel = [](double got, double want) { return std::fabs(got - want) <= 1e-9 * std::fabs(want); };
     auto s = bankData();
     std::string rc = runAll(*s, {"mi estimate: regress price mpg weight"});
     const struct {
@@ -275,23 +275,23 @@ void testMiMultipleImputation() {
                 {"df_m_mi", 2.0},                   {"k_eq_model_mi", 1.0},
                 {"N_mi", 74.0},                     {"esampvary_mi", 0.0}};
     for (const auto& p : pins)
-      w2check(rc == "0" && near(eS(*s, p.name), p.want),
+      w2check(rc == "0" && nearRel(eS(*s, p.name), p.want),
               std::string("mi estimate (bank dc9e76ea): e(") + p.name + ") is Stata's " + std::to_string(p.want) +
                   ". Got rc " + rc + ", " + std::to_string(eS(*s, p.name)));
     // the equal-FMI model test reread by mi test (bank 0879c8f7: r(F) 14.3895752941407, r(df_r) 76.77345006953051)
     rc = runAll(*s, {"mi test mpg weight"});
-    w2check(rc == "0" && near(rScalar(*s, "F"), 14.3895752941407) && near(rScalar(*s, "df_r"), 76.77345006953051),
+    w2check(rc == "0" && nearRel(rScalar(*s, "F"), 14.3895752941407) && nearRel(rScalar(*s, "df_r"), 76.77345006953051),
             "mi test mpg weight (bank 0879c8f7): r(F) 14.3895752941407, r(df_r) 76.77345006953051. Got " + rc);
     // ufmitest: F = q'T^-1 q/k = 13.314483111340... on these data (an independent numpy
     // computation of [MI] mi estimate formula (5)); its small-sample df takes the
     // Barnard-Rubin form the equal-FMI test's k(M-1) <= 4 branch is verified with
     // above (51.1823000463...). No bank cell carries ufmitest.
     rc = runAll(*s, {"mi estimate, ufmitest: regress price mpg weight"});
-    w2check(rc == "0" && near(eS(*s, "F_mi"), 13.31448311134088) && near(eS(*s, "df_r_mi"), 51.18230004635381) &&
+    w2check(rc == "0" && nearRel(eS(*s, "F_mi"), 13.31448311134088) && nearRel(eS(*s, "df_r_mi"), 51.18230004635381) &&
                 eS(*s, "ufmi_mi") == 1,
             "mi estimate, ufmitest: e(F_mi) 13.31448311134088, e(df_r_mi) 51.18230004635381. Got " + rc);
     rc = runAll(*s, {"mi estimate, nosmall ufmitest: regress price mpg weight"});
-    w2check(rc == "0" && near(eS(*s, "df_r_mi"), 264.0887600613857),
+    w2check(rc == "0" && nearRel(eS(*s, "df_r_mi"), 264.0887600613857),
             "mi estimate, nosmall ufmitest: e(df_r_mi) = (M-1)(1+1/r_ave)^2 = 264.0887600613857. Got " + rc);
     // estimates identical in every imputation: no between variance, df missing (help mi_missingdf)
     rc = runAll(*s, {"mi estimate: regress mpg weight"});
