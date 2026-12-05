@@ -93,6 +93,7 @@ The names, and the authors who introduced them, are:
   ivreg2                        Christopher F. Baum, Mark E. Schaffer,
                                 Steven Stillman
   xtivreg2                      Mark E. Schaffer
+  egranger                      Mark E. Schaffer
   require                       Sergio Correia, Matthew P. Seay
   labvars                       Daniel Klein
   astile, fillmissing           Attaullah Shah

@@ -5,6 +5,7 @@ void testBridgeEcho();
 void testWindowsFileDropBridgeSeam();
 void testProgressStream();
 void testBridgeRoutesM4b();
+void testSessionStateRoute();
 void testCobraRoundtrip();
 void testEvaluatorSmoke();
 void testAsyncRouteShimContract();

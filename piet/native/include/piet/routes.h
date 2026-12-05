@@ -20,6 +20,7 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "piet/session_state.h"
 #include "piet/shell.h"
@@ -138,6 +139,28 @@ BridgeResult varDetail(SessionState& session, const std::string& body);
 BridgeResult fileSaveToPath(const std::string& path, const std::string& kind,
                             const std::optional<std::string>& text,
                             const std::optional<std::string>& contentB64);
+
+// "session.state" — the facts the status bar shows: {cwd, data_name (the
+// loaded file's name, null when there is no data or it came from no file),
+// n_obs, n_vars, changed (c(changed)), sortedby: [names], xtset:
+// {panelvar, timevar} | null}. Reads only; the body is ignored.
+BridgeResult sessionState(SessionState& session, const std::string& body);
+
+// "dialog.open" apart from the native panel itself, so selftest covers the
+// wire: the request {exts?: "dta,csv", dir?: bool} (anything unreadable = no
+// filter, a file) and the reply {path} or {cancelled: true} for the picked
+// path ("" = cancelled).
+struct DialogOpenRequest {
+  std::string exts;
+  bool dir = false;
+};
+DialogOpenRequest parseDialogOpen(const std::string& body);
+std::string dialogOpenReply(const std::string& path);
+
+// "app.menu" request -> the menus Shell::setMenuBar builds: {menus: [{title,
+// items: [{action, label, key?, shift?, alt?} | {separator: true}]}]}. An item
+// without an action or label, or a menu without a title, is skipped.
+std::vector<Shell::Menu> parseMenuBar(const std::string& body);
 
 }  // namespace piet::routes
 

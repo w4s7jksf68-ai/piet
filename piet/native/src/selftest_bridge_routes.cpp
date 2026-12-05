@@ -2405,3 +2405,119 @@ void testEgenResidueSummaryHandedOver() {
   check(mx != nullptr && *mx == 1000.0,
         "egen handover: a summarize after the data changed reads the new data (r(max) 1000)");
 }
+
+// --- session.state route, dialog.open and app.menu wire ---------------------
+//
+// session.state is what the status bar and the unsaved-data question read, so
+// its shape and the life of `changed` (use -> clean, edit -> changed, save ->
+// clean, clear -> no data) are pinned here. The two parsers are the C++ half
+// of the folder picker and the native menu bar.
+void testSessionStateRoute() {
+  std::printf("[selftest] --- session.state route / dialog.open / app.menu ---\n");
+  namespace fs = std::filesystem;
+  std::string workdir = (fs::temp_directory_path() / "piet_native_selftest_sstate").u8string();
+  std::error_code ec;
+  fs::remove_all(workdir, ec);
+  fs::create_directories(workdir, ec);
+
+  auto state = [](piet::SessionState& s) {
+    auto r = piet::routes::sessionState(s, "{}");
+    return r.ok ? nlohmann::json::parse(r.json) : nlohmann::json();
+  };
+  auto shapeOk = [](const nlohmann::json& j) {
+    return j.is_object() && j.contains("cwd") && j["cwd"].is_string() && j.contains("data_name") &&
+           (j["data_name"].is_null() || j["data_name"].is_string()) && j.contains("n_obs") &&
+           j["n_obs"].is_number_integer() && j.contains("n_vars") &&
+           j["n_vars"].is_number_integer() && j.contains("changed") &&
+           j["changed"].is_boolean() && j.contains("sortedby") && j["sortedby"].is_array() &&
+           j.contains("xtset") && (j["xtset"].is_null() || j["xtset"].is_object());
+  };
+
+  piet::SessionState session(workdir);
+  {
+    auto j = state(session);
+    check(shapeOk(j), "session.state (no data): reply has cwd, data_name, n_obs, n_vars, changed, "
+                      "sortedby, xtset with the right types (got " + j.dump() + ")");
+    check(j.value("data_name", nlohmann::json()).is_null() && j.value("n_obs", -1) == 0 &&
+              j.value("n_vars", -1) == 0 && !j.value("changed", true) &&
+              j.value("xtset", nlohmann::json(1)).is_null(),
+          "session.state (no data): data_name null, 0 obs, 0 vars, not changed, no xtset");
+  }
+
+  std::string fixture = selftestValidateDir() + "/auto.hbin";
+  if (!std::ifstream(cecon::to_native_path(fixture)).good()) {
+    skip("session.state with data (needs tests/validate/auto.hbin)", "fixture not found at " + fixture);
+  } else {
+    (void)piet::dispatch("use \"" + fixture + "\", clear", session);
+    auto j = state(session);
+    check(shapeOk(j) && j.value("data_name", std::string()) == "auto.hbin" &&
+              j.value("n_obs", 0) == 74 && j.value("n_vars", 0) > 0 && !j.value("changed", true),
+          "session.state after use: data_name auto.hbin, 74 obs, vars > 0, not changed (got " +
+              j.dump() + ")");
+
+    (void)piet::dispatch("replace price = price + 1 in 1", session);
+    check(state(session).value("changed", false),
+          "session.state: an edit (replace) makes changed true");
+
+    (void)piet::dispatch("sort foreign mpg", session);
+    j = state(session);
+    check(j.value("sortedby", nlohmann::json()) == nlohmann::json::array({"foreign", "mpg"}),
+          "session.state: sortedby lists the sort keys in order after `sort foreign mpg` (got " +
+              j.value("sortedby", nlohmann::json()).dump() + ")");
+
+    (void)piet::dispatch("generate t = _n", session);
+    (void)piet::dispatch("xtset foreign t", session);
+    j = state(session);
+    check(j["xtset"].is_object() && j["xtset"].value("panelvar", std::string()) == "foreign" &&
+              j["xtset"].value("timevar", std::string()) == "t",
+          "session.state: xtset reports panelvar foreign and timevar t (got " +
+              j.value("xtset", nlohmann::json()).dump() + ")");
+
+    const std::string saved = (fs::path(workdir) / "sstate.hbin").u8string();
+    (void)piet::dispatch("save \"" + saved + "\", replace", session);
+    j = state(session);
+    // data_name is the file c(filename) names, whatever the engine sets it to.
+    const std::string cname =
+        cecon::from_native_path(cecon::to_native_path(session.currentFile()).filename());
+    check(!j.value("changed", true) && j.value("data_name", std::string()) == cname,
+          "session.state: save makes changed false; data_name is c(filename)'s file (got " +
+              j.dump() + ")");
+
+    (void)piet::dispatch("clear", session);
+    j = state(session);
+    check(j.value("data_name", nlohmann::json(1)).is_null() && j.value("n_obs", -1) == 0 &&
+              !j.value("changed", true),
+          "session.state after clear: data_name null, 0 obs, not changed (got " + j.dump() + ")");
+  }
+
+  {
+    auto plain = piet::routes::parseDialogOpen(R"({"exts":"dta,hbin"})");
+    auto dir = piet::routes::parseDialogOpen(R"({"dir":true})");
+    auto bad = piet::routes::parseDialogOpen("not json");
+    check(plain.exts == "dta,hbin" && !plain.dir && dir.dir && dir.exts.empty() && !bad.dir,
+          "dialog.open: {exts} is a file picker, {dir:true} a folder picker, a bad body a file");
+    auto picked = nlohmann::json::parse(piet::routes::dialogOpenReply("/x/y"));
+    auto none = nlohmann::json::parse(piet::routes::dialogOpenReply(""));
+    check(picked == nlohmann::json{{"path", "/x/y"}} && none == nlohmann::json{{"cancelled", true}},
+          "dialog.open reply: {path} when chosen, {cancelled:true} when not");
+  }
+
+  {
+    auto menus = piet::routes::parseMenuBar(R"({"menus":[
+      {"title":"View","items":[
+        {"action":"zoom-in","label":"Larger Text","key":"=","shift":false},
+        {"separator":true},
+        {"action":"","label":"no action"},
+        {"action":"about","label":"About","key":"/","shift":true,"alt":true}]},
+      {"title":"","items":[{"action":"x","label":"y"}]}]})");
+    bool good = menus.size() == 1 && menus[0].title == "View" && menus[0].items.size() == 3 &&
+                menus[0].items[0].action == "zoom-in" && menus[0].items[0].key == "=" &&
+                menus[0].items[1].separator && menus[0].items[2].shift &&
+                menus[0].items[2].alt;
+    check(good, "app.menu: parseMenuBar keeps titled menus, items with an action and label, "
+                "separators and the shift/alt flags; drops the rest");
+    check(piet::routes::parseMenuBar("[]").empty() && piet::routes::parseMenuBar("{").empty(),
+          "app.menu: a body without a menus array gives no menus");
+  }
+  fs::remove_all(workdir, ec);
+}

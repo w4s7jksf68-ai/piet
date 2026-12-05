@@ -1,3 +1,19 @@
+# PIET A.4.1 / CoBrA 2.0.0 — Engle–Granger cointegration and desktop workflow updates
+
+## Engle–Granger cointegration
+
+After declaring the time variable with `tsset`, run `egranger y x, lags(2) trend` for the augmented Engle–Granger test or `egranger y x, lags(2) ecm regress` for the two-step error-correction model and its regression tables. The command supports linear and quadratic trends and saves the first-step residuals in `_egresid`. The cointegration test reports 1%, 5% and 10% critical values from MacKinnon's response surfaces.
+
+The implementation was checked against independent calculations on the author's examples. This release adds the command without a new Stata comparison.
+
+## Desktop workflow
+
+- Save do-files from the editor, work across do-file tabs, and see a warning before quitting with unsaved edits.
+- Undo Data Editor changes, sort the grid, copy selections, and jump to a row or variable.
+- On macOS, use the native menu bar and folder pickers. Zoom, status messages, and shortcut help are available in the desktop app.
+
+The downloads are built from the `A.4.1` source tag. Each download has a SHA-256 checksum. CoBrA remains at `2.0.0`.
+
 # PIET A.4.0 / CoBrA 2.0.0 — a working Data Editor, foldable results, a reorganised Settings panel and a new De Stijl look
 
 The app reports PIET `A.4.0`, the engine CoBrA `2.0.0`. This release changes the app's interface and adds

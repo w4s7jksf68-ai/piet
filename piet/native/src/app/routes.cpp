@@ -17,6 +17,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -849,6 +850,103 @@ BridgeResult legalNotices(const std::string& /*body*/) {
 
   return harnessError("notices_unavailable",
                       "third-party notices not found (no bundle Resources and no dev manifest)");
+}
+
+// ---------------------------------------------------------------------------
+// session.state / dialog.open wire / app.menu wire
+
+BridgeResult sessionState(SessionState& session, const std::string& /*body*/) {
+  ojson out;
+  // As c(pwd) answers it.
+  out["cwd"] = session.cwd.has_value() && !session.cwd->empty()
+                   ? *session.cwd
+                   : cecon::from_native_path(std::filesystem::current_path());
+  const Datastore* ds = session.hasData() ? session.datastore() : nullptr;
+  if (ds && !session.currentFile().empty()) {
+    out["data_name"] =
+        cecon::from_native_path(cecon::to_native_path(session.currentFile()).filename());
+  } else {
+    out["data_name"] = nullptr;
+  }
+  out["n_obs"] = ds ? ds->nRows() : 0;
+  out["n_vars"] = ds ? ds->nCols() : 0;
+  out["changed"] = ds != nullptr && session.datasetChanged;
+  // The head's sort marker, as `: sortedby` reads it (space-joined names).
+  ojson sorted = ojson::array();
+  std::istringstream keys(ds ? ds->sortedBy() : std::string());
+  for (std::string k; keys >> k;) sorted.push_back(k);
+  out["sortedby"] = sorted;
+  if (session.panelvar || session.timevar) {
+    ojson xt;
+    xt["panelvar"] = session.panelvar ? ojson(*session.panelvar) : ojson(nullptr);
+    xt["timevar"] = session.timevar ? ojson(*session.timevar) : ojson(nullptr);
+    out["xtset"] = xt;
+  } else {
+    out["xtset"] = nullptr;
+  }
+  return ok(out);
+}
+
+DialogOpenRequest parseDialogOpen(const std::string& body) {
+  DialogOpenRequest req;
+  try {
+    auto j = nlohmann::json::parse(body);
+    if (!j.is_object()) return req;
+    if (j.contains("exts") && j["exts"].is_string()) req.exts = j["exts"].get<std::string>();
+    if (j.contains("dir") && j["dir"].is_boolean()) req.dir = j["dir"].get<bool>();
+  } catch (const nlohmann::json::exception&) {
+    // no/invalid body — no extension filter, a file
+  }
+  return req;
+}
+
+std::string dialogOpenReply(const std::string& path) {
+  ojson out;
+  if (path.empty())
+    out["cancelled"] = true;
+  else
+    out["path"] = path;
+  return out.dump(-1, ' ', false, ojson::error_handler_t::replace);
+}
+
+std::vector<Shell::Menu> parseMenuBar(const std::string& body) {
+  std::vector<Shell::Menu> menus;
+  nlohmann::json j;
+  try {
+    j = nlohmann::json::parse(body);
+  } catch (const nlohmann::json::exception&) {
+    return menus;
+  }
+  if (!j.is_object() || !j.contains("menus") || !j["menus"].is_array()) return menus;
+  auto str = [](const nlohmann::json& o, const char* key) {
+    return o.contains(key) && o[key].is_string() ? o[key].get<std::string>() : std::string();
+  };
+  auto flag = [](const nlohmann::json& o, const char* key) {
+    return o.contains(key) && o[key].is_boolean() && o[key].get<bool>();
+  };
+  for (const auto& m : j["menus"]) {
+    if (!m.is_object() || str(m, "title").empty()) continue;
+    Shell::Menu menu{str(m, "title"), {}};
+    if (m.contains("items") && m["items"].is_array()) {
+      for (const auto& it : m["items"]) {
+        if (!it.is_object()) continue;
+        Shell::MenuItem item;
+        if (flag(it, "separator")) {
+          item.separator = true;
+        } else {
+          item.action = str(it, "action");
+          item.label = str(it, "label");
+          if (item.action.empty() || item.label.empty()) continue;
+          item.key = str(it, "key");
+          item.shift = flag(it, "shift");
+          item.alt = flag(it, "alt");
+        }
+        menu.items.push_back(item);
+      }
+    }
+    menus.push_back(menu);
+  }
+  return menus;
 }
 
 }  // namespace piet::routes

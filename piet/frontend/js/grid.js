@@ -12,9 +12,16 @@
 // overrides `this._rowH` so piet.css stays the single source of truth.
 import { fmtG } from './util.js';
 import { flashStatus } from './status-flash.js';
+import { copyText } from './clipboard.js';
+import { formatKeys, matchesKeys } from './actions.js';
 
 const ROW_H_FALLBACK = 24;   // px
 const PAGE_SIZE = 300;  // rows per fetch window
+// Column widths the user dragged or fitted, by variable name, for the session
+// (every browse of the same variable keeps its width).
+const COL_WIDTHS = new Map();
+const COL_W_MIN = 40, COL_W_MAX = 600;   // px
+const CHAR_W_FALLBACK = 7.5;              // px per monospace character, unmeasured
 // SPEC II-3 (wired 2026-09-02): the cache depth and prefetch depth follow the
 // user's memory budget instead of being constants. gridCapsForBudget() is the
 // pure map (pinned by the DOM runner); setGridMemoryBudgetMb() is what app.js
@@ -291,8 +298,9 @@ export class VirtualizedGrid {
   /**
    * @param {HTMLElement} container  — the scrollable div (full overlay)
    * @param {Function} fetchPage     — async (offset, limit, vars?) → BrowseResult
-   * @param {Function} [commitCell]  — async (cmd) → {ok, message?}: runs one
+   * @param {Function} [commitCell]  — async (cmd) → {ok, message?, refused?}: runs one
    *                                   `replace … in N` command; edit mode only
+   *                                   (refused: nothing ran, the app was busy)
    */
   constructor(container, fetchPage, commitCell) {
     this._container = container;
@@ -325,11 +333,33 @@ export class VirtualizedGrid {
     this._titleEl  = null;        // "Data Browser" / "Data Editor"
     this._modeEl   = null;        // BROWSE / EDIT toggle button in the bar
     this._noteEl   = null;        // "showing the first N of M" when a selection is cut short
+    this._undoEl   = null;        // Undo button in the bar
+    this._gotoEl   = null;        // "Go to obs" field in the bar
+    this._sortMenuEl = null;      // the header's Sort ascending / descending menu
+
+    // Undo: one entry per edit this grid issued, newest last —
+    // {name, obs, oldLiteral (null when it cannot be known), oldText, why, newLiteral}.
+    // Any other change to the data clears it (observation numbers may have
+    // moved, the variable may be gone): see _onDataChanged().
+    this._undo = [];
+    this._ownCmd = null;          // 'edit' or 'sort' while this grid's own command runs
+    this._sel = null;             // {r0, c0, r1, c1}: anchor cell and active cell
+    this._sortShown = null;       // {name, desc}: the sort last run from a header
+    this._sortedBy = [];          // the sort keys the session reports
+    this._charW = 0;              // measured monospace character width
 
     this._scrollRaf = null;
     this._lastScrollTop = 0;
 
     this._build();
+    document.addEventListener('piet:vars-updated', () => this._onDataChanged());
+    // Any command this grid did not issue (typed, a do-file, a menu, a paste)
+    // may have reordered the data without saying so.
+    document.addEventListener('piet:command-start', () => this._onDataChanged());
+    document.addEventListener('piet:session-state', e => {
+      this._sortedBy = e.detail?.sortedby ?? [];
+      this._renderSortMarks();
+    });
   }
 
   /** Enable/disable cell editing (`edit` opens with true, `browse` with false;
@@ -392,6 +422,10 @@ export class VirtualizedGrid {
     this._editingCell = null;
     this._editInput = null;
     this._pendingOpen = null;
+    delete this._bodyEl.dataset.cellEditing;
+    this._sel = null;
+    this._closeSortMenu();
+    this._syncUndoButton();
     this._bodyEl.scrollTop = 0;
     this._emptyEl.hidden = this._nRows !== 0;
     // The `browse`/`edit` command embeds only a preview (the first 50 rows) in
@@ -454,6 +488,36 @@ export class VirtualizedGrid {
     this._modeEl.addEventListener('click', () => this.setEditable(!this._editable));
     closeBar.appendChild(this._modeEl);
 
+    this._undoEl = document.createElement('button');
+    this._undoEl.type = 'button';
+    this._undoEl.className = 'browser-undo';
+    this._undoEl.textContent = 'Undo';
+    this._undoEl.addEventListener('click', () => this.undoLastEdit());
+    closeBar.appendChild(this._undoEl);
+
+    const gotoWrap = document.createElement('label');
+    gotoWrap.className = 'browser-goto';
+    gotoWrap.append('Go to obs ');
+    this._gotoEl = document.createElement('input');
+    this._gotoEl.type = 'text';
+    this._gotoEl.inputMode = 'numeric';
+    this._gotoEl.size = 7;
+    this._gotoEl.setAttribute('aria-label', 'Go to observation');
+    this._gotoEl.title = `Type an observation number and press Enter (${formatKeys('Mod+G')})`;
+    this._gotoEl.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (this.gotoObservation(Number(this._gotoEl.value.trim()))) this._gotoEl.value = '';
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();   // clears the field; the grid stays open
+        this._gotoEl.value = '';
+        this._focusBody();
+      }
+    });
+    gotoWrap.appendChild(this._gotoEl);
+    closeBar.appendChild(gotoWrap);
+
     this._noteEl = document.createElement('span');
     this._noteEl.className = 'browser-note';
     this._noteEl.hidden = true;
@@ -463,12 +527,20 @@ export class VirtualizedGrid {
     this._headerEl = document.createElement('div');
     this._headerEl.className = 'browser-header';
 
+    this._sortMenuEl = document.createElement('div');
+    this._sortMenuEl.className = 'browser-sort-menu';
+    this._sortMenuEl.setAttribute('role', 'menu');
+    this._sortMenuEl.hidden = true;
+
     // Body (scrollable)
     this._bodyEl = document.createElement('div');
     this._bodyEl.className = 'browser-body';
     this._bodyEl.setAttribute('role', 'grid');
     this._bodyEl.setAttribute('aria-label', 'Observations');
     this._bodyEl.tabIndex = 0;
+    // Grid-scoped shortcuts (⌘Z undo, ⌘C copy, ⌘G go to) apply while this has
+    // focus; _beginEdit marks it while a cell editor is open (actions.js).
+    this._bodyEl.dataset.shortcutScope = 'grid';
 
     this._spacerT = document.createElement('div');
     this._spacerT.className = 'browser-spacer';
@@ -487,6 +559,7 @@ export class VirtualizedGrid {
     this._container.appendChild(closeBar);
     this._container.appendChild(this._headerEl);
     this._container.appendChild(this._bodyEl);
+    this._container.appendChild(this._sortMenuEl);
 
     // A3-07: measure the real row height from a live `.browser-cell` instead of
     // trusting the hardcoded ROW_H_FALLBACK to stay in sync with piet.css. An
@@ -514,22 +587,345 @@ export class VirtualizedGrid {
       });
     });
 
-    // Delegated cell click → begin editing (edit mode only).
+    // Delegated cell click → select the cell (⇧-click extends the selection);
+    // in edit mode a plain click also begins editing it.
     this._bodyEl.addEventListener('click', e => {
-      if (!this._editable) return;
       const cell = e.target.closest('.browser-cell');
       if (!cell || cell.classList.contains('browser-gutter')) return;
       if (cell.querySelector('input')) return;  // already editing
       const row = Number(cell.dataset.row);
       const col = Number(cell.dataset.col);
       if (Number.isNaN(row) || Number.isNaN(col)) return;
-      this._beginEdit(cell, row, col);
+      this._select(row, col, e.shiftKey);
+      if (this._editable && !e.shiftKey) this._beginEdit(cell, row, col);
     });
 
-    // Keyboard: Escape to close (when not editing a cell)
-    this._container.addEventListener('keydown', e => {
-      if (e.key === 'Escape' && !this._editingCell) { this.hide(); e.stopPropagation(); }
+    // Arrows move the active cell; ⇧+arrows extend the selection. A cell
+    // editor's own keys never reach here (its input stops them).
+    this._bodyEl.addEventListener('keydown', e => {
+      const step = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }[e.key];
+      if (!step || !this._sel || e.metaKey || e.ctrlKey || e.altKey) return;
+      e.preventDefault();
+      const r = Math.max(0, Math.min(this._nRows - 1, this._sel.r1 + step[0]));
+      const c = Math.max(0, Math.min(this._columns.length - 1, this._sel.c1 + step[1]));
+      this._scrollRowIntoView(r);
+      this._select(r, c, e.shiftKey);
     });
+
+    // Keyboard: Escape closes the sort menu, else the grid (when not editing a cell)
+    this._container.addEventListener('keydown', e => {
+      if (e.key !== 'Escape' || this._editingCell) return;
+      e.stopPropagation();
+      if (!this._sortMenuEl.hidden) this._closeSortMenu();
+      else this.hide();
+    });
+    // A click anywhere outside the header and its menu closes the menu.
+    document.addEventListener('click', e => {
+      if (this._sortMenuEl.hidden || this._sortMenuEl.contains(e.target) || this._headerEl.contains(e.target)) return;
+      this._closeSortMenu();
+    });
+  }
+
+  // ── Selection, copy, go to ───────────────────────────────────────────────────
+
+  /** Make (row, col) the active cell; `extend` keeps the anchor (⇧). */
+  _select(row, col, extend) {
+    this._sel = extend && this._sel
+      ? { ...this._sel, r1: row, c1: col }
+      : { r0: row, c0: col, r1: row, c1: col };
+    this._paintSelection();
+  }
+
+  _selBounds() {
+    const s = this._sel;
+    return s && {
+      top: Math.min(s.r0, s.r1), bottom: Math.max(s.r0, s.r1),
+      left: Math.min(s.c0, s.c1), right: Math.max(s.c0, s.c1),
+    };
+  }
+
+  /** Mark the selected and active cells among the rows on screen. */
+  _paintSelection() {
+    const b = this._selBounds();
+    for (const rowEl of this._rowEls) {
+      const r = rowEl._row;
+      rowEl._cellEls.forEach((cell, c) => {
+        const inside = !!b && r >= b.top && r <= b.bottom && c >= b.left && c <= b.right;
+        cell.classList.toggle('cell-selected', inside);
+        cell.classList.toggle('cell-active', inside && r === this._sel.r1 && c === this._sel.c1);
+      });
+    }
+  }
+
+  /**
+   * Copy the selected cells as tab-separated text, as they are shown. Only
+   * rows already loaded can be copied (a page is read when it scrolls into
+   * view). Returns the text, or null when nothing was copied.
+   */
+  copySelection() {
+    const b = this._selBounds();
+    if (!b) { flashStatus('Click a cell to select it first', 3000); return null; }
+    const lines = [];
+    for (let r = b.top; r <= b.bottom; r++) {
+      const winStart = this._windowStart(r);
+      const win = this._cache.get(winStart);
+      if (!win) {
+        flashStatus('Not copied — part of the selection has not been loaded; select fewer rows', 5000);
+        return null;
+      }
+      const cells = [];
+      for (let c = b.left; c <= b.right; c++) cells.push(this._cellText(win, win.rows[r - winStart], c).text);
+      lines.push(cells.join('\t'));
+    }
+    const text = lines.join('\n');
+    const nRows = b.bottom - b.top + 1, nCols = b.right - b.left + 1;
+    copyText(text).then(ok => flashStatus(!ok ? 'Could not copy to the clipboard'
+      : nRows * nCols === 1 ? 'Copied 1 cell' : `Copied ${nRows} × ${nCols} cells`, 2500));
+    return text;
+  }
+
+  /** Scroll to observation `obs` and select it. False (with a message) when
+   *  it is not a shown observation. */
+  gotoObservation(obs) {
+    const row = !Number.isInteger(obs) ? -1 : this._obs ? this._obs.indexOf(obs) : obs - this._rowOffset - 1;
+    if (row < 0 || row >= this._nRows) {
+      flashStatus(!this._nRows ? 'No observations to go to'
+        : this._obs ? `Observation ${obs} is not in this selection`
+        : `There is no observation ${obs} here — try ${this._obsNumber(0)} to ${this._obsNumber(this._nRows - 1)}`, 5000);
+      return false;
+    }
+    this._scrollRowIntoView(row);
+    this._select(row, this._sel ? this._sel.c1 : 0, false);
+    this._focusBody();
+    return true;
+  }
+
+  /** Put the cursor in the bar's "Go to obs" field. */
+  focusGoto() {
+    if (this._container.hidden) return;
+    this._gotoEl.focus();
+    this._gotoEl.select();
+  }
+
+  // ── Undo ─────────────────────────────────────────────────────────────────────
+
+  /** Data changed (the Variables pane was refreshed), or another command
+   *  started. Anything but this grid's own edit may have moved observations
+   *  or dropped the variable, so the undo list is cleared; anything but its
+   *  own sort may have unsorted it. */
+  _onDataChanged() {
+    if (this._ownCmd !== 'edit') this._undo = [];
+    if (this._ownCmd !== 'sort') this._sortShown = null;
+    this._syncUndoButton();
+    this._renderSortMarks();
+  }
+
+  _syncUndoButton() {
+    const top = this._undo.at(-1);
+    this._undoEl.disabled = !top;
+    this._undoEl.title = top
+      ? `Undo the edit of ${top.name} in observation ${top.obs} (${formatKeys('Mod+Z')})`
+      : 'No cell edit to undo';
+  }
+
+  /**
+   * The literal that writes back what a cell holds now, as {literal} or
+   * {why} when it cannot be known exactly. A cell this grid wrote is known
+   * from its own record. Otherwise the page is the only source, and it sends
+   * every numeric missing value as null, so `.` and `.a`–`.z` look alike.
+   */
+  _undoLiteral(column, raw, obs) {
+    const own = this._undo.findLast(e => e.name === column.name && e.obs === obs);
+    if (own) return { literal: own.newLiteral };
+    const missing = raw === null || raw === undefined || (typeof raw === 'number' && Number.isNaN(raw));
+    if (missing && column.dtype !== 'factor') {
+      return { why: 'it was missing, and the grid cannot tell . from .a–.z' };
+    }
+    // A numeric cell sent as text is its value label: only the one code that
+    // carries it is written back, never the text read as a number (label "5").
+    if (typeof raw === 'string' && column.dtype !== 'factor') {
+      const code = _labelCode(column, raw);
+      return code !== null ? { literal: code } : { why: 'its value label does not name exactly one code' };
+    }
+    const lit = cellEditLiteral(column, this._editText(column, raw));
+    return lit.error ? { why: 'its old value cannot be written as one value' } : { literal: lit.literal };
+  }
+
+  /** Undo the newest edit this grid issued: `replace <var> = <old> in <obs>`,
+   *  run like the edit was (Results and History). */
+  async undoLastEdit() {
+    const e = this._undo.pop();
+    this._syncUndoButton();
+    if (!e) { flashStatus('No cell edit to undo', 3000); return; }
+    if (e.oldLiteral === null) {
+      flashStatus(`Cannot undo exactly — ${e.name} in observation ${e.obs}: ${e.why}`, 7000);
+      return;
+    }
+    const pending = this._pending;
+    const res = await this._runCommand('edit', `replace ${e.name} = ${e.oldLiteral} in ${e.obs}`);
+    if (!res?.ok) {
+      this._undo.push(e);
+      this._syncUndoButton();
+      flashStatus(`Not undone — ${res?.message || 'the command was refused'}`, 6000);
+      return;
+    }
+    if (pending !== this._pending) return;   // a new browse/edit replaced this result
+    this._showWritten(e.name, e.obs, e.oldLiteral, e.oldText);
+  }
+
+  /** Show a value just written to (name, obs), if that cell is in this result. */
+  _showWritten(name, obs, literal, text) {
+    const col = this._columns.findIndex(c => c.name === name);
+    const row = this._obs ? this._obs.indexOf(obs) : obs - this._rowOffset - 1;
+    if (col < 0 || row < 0 || row >= this._nRows) return;
+    const winStart = this._windowStart(row);
+    const win = this._cache.get(winStart);
+    if (win?.rows?.[row - winStart]) {
+      const meta = { ...this._columns[col], value_labels: win.columns?.[col]?.value_labels ?? this._columns[col].value_labels };
+      win.rows[row - winStart][col] = this._shownValue(meta, literal, text);
+    }
+    if (!this._windowed) this._refetchWindow(winStart);
+    this._syncScroll();
+  }
+
+  /** Run one of this grid's own commands through the app (`kind` tells
+   *  _onDataChanged() which change to expect). Refused, like the app's own
+   *  busy state, while one is still running. */
+  async _runCommand(kind, cmd) {
+    if (this._ownCmd) return { ok: false, refused: true, message: 'another command is still running' };
+    this._ownCmd = kind;
+    try {
+      return await this._commitCell(cmd);
+    } catch (err) {
+      return { ok: false, message: String(err?.message ?? err) };
+    } finally {
+      this._ownCmd = null;
+    }
+  }
+
+  // ── Sort (header menu) ───────────────────────────────────────────────────────
+
+  _openSortMenu(col, headerCell) {
+    const menu = this._sortMenuEl;
+    const name = this._columns[col]?.name;
+    if (!name) return;
+    menu.replaceChildren();
+    for (const [desc, label, cmd] of [[false, 'Sort ascending', `sort ${name}`], [true, 'Sort descending', `gsort -${name}`]]) {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.setAttribute('role', 'menuitem');
+      item.textContent = label;
+      item.disabled = this._windowed || !this._commitCell;
+      item.title = this._windowed ? 'Sort the whole dataset: browse without if or in first'
+        : !this._commitCell ? 'Sorting is not available here' : `Runs ${cmd}`;
+      item.addEventListener('click', () => this.sortBy(col, desc));
+      menu.appendChild(item);
+    }
+    menu.style.left = `${headerCell.offsetLeft - this._headerEl.scrollLeft}px`;
+    menu.style.top = `${this._headerEl.offsetTop + this._headerEl.offsetHeight}px`;
+    menu.hidden = false;
+    menu.querySelector('button:not(:disabled)')?.focus();
+  }
+
+  _closeSortMenu() {
+    if (this._sortMenuEl) this._sortMenuEl.hidden = true;
+  }
+
+  /** Sort the data by column `col`: `sort var` or `gsort -var`. Like Stata's
+   *  own, this reorders the dataset (it shows in Results and History). */
+  async sortBy(col, desc) {
+    this._closeSortMenu();
+    const name = this._columns[col]?.name;
+    if (!VARNAME.test(name ?? '') || this._windowed || !this._commitCell) return;
+    const pending = this._pending;
+    const res = await this._runCommand('sort', desc ? `gsort -${name}` : `sort ${name}`);
+    // Observations moved, so the edits recorded for undo point at other rows
+    // (unless nothing ran: another command was still running).
+    if (!res?.refused) {
+      this._undo = [];
+      this._syncUndoButton();
+    }
+    if (!res?.ok) {
+      flashStatus(`Not sorted — ${res?.message || 'the command was refused'}`, 6000);
+      return;
+    }
+    if (pending !== this._pending) return;   // a new browse/edit replaced this result
+    this._sortShown = { name, desc };
+    this._renderSortMarks();
+    // Every page is stale: read them again.
+    this._cache.clear();
+    this._pending = new Set();
+    this._syncScroll();
+  }
+
+  /** ▲/▼ on the sorted columns' heads: the sort just run from a header, else
+   *  the session's sort keys. */
+  _renderSortMarks() {
+    if (!this._headerEl) return;
+    const keys = this._sortShown ? [this._sortShown.name] : this._sortedBy;
+    for (const cell of this._headerEl.querySelectorAll('.browser-header-cell[data-col]')) {
+      const name = this._columns[Number(cell.dataset.col)]?.name;
+      const k = keys.indexOf(name);
+      const mark = k < 0 ? '' : (this._sortShown?.desc ? '▼' : '▲') + (keys.length > 1 ? String(k + 1) : '');
+      cell.querySelector('.browser-sort-mark').textContent = mark;
+      cell.classList.toggle('col-sorted', k >= 0);
+    }
+  }
+
+  // ── Column widths ────────────────────────────────────────────────────────────
+
+  _colStyle(el, c) {
+    const w = COL_WIDTHS.get(this._columns[c]?.name);
+    el.style.flex = w ? `0 0 ${w}px` : '';
+    el.style.minWidth = w ? `${w}px` : '';
+    el.style.maxWidth = w ? `${w}px` : '';
+  }
+
+  _applyColWidths() {
+    this._headerEl.querySelectorAll('.browser-header-cell[data-col]')
+      .forEach(cell => this._colStyle(cell, Number(cell.dataset.col)));
+    for (const rowEl of this._rowEls) rowEl._cellEls.forEach((cell, c) => this._colStyle(cell, c));
+  }
+
+  _setColWidth(col, px) {
+    const name = this._columns[col]?.name;
+    if (!name) return;
+    COL_WIDTHS.set(name, Math.round(Math.max(COL_W_MIN, Math.min(COL_W_MAX, px))));
+    this._applyColWidths();
+  }
+
+  /** Drag the head's right edge to resize the column. */
+  _startResize(e, col, headerCell) {
+    e.preventDefault();
+    e.stopPropagation();
+    const handle = e.currentTarget;
+    handle.setPointerCapture?.(e.pointerId);
+    const startX = e.clientX;
+    const startW = COL_WIDTHS.get(this._columns[col]?.name) ?? (headerCell.getBoundingClientRect().width || 100);
+    const onMove = ev => this._setColWidth(col, startW + ev.clientX - startX);
+    const onUp = () => {
+      handle.removeEventListener('pointermove', onMove);
+      handle.removeEventListener('pointerup', onUp);
+    };
+    handle.addEventListener('pointermove', onMove);
+    handle.addEventListener('pointerup', onUp);
+  }
+
+  /** Double-click the head's edge: fit the column to its widest text on screen. */
+  _fitColumn(col) {
+    let chars = (this._columns[col]?.name.length ?? 0) + 2;   // room for a sort mark
+    for (const rowEl of this._rowEls) chars = Math.max(chars, rowEl._cellEls[col]?.textContent.length ?? 0);
+    const host = this._rowEls[0]?._cellEls[col];
+    if (!this._charW && host) {
+      // Measured inside a data cell, so it has the grid's own font.
+      const probe = document.createElement('span');
+      probe.style.cssText = 'position:absolute;visibility:hidden;white-space:pre';
+      probe.textContent = '0'.repeat(20);
+      host.appendChild(probe);
+      this._charW = probe.getBoundingClientRect().width / 20;
+      probe.remove();
+    }
+    this._setColWidth(col, chars * (this._charW || CHAR_W_FALLBACK) + 16);
   }
 
   // ── Cell editing (edit mode) ─────────────────────────────────────────────────
@@ -538,12 +934,14 @@ export class VirtualizedGrid {
     const column = this._columns[col];
     if (!column) return;
     this._editingCell = { row, col };
+    this._bodyEl.dataset.cellEditing = '1';
 
     const winStart = this._windowStart(row);
     const win = this._cache.get(winStart);
     const raw = win?.rows?.[row - winStart]?.[col];
     // The page's own column metadata is the freshest copy of the value labels.
     const meta = { ...column, value_labels: win?.columns?.[col]?.value_labels ?? column.value_labels };
+    const old = this._undoLiteral(meta, raw, this._obsNumber(row));
 
     const input = document.createElement('input');
     input.type = 'text';
@@ -566,8 +964,9 @@ export class VirtualizedGrid {
       done = true;
       this._editingCell = null;
       this._editInput = null;
+      delete this._bodyEl.dataset.cellEditing;
       if (commit) {
-        this._commit(row, col, meta, initial, input.value, move);
+        this._commit(row, col, meta, initial, input.value, move, old);
       } else {
         // revert: re-render the row region to restore the original cell
         this._syncScroll();
@@ -577,6 +976,14 @@ export class VirtualizedGrid {
 
     input.addEventListener('keydown', ev => {
       ev.stopPropagation();
+      // ⌘Z before anything is typed undoes the last committed edit (Enter
+      // opened this editor right after it); once typed, it is the field's own.
+      if (input.value === initial && matchesKeys(ev, 'Mod+Z')) {
+        ev.preventDefault();
+        finish(false);
+        this.undoLastEdit();
+        return;
+      }
       if (ev.key === 'Enter')  { ev.preventDefault(); finish(true, 'down'); }
       if (ev.key === 'Tab')    { ev.preventDefault(); finish(true, ev.shiftKey ? 'left' : 'right'); }
       if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
@@ -604,8 +1011,9 @@ export class VirtualizedGrid {
   }
 
   // `move` is set only for a keyboard commit (Enter/Tab); a commit by blur
-  // leaves focus wherever the user clicked.
-  async _commit(row, col, column, initial, text, move) {
+  // leaves focus wherever the user clicked. `old` is _undoLiteral()'s answer
+  // for the cell as it was when the editor opened.
+  async _commit(row, col, column, initial, text, move, old) {
     // An unchanged value issues no command.
     const before = cellEditLiteral(column, initial);
     const after = cellEditLiteral(column, text);
@@ -625,11 +1033,12 @@ export class VirtualizedGrid {
     }
 
     const pending = this._pending;
-    let res;
-    try {
-      res = await this._commitCell(built.cmd);
-    } catch (err) {
-      res = { ok: false, message: String(err?.message ?? err) };
+    const obs = this._obsNumber(row);
+    const res = await this._runCommand('edit', built.cmd);
+    if (res?.ok) {
+      this._undo.push({ name: column.name, obs, oldLiteral: old.literal ?? null, oldText: initial,
+                        why: old.why, newLiteral: built.literal });
+      this._syncUndoButton();
     }
     if (pending !== this._pending) return;   // a new browse/edit replaced this result
     if (!res?.ok) {
@@ -670,6 +1079,17 @@ export class VirtualizedGrid {
   /** Scroll row `row` into view and open cell (row, col) for editing — or, if its
    *  page is still loading, remember it and open it when the page arrives. */
   _openCell(row, col) {
+    this._scrollRowIntoView(row);
+    const cell = this._bodyEl.querySelector(`.browser-cell[data-row="${row}"][data-col="${col}"]`);
+    if (!cell) { this._pendingOpen = { row, col }; return; }
+    this._pendingOpen = null;
+    cell.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    this._select(row, col, false);
+    this._beginEdit(cell, row, col);
+  }
+
+  /** Scroll the body just enough to show row `row`, and render. */
+  _scrollRowIntoView(row) {
     const body = this._bodyEl;
     const top = row * this._rowH;
     if (top < body.scrollTop) body.scrollTop = top;
@@ -677,11 +1097,6 @@ export class VirtualizedGrid {
       body.scrollTop = Math.max(0, top + this._rowH - body.clientHeight);
     }
     this._syncScroll();
-    const cell = body.querySelector(`.browser-cell[data-row="${row}"][data-col="${col}"]`);
-    if (!cell) { this._pendingOpen = { row, col }; return; }
-    this._pendingOpen = null;
-    cell.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-    this._beginEdit(cell, row, col);
   }
 
   /** Re-read one page in place (the old rows stay on screen until it arrives). */
@@ -709,15 +1124,32 @@ export class VirtualizedGrid {
     gutter.title = 'Observation number';
     row.appendChild(gutter);
 
-    for (const col of this._columns) {
+    this._columns.forEach((col, c) => {
       const cell = document.createElement('div');
       cell.className = 'browser-cell browser-header-cell';
-      cell.textContent = col.name;
+      cell.dataset.col = String(c);
+      cell.title = `${col.name} — click to sort`;
+      const name = document.createElement('span');
+      name.className = 'browser-col-name';
+      name.textContent = col.name;
+      const mark = document.createElement('span');
+      mark.className = 'browser-sort-mark';
+      mark.setAttribute('aria-hidden', 'true');
+      const handle = document.createElement('span');
+      handle.className = 'browser-col-resize';
+      handle.title = 'Drag to resize; double-click to fit';
+      handle.addEventListener('pointerdown', e => this._startResize(e, c, cell));
+      handle.addEventListener('click', e => e.stopPropagation());
+      handle.addEventListener('dblclick', e => { e.stopPropagation(); this._fitColumn(c); });
+      cell.append(name, mark, handle);
       if (col.dtype === 'factor') cell.classList.add('col-factor');
+      cell.addEventListener('click', () => this._openSortMenu(c, cell));
       row.appendChild(cell);
-    }
+    });
 
     this._headerEl.appendChild(row);
+    this._applyColWidths();
+    this._renderSortMarks();
   }
 
   // ── Scroll sync ────────────────────────────────────────────────────────────
@@ -823,6 +1255,7 @@ export class VirtualizedGrid {
     for (let c = 0; c < nCols; c++) {
       const cell = document.createElement('div');
       cell.className = 'browser-cell';
+      this._colStyle(cell, c);
       rowEl.appendChild(cell);
       cellEls.push(cell);
     }
@@ -832,15 +1265,21 @@ export class VirtualizedGrid {
 
   /** Refresh a pooled row <div> in place to show absolute row index `i`. */
   _updateRowEl(rowEl, i) {
+    rowEl._row = i;
     rowEl._gutterEl.textContent = String(this._obs ? this._obs[i] : this._rowOffset + i + 1);
 
     const winStart = this._windowStart(i);
     const win = this._cache.get(winStart);
     const rowData = win ? win.rows[i - winStart] : undefined;
+    const sel = this._selBounds();
 
     for (let c = 0; c < this._columns.length; c++) {
       const cell = rowEl._cellEls[c];
       cell.className = 'browser-cell';
+      if (sel && i >= sel.top && i <= sel.bottom && c >= sel.left && c <= sel.right) {
+        cell.classList.add('cell-selected');
+        if (i === this._sel.r1 && c === this._sel.c1) cell.classList.add('cell-active');
+      }
 
       if (!win) {
         // Loading placeholder — leave dataset.row/col UNSET so a stray click
@@ -861,27 +1300,31 @@ export class VirtualizedGrid {
         if (cell.firstChild !== this._editInput) { cell.textContent = ''; cell.appendChild(this._editInput); }
         continue;
       }
-      const col = this._columns[c];
-      if (col.dtype === 'factor') cell.classList.add('col-factor');
-
-      const val = rowData?.[c];
-      if (val === null || val === undefined || (typeof val === 'number' && Number.isNaN(val))) {
-        cell.textContent = '.';
-        cell.classList.add('cell-missing');
-      } else if (col.dtype === 'factor') {
-        const levels = col.levels ?? win.columns[c]?.levels ?? [];
-        // The native bridge sends decoded strings. Only a numeric code from a
-        // client that supplies codes needs a lookup (a literal "0" is a label).
-        cell.textContent = typeof val === 'number' ? levels[val] ?? String(val) : val;
-      } else {
-        // A15: render through the variable's Stata display format instead of
-        // the raw JS double (e.g. "1.3700000000...") — never crash, never
-        // show a 17-digit double; unrecognized/absent formats fall back to
-        // fmtG (same general formatter used everywhere else in the UI).
-        cell.textContent = typeof val === 'number' ? fmtCellValue(val, col.format) : val;
-        cell.classList.add('cell-numeric');
-      }
+      if (this._columns[c].dtype === 'factor') cell.classList.add('col-factor');
+      const { text, cls } = this._cellText(win, rowData, c);
+      cell.textContent = text;
+      if (cls) cell.classList.add(cls);
     }
+  }
+
+  /** What cell (row data `rowData`, column `c`) shows, and its class. */
+  _cellText(win, rowData, c) {
+    const col = this._columns[c];
+    const val = rowData?.[c];
+    if (val === null || val === undefined || (typeof val === 'number' && Number.isNaN(val))) {
+      return { text: '.', cls: 'cell-missing' };
+    }
+    if (col.dtype === 'factor') {
+      const levels = col.levels ?? win.columns[c]?.levels ?? [];
+      // The native bridge sends decoded strings. Only a numeric code from a
+      // client that supplies codes needs a lookup (a literal "0" is a label).
+      return { text: typeof val === 'number' ? levels[val] ?? String(val) : val, cls: null };
+    }
+    // A15: render through the variable's Stata display format instead of
+    // the raw JS double (e.g. "1.3700000000...") — never crash, never
+    // show a 17-digit double; unrecognized/absent formats fall back to
+    // fmtG (same general formatter used everywhere else in the UI).
+    return { text: typeof val === 'number' ? fmtCellValue(val, col.format) : val, cls: 'cell-numeric' };
   }
 
   _renderRows(topRow, botRow) {

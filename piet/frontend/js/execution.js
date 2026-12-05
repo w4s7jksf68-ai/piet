@@ -5,12 +5,13 @@ import { appendBlock, appendBlocks, clearConsole, endDisplayLine } from './conso
 import { clearGraphGallery } from './graphics-gallery-store.js';
 import { updateVariables, appendHistory } from './panels.js';
 import { withMutationSummaries } from './result-blocks.js';
+import { setWindowTitleBase } from './window-title.js';
 
 export function createExecutionController({ getClient, getGrid, editor, layout, graphics, progress, pushHistory, resetHistoryIndex, trackRecentFile, flashStatus }) {
   // This controller owns the live dataset view and command busy state.
   const state = { currentFile: null, varlist: [], nRows: 0, nCols: 0, busy: false, kernelReady: false };
   let _lastTitledFile = undefined;
-  const { setDoEditorText, setDoEditorPath, selectEditorLine, openDoEditor } = editor;
+  const { openDoSource, selectEditorLine, openDoEditor } = editor;
   const { closeAllOverlays, _isOverlayOpen } = layout;
   const { refreshGraphicsIfOpen } = graphics;
   const { startProgressPolling, stopProgressPolling } = progress;
@@ -112,8 +113,7 @@ export function createExecutionController({ getClient, getGrid, editor, layout, 
       if (isDoRun) {
         const echoB = blocks.find(b => b.type === 'echo' && b.resolved_path);
         if (echoB && typeof echoB.source === 'string') {
-          setDoEditorText(echoB.source);
-          setDoEditorPath(echoB.resolved_path);
+          openDoSource(echoB.source, echoB.resolved_path);
           trackRecentFile(echoB.resolved_path, 'do');   // B3: console `do FILE`/`run FILE`
         }
       }
@@ -209,10 +209,11 @@ export function createExecutionController({ getClient, getGrid, editor, layout, 
   // command and runs exactly like a typed one — echo and result in Results,
   // a History entry, the variables pane and status refreshed — so the session
   // stays reproducible. Returns {ok} or {ok:false, message} for the grid,
-  // which reverts the cell and shows the message. Leaves focus to the grid.
+  // which reverts the cell and shows the message ({refused:true} too when
+  // nothing ran because another command was running). Leaves focus to the grid.
   async function runGridEdit(cmd) {
-    if (state.busy) return { ok: false, message: 'another command is still running' };
-    setBusy(true);
+    if (state.busy) return { ok: false, refused: true, message: 'another command is still running' };
+    setBusy(true, true);
     try {
       const result = await getClient().command(cmd);
       const blocks = result.blocks ?? [];
@@ -331,8 +332,7 @@ export function createExecutionController({ getClient, getGrid, editor, layout, 
       if (!filepath) { document.getElementById('cmd-input')?.focus(); return; }   // user cancelled — no error
       const { source, resolved_path, cwd_changed } = await getClient().readDoFile(filepath, { followCwd: true });
       noteWorkingDirectory(cwd_changed);
-      setDoEditorText(source);
-      setDoEditorPath(resolved_path);
+      openDoSource(source, resolved_path || filepath);
       trackRecentFile(resolved_path || filepath, 'do');   // B3 — reopening from
       // Recent always goes through onOpenDoFile (load-only), never back through
       // this run-immediately path, so a recent-file click can't silently re-run.
@@ -381,8 +381,7 @@ export function createExecutionController({ getClient, getGrid, editor, layout, 
       }
       const { source, resolved_path, cwd_changed } = await getClient().readDoFile(filepath, { followCwd: true });
       noteWorkingDirectory(cwd_changed);
-      setDoEditorText(source);
-      setDoEditorPath(resolved_path);
+      openDoSource(source, resolved_path || filepath);
       openDoEditor();   // foreground; focuses #doedit-text itself — don't refocus cmd-input below
       trackRecentFile(resolved_path || filepath, 'do');   // B3
     } catch (err) {
@@ -537,18 +536,21 @@ export function createExecutionController({ getClient, getGrid, editor, layout, 
         : '';
     }
     // N2(b): native window title — 'PIET — <basename>', or bare 'PIET' with no
-    // file loaded. Feature-detected (no bridge -> no window chrome to retitle,
-    // mock/browser stays exactly as before) and fire-and-forget (a failed
-    // retitle is cosmetic only, never surfaced as an error block).
-    if (getClient() && getClient().native && state.currentFile !== _lastTitledFile) {
+    // file loaded. window-title.js adds the do-file editor's unsaved mark and
+    // sends it (only when a native window exists; failures are cosmetic).
+    if (state.currentFile !== _lastTitledFile) {
       _lastTitledFile = state.currentFile;
-      const title = fname ? `PIET — ${fname}` : 'PIET';
-      getClient().setWindowTitle(title).catch(() => { /* cosmetic only */ });
+      setWindowTitleBase(fname ? `PIET — ${fname}` : 'PIET');
     }
   }
 
-  function setBusy(busy) {
+  // Every run starts here. Anything but the Data Editor's own command
+  // (`gridEdit`, from runGridEdit) may move observations or drop variables
+  // without a data_mutation (`xtset`, `isid …, sort`), so the grid is told
+  // to forget the edits it could undo.
+  function setBusy(busy, gridEdit = false) {
     state.busy = busy;
+    if (busy && !gridEdit) document.dispatchEvent(new window.CustomEvent('piet:command-start'));
     // BUG-1473: a run starts on its own line; a `_continue` line joins only
     // within the run that opened it (console.js endDisplayLine).
     if (busy) endDisplayLine();

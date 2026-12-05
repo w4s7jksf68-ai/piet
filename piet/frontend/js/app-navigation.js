@@ -3,11 +3,12 @@
 // Menu gestures and application-level keyboard navigation; controllers own state.
 import { openFind, closeFind, isFindOpen } from './find.js';
 import { setFold } from './console.js';
+import { registerAction } from './actions.js';
 
 export function bindAppNavigation({ layout, settings, execution, onClear }) {
   const { _isOverlayOpen, isSwapArmed, _disarmSwap } = layout;
   const { openSettings, closeSettings } = settings;
-  const { runCommand, onOpenFile } = execution;
+  const { runCommand } = execution;
   // File ▾ / Data ▾ dropdowns: click-to-toggle .open class on each
   // .menu-dropdown (A2-04: click-toggle ONLY, app.js is the one owner — see
   // piet.css's comment on .menu-dropdown-content). BUG-046 added a second
@@ -53,29 +54,26 @@ export function bindAppNavigation({ layout, settings, execution, onClear }) {
     });
   });
 
-  // Global keyboard shortcuts
+  // Global shortcuts (chords in actions.js's SHORTCUTS; ⌘O data-open is
+  // registered in app.js, behind the unsaved-data question).
+  registerAction('focus-command', () => document.getElementById('cmd-input')?.focus());
+  registerAction('results-end', () => {
+    const cb = document.getElementById('console-body');
+    if (cb) cb.scrollTop = cb.scrollHeight;
+  });
+  registerAction('clear-results', () => onClear());
+  // B11: the find bar, scoped to whichever console surface is active
+  // (find.js's own detection — see its _activeSurface()).
+  registerAction('find', () => openFind());
+  // ⌘, toggles Settings — not while the request dialog is up: that modal must
+  // stay modal (mirrors the Escape-swallowing on #request-overlay).
+  registerAction('settings', () => {
+    if (_isOverlayOpen('request-overlay')) return;
+    if (_isOverlayOpen('settings-overlay')) closeSettings(); else openSettings();
+  });
+
+  // Keys with a meaning only where they are pressed (not in the shortcut table).
   document.addEventListener('keydown', e => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'l') {
-      e.preventDefault();
-      document.getElementById('cmd-input')?.focus();
-    }
-    if ((e.ctrlKey || e.metaKey) && e.key === 'End') {
-      e.preventDefault();
-      const cb = document.getElementById('console-body');
-      if (cb) cb.scrollTop = cb.scrollHeight;
-    }
-    if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
-      e.preventDefault();
-      onClear();
-    }
-    // B11: Cmd/Ctrl+F summons the find bar, scoped to whichever console
-    // surface is active (find.js's own detection — see its _activeSurface()).
-    // Not a persistent-chrome toggle (R1) and not a palette (W1) — this is
-    // the ONLY way it opens (plus an Edit-menu Find item, if one is wired).
-    if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) {
-      e.preventDefault();
-      openFind();
-    }
     // BUG-097 (P8.1-T2): Cmd/Ctrl+A inside an editable field (cmd-input,
     // doedit-text, find inputs, settings inputs, …) stays native select-all —
     // only OUTSIDE one of those does it scope to the Results log instead of
@@ -88,19 +86,6 @@ export function bindAppNavigation({ layout, settings, execution, onClear }) {
         e.preventDefault();
         const cb = document.getElementById('console-body');
         if (cb) window.getSelection().selectAllChildren(cb);
-      }
-    }
-    // ⌘, / ⌘O (P8.1-T2): standard-idiom Settings + Open Data shortcuts.
-    // Skipped while the request-dialog is up — that modal must stay modal
-    // (mirrors the Escape-swallowing on #request-overlay above).
-    if (!_isOverlayOpen('request-overlay')) {
-      if ((e.ctrlKey || e.metaKey) && e.key === ',') {
-        e.preventDefault();
-        if (_isOverlayOpen('settings-overlay')) closeSettings(); else openSettings();
-      }
-      if ((e.ctrlKey || e.metaKey) && (e.key === 'o' || e.key === 'O')) {
-        e.preventDefault();
-        onOpenFile();   // self-guards on isBusy()
       }
     }
     // T3 (P8.1, UX-054 안2-lite): ⌥↑/↓ — jump between command groups in the

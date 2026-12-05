@@ -4,7 +4,7 @@
 // Variable grid: 3 display columns (glyph | Name | Label) with inline editing.
 // Edits dispatch 'piet:var-edit' CustomEvents — app.js listens and calls the API.
 
-import { trunc, fmtG, fmtObs } from './util.js';
+import { fmtG, fmtObs } from './util.js';
 import { getVarStats } from './varstats.js';
 // N7 (P8.1-W2): panels.js has no app.js import (dispatches CustomEvents
 // instead, see the file-header comment) — but api.js is a leaf module with
@@ -67,10 +67,19 @@ export function initPanels(wrapEl, propsEl, histListEl) {
   _searchEl = document.createElement('input');
   _searchEl.type = 'text';
   _searchEl.className = 'var-search';
-  _searchEl.placeholder = 'filter…';
-  _searchEl.setAttribute('aria-label', 'Filter variables');
+  _searchEl.placeholder = 'search name or label…';
+  _searchEl.setAttribute('aria-label', 'Search variables by name or label');
   _searchEl.addEventListener('input', () => {
     _filterText = _searchEl.value.toLowerCase();
+    _renderRows();
+  });
+  // Escape clears the search (and goes no further: it must not close a panel).
+  _searchEl.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || !_searchEl.value) return;
+    e.preventDefault();
+    e.stopPropagation();
+    _searchEl.value = '';
+    _filterText = '';
     _renderRows();
   });
   searchWrap.appendChild(_searchEl);
@@ -207,6 +216,10 @@ export function updateVariables(varlist) {
   _detailCache.clear();   // N7: varlist changed — a stale fetched detail would mislead
   updateProperties(null);
   _renderRows();
+  // Every change to the dataset passes through here (a command's mutation,
+  // File ▸ Open, this pane's own edits, a do-file's resync): the data grid
+  // and the status bar listen.
+  document.dispatchEvent(new window.CustomEvent('piet:vars-updated'));
 }
 
 export function getVarlist() {
@@ -272,7 +285,8 @@ function _makeRow(v) {
   tdN.className = 'vg-name';
   tdN.dataset.editable = 'rename';
   tdN.textContent = v.name;
-  tdN.title = v.name + ' — click to rename';
+  const tip = _varTooltip(v);
+  tdN.title = tip + '\nClick to rename';
   tdN.addEventListener('click', e => {
     e.stopPropagation();
     if (tdN.classList.contains('vg-cell-editing')) return;
@@ -288,7 +302,7 @@ function _makeRow(v) {
   tdL.className = 'vg-label';
   tdL.dataset.editable = 'label-variable';
   tdL.textContent = v.label ?? '';
-  tdL.title = (v.label ?? '(no label)') + ' — click to edit';
+  tdL.title = tip + '\nClick to edit the label';
   tdL.addEventListener('click', e => {
     e.stopPropagation();
     if (tdL.classList.contains('vg-cell-editing')) return;
@@ -446,6 +460,12 @@ const DTYPE_DISPLAY = {
  *  unglossed) — B21-2. */
 function _dtypeLabel(dtype) {
   return DTYPE_DISPLAY[dtype] ?? dtype ?? 'double';
+}
+
+/** A row's tooltip: the full name and label (the row itself is cut to one
+ *  line) and the type and display format. */
+function _varTooltip(v) {
+  return [v.name, v.label, `${_dtypeLabel(v.dtype)} · ${v.format ?? '%9.0g'}`].filter(Boolean).join('\n');
 }
 
 export function updateProperties(v) {
@@ -650,10 +670,8 @@ export function appendHistory(cmd, success) {
 
   const li   = document.createElement('li');
   li.className = 'hist-row';
-  // A9: full (untruncated) command text, read back by _applyHistoryFilter()
-  // and the inline filter-check below — .hist-cmd's own textContent is
-  // trunc()'d to 30 chars, which would silently mismatch substrings past
-  // the ellipsis.
+  // A9: full command text, read back by _applyHistoryFilter() and the inline
+  // filter-check below.
   li.dataset.cmd = cmd;
 
   const mark = document.createElement('span');
@@ -663,7 +681,9 @@ export function appendHistory(cmd, success) {
 
   const text = document.createElement('span');
   text.className = 'hist-cmd';
-  text.textContent = trunc(cmd, 30);
+  // The whole command: the pane's CSS cuts it to one line with an ellipsis
+  // at whatever width the pane has, and the tooltip shows all of it.
+  text.textContent = cmd;
   text.title = cmd;
 
   // B6 (P8-S7): second verb, hover-revealed (piet.css's .hist-send-btn) —
@@ -701,6 +721,8 @@ export function appendHistory(cmd, success) {
   while (_histListEl.children.length > 50) {
     _histListEl.removeChild(_histListEl.firstChild);
   }
+  // A command finished (typed, a do-file, a grid edit): the status bar listens.
+  document.dispatchEvent(new window.CustomEvent('piet:history-appended', { detail: { cmd, success } }));
 }
 
 export function loadHistory(history) {

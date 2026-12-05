@@ -328,6 +328,38 @@ int runUiSmoke() {
     return piet::BridgeResult::success(R"({"ok":true})");
   });
 
+  // Test-mode only, like smoke.report: a real ⌘-key press through
+  // NSApplication (Shell::sendCommandKeyForTest), which a DOM KeyboardEvent
+  // cannot stand in for — the native menu bar never sees those. macOS only.
+  shell.bindRoute("smoke.key", [&shell](const std::string& body) -> piet::BridgeResult {
+    std::string key;
+    bool shift = false;
+    try {
+      auto j = nlohmann::json::parse(body);
+      key = j.value("key", std::string());
+      shift = j.value("shift", false);
+    } catch (const nlohmann::json::exception&) {
+      // no/invalid body — an empty key, which no menu item has
+    }
+    shell.sendCommandKeyForTest(key, shift);
+#ifdef __APPLE__
+    return piet::BridgeResult::success(R"({"sent":true})");
+#else
+    return piet::BridgeResult::success(R"({"sent":false})");
+#endif
+  });
+
+  // Test-mode only, like smoke.key: a system quit ([NSApp terminate:]), the
+  // path the Dock's Quit and logging out take. macOS only.
+  shell.bindRoute("smoke.terminate", [&shell](const std::string&) -> piet::BridgeResult {
+    shell.sendTerminateForTest();
+#ifdef __APPLE__
+    return piet::BridgeResult::success(R"({"sent":true})");
+#else
+    return piet::BridgeResult::success(R"({"sent":false})");
+#endif
+  });
+
   // Occlusion-verification knob (2026-07-09 transition_sanity hardening): with
   // PIET_UI_SMOKE_OCCLUDE_STEP8=1 the driver WAITS (up to 30s) for the window
   // to actually be occluded (document.hidden, which WebKit ties to

@@ -7,6 +7,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>PIET</title>
   <link rel="stylesheet" href="css/piet.css">
+  <link rel="stylesheet" href="css/shell.css">
+  <link rel="stylesheet" href="css/editor.css">
+  <link rel="stylesheet" href="css/data.css">
   <!-- Persist mode + theme choices across reloads — runs before first paint -->
   <script>
     (function () {
@@ -30,11 +33,16 @@
         const t = localStorage.getItem('piet-theme');
         if (t === 'dark') document.documentElement.dataset.theme = 'dark';
       }
-      // 2.2.0 item D: editor/results font size (display setting). 'medium' is
-      // the default (no attribute → the base --fs-mono tokens); applied here
-      // before first paint so there is zero FOUC, same idiom as mode/theme.
+      // Text size (⌘= / ⌘- / ⌘0, Settings ▸ Display): a percent step, or an
+      // older version's small/medium/large. 100 is the default (no attribute →
+      // the base type tokens); applied here before first paint so there is
+      // zero FOUC, same idiom as mode/theme (settings.js's applyFontSize()).
       const fz = localStorage.getItem('piet-font-size');
-      if (fz === 'small' || fz === 'large') document.documentElement.dataset.fontsize = fz;
+      const zoom = { small: 90, medium: 100, large: 120 }[fz] || Number(fz);
+      if (zoom >= 80 && zoom <= 200 && zoom !== 100) {
+        document.documentElement.dataset.zoom = String(zoom);
+        document.documentElement.style.setProperty('--ui-zoom', String(zoom / 100));
+      }
     })();
   </script>
 </head>
@@ -155,6 +163,10 @@
           <!-- Loads js/sample-do.js into the Do-file Editor without running it
                (editor.js's openSampleDoFile). -->
           <a href="#" data-action="do-sample">Open sample do-file</a>
+          <!-- There is no Help menu in the window: the shortcut list lives here
+               and under About (js/shortcuts-help.js). -->
+          <div class="menu-dropdown-sep" role="separator"></div>
+          <a href="#" data-action="shortcuts-help" title="Keyboard shortcuts (⌘?)">Keyboard shortcuts</a>
           <!-- B3 (P8-S6): Recent files — last ~8 opened data/do files,
                persisted in localStorage (app.js's trackRecentFile/
                renderRecentFiles). Hidden as a whole group until there is at
@@ -362,22 +374,35 @@
              below keep their own click behavior untouched. -->
         <span class="doedit-title" id="doedit-title">Do-file Editor</span>
         <span class="doedit-actions">
-          <!-- Opt-in paste auto-run preference (follow-up to design decision 4).
-               Persisted as localStorage 'piet-paste-autorun' ('1'/'0', absent =
-               OFF); wired by app.js. OFF (default): multi-line paste loads this
-               editor. ON: it runs immediately as a do-string block. -->
-          <label class="doedit-paste-pref" id="paste-autorun-label"
-                 title="When on, pasting multiple lines into the command box runs them at once instead of opening this editor"><input
-                 type="checkbox" id="paste-autorun-toggle"> Run pasted blocks immediately</label>
-          <button id="doedit-clear" class="doedit-btn">Clear</button>
+          <!-- The less-used controls. When the editor is narrow (split view)
+               they fold into the ⋯ menu so ▶ Run always stays visible
+               (css/editor.css; the menu is wired in editor.js). -->
+          <span class="doedit-extra" id="doedit-extra">
+            <!-- Opt-in paste auto-run preference (follow-up to design decision 4).
+                 Persisted as localStorage 'piet-paste-autorun' ('1'/'0', absent =
+                 OFF); wired by app.js. OFF (default): multi-line paste loads this
+                 editor. ON: it runs immediately as a do-string block. -->
+            <label class="doedit-paste-pref" id="paste-autorun-label"
+                   title="When on, pasting multiple lines into the command box runs them at once instead of opening this editor"><input
+                   type="checkbox" id="paste-autorun-toggle"> Run pasted blocks immediately</label>
+            <label class="doedit-paste-pref" title="Show line numbers beside the do-file"><input
+                   type="checkbox" id="doedit-gutter-toggle"> Line numbers</label>
+            <button id="doedit-clear" class="doedit-btn" type="button">Clear</button>
+            <button id="doedit-save" class="doedit-btn" type="button" title="Save the do-file (⌘S)">Save</button>
+            <button id="doedit-run-selection-menu" class="doedit-btn doedit-narrow-only" type="button">▶ Run selection</button>
+          </span>
+          <button id="doedit-more" class="doedit-btn" type="button" aria-haspopup="true" aria-expanded="false"
+                  aria-controls="doedit-extra" title="More">⋯</button>
           <!-- A6 (P8.1-T2): Stata's Execute-selection parity as its own explicit
-               button (⇧⌘D already runs the highlighted range — see doedit-text's
-               keydown handler in app.js — this is the discoverable click path). -->
-          <button id="doedit-run-selection" class="doedit-btn"
+               button (⇧⌘D runs the highlighted range too — this is the
+               discoverable click path). -->
+          <button id="doedit-run-selection" class="doedit-btn" type="button"
                   title="Run the highlighted lines — or the whole buffer if nothing is selected (⇧⌘D)">▶ Run selection</button>
-          <button id="doedit-run" class="doedit-btn doedit-run" title="Run the whole buffer (⌘↩)">▶ Run</button>
+          <button id="doedit-run" class="doedit-btn doedit-run" type="button" title="Run the whole buffer (⌘↩)">▶ Run</button>
         </span>
       </div>
+      <!-- One tab per open do-file (editor.js draws them). -->
+      <div id="doedit-tabs" class="doedit-tabs" role="tablist" aria-label="Open do-files"></div>
       <!-- B11+B12: ⌘F find bar, do-file editor surface — FIND + REPLACE
            (B12 "선택한 것 다같이 바꾸기"). Hidden by default; summoned by
            find.js's openFind() on Cmd/Ctrl+F while this overlay is open. See
@@ -395,8 +420,10 @@
         <button type="button" class="find-btn find-go" id="find-replace-all-doedit">Replace all</button>
         <button type="button" class="find-btn find-close" id="find-close-doedit" title="Close (Esc)">&times;</button>
       </div>
+      <!-- editor.js wraps this in #doedit-code with the syntax-colour layer;
+           gutter.js puts the line numbers beside it. -->
       <textarea id="doedit-text" class="doedit-text" spellcheck="false" autocomplete="off"
-                autocapitalize="off" autocorrect="off"
+                autocapitalize="off" autocorrect="off" wrap="off" data-shortcut-scope="editor"
                 placeholder="* Write Stata commands here, then ▶ Run (Cmd/Ctrl+Enter).&#10;summarize fatal&#10;gen fatal_rate = fatal/pop*10000&#10;regress fatal_rate beertax unemp, robust"></textarea>
     </div>
 
@@ -450,6 +477,7 @@
       </div>
       <div id="about-body" class="about-body">
         <p id="about-version" class="about-version"></p>
+        <p class="about-shortcuts"><a href="#" data-action="shortcuts-help">Keyboard shortcuts</a></p>
         <p class="about-disclaimer">PIET is not affiliated with, endorsed by, or sponsored by
           StataCorp LLC. 'Stata' is a registered trademark of StataCorp LLC. PIET is an
           independently developed educational tool that implements compatible command syntax
@@ -550,22 +578,32 @@
              the moment of a save click. -->
         <div class="settings-row">
           <label for="set-export-dir">Export folder</label>
-          <input type="text" id="set-export-dir" class="settings-input" spellcheck="false"
-                 autocomplete="off" placeholder="(empty = ask every time)">
+          <!-- Choose… (settings.js): the native folder chooser; shown in the app only. -->
+          <span class="settings-path-wrap">
+            <input type="text" id="set-export-dir" class="settings-input" spellcheck="false"
+                   autocomplete="off" placeholder="(empty = ask every time)">
+            <button type="button" class="doedit-btn" data-pick-folder="set-export-dir" hidden>Choose&hellip;</button>
+          </span>
           <span class="settings-hint">Where PNG graph exports and Save Results write to. Empty = ask every time (a native Save panel).</span>
         </div>
 
         <div class="settings-row">
           <label for="set-workdir">Default working directory</label>
-          <input type="text" id="set-workdir" class="settings-input" spellcheck="false"
-                 autocomplete="off" placeholder="(default: ~/Documents)">
+          <span class="settings-path-wrap">
+            <input type="text" id="set-workdir" class="settings-input" spellcheck="false"
+                   autocomplete="off" placeholder="(default: ~/Documents)">
+            <button type="button" class="doedit-btn" data-pick-folder="set-workdir" hidden>Choose&hellip;</button>
+          </span>
           <span class="settings-hint">Where relative <code>use</code>/<code>save</code> paths resolve. <em>Restart to apply.</em></span>
         </div>
 
         <div class="settings-row">
           <label for="set-scratch-path">Scratch directory</label>
-          <input type="text" id="set-scratch-path" class="settings-input" spellcheck="false"
-                 autocomplete="off" placeholder="(default: $PIET_WORKDIR or /tmp)">
+          <span class="settings-path-wrap">
+            <input type="text" id="set-scratch-path" class="settings-input" spellcheck="false"
+                   autocomplete="off" placeholder="(default: $PIET_WORKDIR or /tmp)">
+            <button type="button" class="doedit-btn" data-pick-folder="set-scratch-path" hidden>Choose&hellip;</button>
+          </span>
           <span class="settings-hint">Where per-command scratch datasets are written. <em>Restart to apply.</em></span>
         </div>
       </section>
@@ -576,13 +614,20 @@
         <p class="settings-applies">Applies immediately.</p>
 
         <div class="settings-row">
-          <label for="set-fontsize">Editor &amp; results font size</label>
+          <label for="set-fontsize">Text size</label>
+          <!-- Steps of settings.js's ZOOM_STEPS; ⌘= / ⌘- / ⌘0 move the same setting. -->
           <select id="set-fontsize" class="settings-input settings-select">
-            <option value="small">Small</option>
-            <option value="medium">Medium (default)</option>
-            <option value="large">Large</option>
+            <option value="80">80%</option>
+            <option value="90">90%</option>
+            <option value="100">100% (default)</option>
+            <option value="110">110%</option>
+            <option value="120">120%</option>
+            <option value="135">135%</option>
+            <option value="150">150%</option>
+            <option value="175">175%</option>
+            <option value="200">200%</option>
           </select>
-          <span class="settings-hint">Scales the monospace console, do-file editor, and data browser text.</span>
+          <span class="settings-hint">Scales the text of the whole window: Results, the do-file editor, the data grid and the panels. Larger Text, Smaller Text and Actual Size (&#x2318;=, &#x2318;&minus;, &#x2318;0; Ctrl on Windows and Linux) change it too.</span>
         </div>
 
         <!-- Style and Theme mirror the toolbar's #mode-toggle / #theme-toggle:
@@ -645,6 +690,15 @@
             <input type="checkbox" id="set-auto-summarize">
           </span>
           <span class="settings-hint">Runs <code>summarize</code> automatically after a dataset loads, so the variable card's quick-stats are ready without typing it yourself. Off by default — keeps the log free of commands you didn't ask for.</span>
+        </div>
+
+        <!-- Handled by js/data-guard.js (its own localStorage key). -->
+        <div class="settings-row">
+          <label for="set-reopen-data">Reopen the last data file at startup</label>
+          <span class="settings-checkbox-wrap">
+            <input type="checkbox" id="set-reopen-data">
+          </span>
+          <span class="settings-hint">When PIET starts, opens the data file you opened last (the first data file under File &rsaquo; Recent). Off by default.</span>
         </div>
 
         <h4 class="settings-sub">Saved when you press Apply</h4>
@@ -820,6 +874,12 @@
 
     <span id="status-file">(no data)</span>
     <span id="status-dims"></span>
+    <!-- Session facts from the session.state route (js/status-bar.js); each
+         stays hidden until the app reports it. -->
+    <span id="status-changed" hidden title="The data in memory have changed since they were last saved">changed</span>
+    <span id="status-sort" hidden></span>
+    <span id="status-xtset" hidden></span>
+    <button type="button" id="status-cwd" hidden></button>
 
     <!-- B2 (P8-S6): transient status-bar flash (W10: no modal) — app.js's
          flashStatus() shows a one-line confirmation (e.g. "Saved

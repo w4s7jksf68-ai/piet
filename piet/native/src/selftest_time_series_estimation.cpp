@@ -136,6 +136,79 @@ void testD4BS078Prais() {
 }
 
 
+namespace {
+
+void testEgranger() {
+  std::printf("[selftest] --- egranger cointegration and ECM ---\n");
+  namespace fs = std::filesystem;
+  const auto dir = fs::temp_directory_path() / "piet_native_selftest_egranger";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir, ec);
+  piet::SessionState session(dir.u8string());
+  auto assertInPiet = [&](const std::string& expression, const std::string& message) {
+    (void)piet::dispatch("capture assert " + expression, session);
+    check(session.eval.locals.get("_rc", "") == "0", message);
+  };
+
+  for (const char* command : {"set obs 40", "gen i = _n", "gen t = 2*i",
+                              "gen double x = 10 + i/5 + sin(i*.41)",
+                              "gen double z = cos(i*.23) + i/9",
+                              "gen double y = 1 + 1.6*x + .3*z + .04*i + .001*i*i + cos(i*.68)",
+                              "drop if i == 22", "tsset t, delta(2)", "quietly summarize i"}) {
+    (void)piet::dispatch(command, session);
+  }
+
+  // Independent NumPy least squares, calendar-indexed lags, and the published
+  // MacKinnon response surface. The lagged test cannot cross either gap.
+  const auto test = piet::dispatch("egranger y x z if i != 15 in 4/34, l(2) qtrend reg", session);
+  check(firstBlockOfTypeD1(test, "error") == nullptr, "egranger accepts abbreviated options and if/in");
+  assertInPiet("e(N1) == 30 & e(N2) == 21 & e(NS) == 3 & e(lags) == 2 & r(N) == 39",
+               "egranger reports both sample sizes and preserves prior r()");
+  assertInPiet("abs(e(Zt) - (-1.46838450046862)) < 1e-8 & abs(e(cv5) - (-5.03040797039649)) < 1e-9",
+               "egranger quadratic-trend AEG statistic and finite-sample critical value");
+  assertInPiet("missing(_egresid) == (i < 4 | i > 35 | i == 15)",
+               "egranger saves residuals on the levels-regression sample");
+  assertInPiet("e(sample) == (inrange(i, 7, 14) | inrange(i, 19, 21) | inrange(i, 26, 35))",
+               "egranger e(sample) excludes lags spanning missing dates or residuals");
+
+  const auto ecm = piet::dispatch("egranger y x z if i <= 33, ecm lags(1)", session);
+  check(firstBlockOfTypeD1(ecm, "estimation") != nullptr, "egranger ECM returns a regression table");
+  assertInPiet("e(N) == 29 & abs(_b[D.x] - 2.0538614524549805) < 1e-8 & "
+               "abs(_b[L._egresid] - (-.43474786050731246)) < 1e-8",
+               "egranger ECM includes contemporaneous differences and the lagged residual");
+  assertInPiet("e(sample) == (inrange(i, 3, 21) | inrange(i, 25, 34))",
+               "egranger ECM may use the date following the first-step sample");
+  const auto predicted = piet::dispatch("predict double ecfit if e(sample), xb", session);
+  check(firstBlockOfTypeD1(predicted, "error") == nullptr, "predict works after egranger ECM");
+  assertInPiet("missing(ecfit) == !e(sample)", "egranger ECM predicts on all selected observations");
+
+  (void)piet::dispatch("gen double xdup = cond(i <= 31, x, z)", session);
+  (void)piet::dispatch("regress y x", session);
+  (void)piet::dispatch("matrix before_eg = r(table)", session);
+  const auto quiet = piet::dispatch("quietly egranger y x xdup if i <= 31", session);
+  check(firstBlockOfTypeD1(quiet, "error") == nullptr, "egranger allows sample-only collinearity");
+  assertInPiet("e(N1) == 30 & el(r(table), 1, 1) == el(before_eg, 1, 1)",
+               "quietly egranger preserves the previous regression's r(table)");
+  (void)piet::dispatch("sktest y", session);
+  (void)piet::dispatch("matrix before_eg = r(table)", session);
+  (void)piet::dispatch("quietly egranger y x", session);
+  assertInPiet("el(r(table), 1, 1) == el(before_eg, 1, 1)",
+               "quietly egranger also preserves a diagnostic command's r(table)");
+
+  (void)piet::dispatch("gen double exact_y = 2*x + cond(i <= 31, 0, cos(i*.31))", session);
+  const auto exact = piet::dispatch("egranger exact_y x if i <= 31, ecm", session);
+  check(firstBlockOfTypeD1(exact, "error") == nullptr, "ECM allows an exact first fit in the selected sample");
+  assertInPiet("e(N) == 29 & abs(_egresid) < 1e-12 if i <= 31", "ECM accepts zero first-step residuals");
+  (void)piet::dispatch("gen double near_y = exact_y + 1e-7*sin(i)", session);
+  (void)piet::dispatch("egranger near_y x if i <= 31, ecm", session);
+  assertInPiet("abs(_egresid) > 1e-9 if i == 12", "ECM retains residuals from a near-exact first fit");
+
+  fs::remove_all(dir, ec);
+}
+
+}  // namespace
+
 void testD4BS079DfullerPperron() {
   std::printf("[selftest] --- D4c-d/BS-079 dfuller/pperron (unit-root tests) ---\n");
   namespace fs = std::filesystem;
@@ -203,6 +276,7 @@ void testD4BS079DfullerPperron() {
   }
 
   fs::remove_all(workdir, ec);
+  testEgranger();
 }
 
 

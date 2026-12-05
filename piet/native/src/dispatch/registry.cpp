@@ -995,6 +995,8 @@ const std::vector<CommandSpec>& commandRegistry() {
        "runNewey (forwards parsed; lag() required)"},
       {"prais", {}, Family::Estimation, true, true, WeightPolicy::None, false, {},
        "runPrais (forwards parsed)"},
+      {"egranger", {}, Family::Estimation, true, true, WeightPolicy::None, false, {},
+       "runEgranger (Engle-Granger test or two-step ECM)", true, {"egranger"}},
       {"dfuller", {}, Family::Estimation, true, true, WeightPolicy::None, false, {},
        "runDfullerPperron (forwards parsed)", true},  // by: r(190), bank d891845c486da05f
       {"pperron", {}, Family::Estimation, true, true, WeightPolicy::None, false, {},
@@ -2192,6 +2194,7 @@ constexpr StataQualifiers kStataQualifiers[] = {
     {"describe", false, false, ""},  // describe.ado `syntax [anything] [using] [, ...]`; StataBE if/in/aw r(101)
     {"destring", false, false, ""},  // destring.ado `syntax [varlist], ...`; StataBE if/in r(101)
     {"dfuller", true, true, ""},  // StataBE weights r(101) "weights not allowed"
+    {"egranger", true, true, ""},  // egranger 1.0.6: varlist(ts) [if] [in]
     {"did_imputation", true, true, "aweight"},  // StataBE fw/iw/pw r(101), aw rc 0
     {"drawnorm", false, false, ""},  // drawnorm.ado `syntax newvarlist [, ...]`; StataBE if r(101)
     {"drdid", true, true, "iweight"},  // drdid.ado `[iw]`; StataBE aw/fw/pw r(101)
@@ -2379,6 +2382,7 @@ constexpr StataLead kStataLead[] = {
     {"estadd", "subcommand required", 100, "subcommand required", 100, false, false, false},
     {"estpost", nullptr, 0, nullptr, 0, true, false, false},
     {"eventstudyinteract", "varlist required", 100, "varlist required", 100, false, false, false},
+    {"egranger", "varlist required", 100, "varlist required", 100, false, false, false},
     {"expand", "=exp required", 100, "=exp required", 100, false, false, false},
     {"expandcl", "=exp required", 100, "=exp required", 100, false, false, false},
     {"fillin", "varlist required", 100, "varlist required", 100, false, true, false},
@@ -2610,6 +2614,7 @@ const std::vector<CommunityName>& communityNameTable() {
       {"binscatter", "Michael Stepner", ""},
       {"did_imputation", "Kirill Borusyak", ""},
       {"eventstudyinteract", "Liyang Sun", ""},
+      {"egranger", "Mark E. Schaffer", ""},
       {"sdid", "Damian Clarke, Daniel Pailanir", ""},
       {"winsor2", "Yujun Lian", ""},
       {"winsor", "Nicholas J. Cox", ""},

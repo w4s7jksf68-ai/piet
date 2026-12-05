@@ -1386,14 +1386,15 @@ void testBS096QualifierPolicyTable() {
         "renvarlab", "renvars", "splitvallabels", "labmask",
         // m15 S12c: fasterxtile is not byable, so by: is Stata's r(190), as for
         // gquantiles, the command it wraps.
-        "fasterxtile"};
+        "fasterxtile",
+        // SSC egranger 1.0.6 does not declare byable.
+        "egranger"};
     std::set<std::string> got;
     for (const auto& spec : piet::registry::commandRegistry()) {
       if (spec.byIllegalInStata) got.insert(spec.canonical);
     }
     check(got == expected,
-          "A3: registry byIllegalInStata is set on exactly the measured r(190) stems "
-          "(audit G3's 4, lookfor from T7, the stage-4 bank stems), nothing more/less");
+          "A3: registry byIllegalInStata matches the measured and source-defined r(190) stems");
   }
 
   // --- weight policy: LEGAL cells pass through unchanged ----------------

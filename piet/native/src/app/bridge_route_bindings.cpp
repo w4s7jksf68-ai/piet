@@ -286,22 +286,12 @@ void bindAllRoutes(piet::Shell& shell, AppState& app) {
   // implement (dead no-op). Runs the panel on the UI thread (synchronous
   // route), then the frontend calls the existing `open`/`do` route with the
   // returned path.
+  // {"dir":true} picks a folder instead (Settings ▸ Paths' Choose… buttons).
+  // The request/reply wire is routes::parseDialogOpen/dialogOpenReply.
   shell.bindRoute("dialog.open", [&shell](const std::string& body) -> piet::BridgeResult {
-    std::string exts;
-    try {
-      auto j = nlohmann::json::parse(body);
-      if (j.is_object() && j.contains("exts") && j["exts"].is_string())
-        exts = j["exts"].get<std::string>();
-    } catch (const nlohmann::json::exception&) {
-      // no/invalid body — treat as "no extension filter"
-    }
-    std::string path = shell.openFileDialog(exts);
-    nlohmann::ordered_json out;
-    if (path.empty())
-      out["cancelled"] = true;
-    else
-      out["path"] = path;
-    return piet::BridgeResult::success(out.dump());
+    const piet::routes::DialogOpenRequest req = piet::routes::parseDialogOpen(body);
+    const std::string path = req.dir ? shell.openFolderDialog() : shell.openFileDialog(req.exts);
+    return piet::BridgeResult::success(piet::routes::dialogOpenReply(path));
   });
   // file.read (WS-F1 scope addendum, native-paths stabilization wave):
   // read-only .do source fetch backing the frontend's editor-first Run.do
@@ -457,6 +447,33 @@ void bindAllRoutes(piet::Shell& shell, AppState& app) {
       return piet::BridgeResult::failure(err.dump());
     }
     shell.setTitle(text);
+    return piet::BridgeResult::success(R"({"ok":true})");
+  });
+
+  // session.state: the status bar's session facts (routes::sessionState).
+  shell.bindRoute("session.state", [&app](const std::string& body) {
+    return piet::routes::sessionState(app.session, body);
+  });
+
+  // app.menu: the page sends its menus (js/menu-actions.js) and the native
+  // menu bar is rebuilt from them. {installed:false} where there is none.
+  shell.bindRoute("app.menu", [&shell](const std::string& body) -> piet::BridgeResult {
+    const bool installed = shell.setMenuBar(piet::routes::parseMenuBar(body));
+    return piet::BridgeResult::success(installed ? R"({"installed":true})"
+                                                 : R"({"installed":false})");
+  });
+
+  // app.quit: the page's answer to Shell::requestQuit. {quit:true} (or no
+  // body) quits now; {quit:false} means the page is asking the user.
+  shell.bindRoute("app.quit", [&shell](const std::string& body) -> piet::BridgeResult {
+    bool quit = true;
+    try {
+      auto j = nlohmann::json::parse(body);
+      if (j.is_object() && j.contains("quit") && j["quit"].is_boolean()) quit = j["quit"].get<bool>();
+    } catch (const nlohmann::json::exception&) {
+      // no/invalid body — quit
+    }
+    shell.answerQuit(quit);
     return piet::BridgeResult::success(R"({"ok":true})");
   });
 

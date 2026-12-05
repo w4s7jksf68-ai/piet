@@ -106,8 +106,9 @@ void testExtcompatGate() {
     // wrapper of gquantiles' xtile form).
     // 80 -> 81: m15 S12e adds `ustrdist` (part of the strdist package,
     // same authors); both lanes counted 79 -> 80 and the counts met at the S12 merge.
-    check(fromTable.size() == 81,
-          "extcompat: communityNameTable() carries exactly the 81 documented names, got " +
+    // 81 -> 82: `egranger` is attributed to Mark E. Schaffer in the SSC record.
+    check(fromTable.size() == 82,
+          "extcompat: communityNameTable() carries exactly the 82 documented names, got " +
               std::to_string(fromTable.size()));
     check(fromTable == fromRows,
           "extcompat: CommandSpec::communityNames tagging == communityNameTable() (no drift)");

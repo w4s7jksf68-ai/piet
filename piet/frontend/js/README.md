@@ -9,7 +9,11 @@ cache-busting queries by the DOM runner, so their state must stay in those files
 
 | Feature | Owner |
 |---|---|
-| Do-file contents, selection, editing and dirty state; File ▾ > Open sample do-file | `editor.js` |
+| Do-file tabs, unsaved state, Save / Save As, the editor's actions; File ▾ > Open sample do-file | `editor.js` |
+| Stata syntax colouring (the layer behind the textarea) | `editor-highlight.js` |
+| Comment toggle, indent, outdent, undoable text replacement | `editor-lines.js` |
+| The open tabs kept for the next launch | `editor-session.js` |
+| Native window title (dataset name + unsaved do-file mark) | `window-title.js` |
 | The bundled sample do-file's text | `sample-do.js` |
 | Single-line input and command history navigation | `command-input.js` |
 | Command/do execution, busy state, dataset mutation and file routing | `execution.js` |
@@ -21,6 +25,8 @@ cache-busting queries by the DOM runner, so their state must stay in those files
 | Gallery navigation and viewing | `graphics-gallery.js` |
 | File exports, clearing results and image conversion | `file-export.js` |
 | Top-level keyboard/menu navigation | `app-navigation.js` |
+| Named actions, the shortcut table, unsaved-work checks (menus, keys and the native menu bar call these) | `actions.js` |
+| The native menu bar's menus, the actions only it adds (view tabs, Data commands, About), Quit with unsaved work | `menu-actions.js` |
 | Result-block summaries and command text helpers | `result-blocks.js`, `input-text.js` |
 | Results console: append, scrollback cap, fold (incl. the Fold all button), copy bar, per-block DOM | `console.js` |
 | Scrollback/gallery byte and block budgets | `console-budget.js` |

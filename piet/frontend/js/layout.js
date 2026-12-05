@@ -4,8 +4,15 @@
 export const SPLIT_KEY = 'piet-split';
 export const DOCKABLE = ['doedit-overlay', 'graphics-overlay'];
 
-export function createLayoutController({ getGrid, isBusy, markUiStateDirty, closeDoEditor, closeGraphics, closeAbout, closeSettings, openGraphics }) {
+export function createLayoutController({ getGrid, isBusy, markUiStateDirty, closeDoEditor, closeGraphics, closeAbout, closeSettings, openGraphics, openDoEditor }) {
   let splitOn = false;
+  // A panel that covers the main area (Data Browser, About, Settings) closes
+  // the Do-file Editor / Graphics views under it; their ids are kept here and
+  // the views come back when the panel closes, unless a view tab was chosen
+  // in the meantime. _sweeping is set while closeAllOverlays() closes things,
+  // so the closes it makes on the way do not count as "the panel closed".
+  let _coveredViews = null;
+  let _sweeping = false;
   let splitRatio = 50;
   const SPLIT_RATIO_MIN = 20, SPLIT_RATIO_MAX = 80;
   let splitW1 = 1, splitW2 = 1;
@@ -352,8 +359,9 @@ export function createLayoutController({ getGrid, isBusy, markUiStateDirty, clos
       // panels (Settings/About) even in split mode — this branch used to bypass
       // closeAllOverlays entirely, leaving Settings stranded on top (the
       // Results tab's own handler already does this sweep; mirror it here).
-      for (const o of OVERLAYS) { if (!DOCKABLE.includes(o.id)) o.close(); }
+      // Read before the panels close: closing one may dock its covered views again.
       const docked = document.getElementById(overlayId)?.classList.contains('docked');
+      for (const o of OVERLAYS) { if (!DOCKABLE.includes(o.id)) o.close(); }
       if (docked) closeFn(); else openFn();
       return;
     }
@@ -365,13 +373,35 @@ export function createLayoutController({ getGrid, isBusy, markUiStateDirty, clos
   }
 
   function closeAllOverlays(exceptId) {
-    for (const o of OVERLAYS) {
-      if (o.id !== exceptId) o.close();
+    // Opening a covering panel remembers the views it covers (a second one
+    // opened over the first keeps the first's list); anything else forgets.
+    const covering = !!exceptId && !DOCKABLE.includes(exceptId);
+    _coveredViews = covering ? (_coveredViews ?? DOCKABLE.filter(id => _isOverlayOpen(id))) : null;
+    _sweeping = true;
+    try {
+      for (const o of OVERLAYS) {
+        if (o.id !== exceptId) o.close();
+      }
+      syncViewTabs();   // UX-047: reconcile the view tabs after the sweep
+    } finally {
+      _sweeping = false;
     }
-    syncViewTabs();   // UX-047: reconcile the view tabs after the sweep
+  }
+
+  /** The covering panel closed: open again the views it covered. */
+  function _restoreCoveredViews() {
+    const ids = _coveredViews;
+    _coveredViews = null;
+    for (const id of ids) {
+      if (id === 'doedit-overlay') openDoEditor();
+      else if (id === 'graphics-overlay') openGraphics();
+    }
   }
 
   function syncViewTabs() {
+    if (_coveredViews && !_sweeping && !OVERLAYS.some(o => o.isOpen() && !DOCKABLE.includes(o.id))) {
+      _restoreCoveredViews();   // reopening calls back in here
+    }
     const anyOpen     = OVERLAYS.some(o => o.isOpen());
     const doeditOpen   = _isOverlayOpen('doedit-overlay');
     const graphicsOpen = _isOverlayOpen('graphics-overlay');

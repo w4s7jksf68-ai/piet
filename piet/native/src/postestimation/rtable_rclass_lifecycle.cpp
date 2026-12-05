@@ -188,8 +188,8 @@ bool ownsRTable(const eval::EvalSession& ev) {
 // table to the new identity and keep it. False = the table must go.
 bool rebindIfSameModel(SessionState& session, std::uintptr_t eIdNow) {
   auto& ev = session.eval;
+  if (eIdNow != 0 && ev.rTableEid == eIdNow && ev.findClassMatrix('r', "table")) return true;
   if (!ownsRTable(ev)) return false;
-  if (ev.rTableEid == eIdNow) return true;
   if (ev.rTableModel.empty() || ev.rTableModel != modelPrint(session)) return false;
   ev.rTableEid = eIdNow;
   return true;
@@ -1131,6 +1131,21 @@ RAfter afterCommand(SessionState& session, const ojson& result, const std::strin
                     std::uintptr_t eIdAtEntry, bool leaf, const eval::RStoreMark& markAtEntry) {
   const std::uintptr_t eIdNow = liveEstimationIdentity(session);
   const bool eChanged = eIdNow != eIdAtEntry;
+  // egranger 1.0.6 holds and restores the caller's r(), even when it displays
+  // both fits. The last regression stays live, with e(cmdline) deliberately empty.
+  if (leaf && commandWord(rawCmd) == "egranger") {
+    if (eChanged && session.lastModel().has_value()) {
+      annotateEbStripe(session);
+      postDefaultEMacros(session);
+      // The enclosing prefix sees a changed e() too. Carry the original
+      // table through it without changing any of the table's values.
+      if (session.eval.findClassMatrix('r', "table")) {
+        session.eval.rTableEid = eIdNow;
+        if (ownsRTable(session.eval)) session.eval.rTableModel = modelPrint(session);
+      }
+    }
+    return RAfter::kNone;
+  }
   // The replicating prefixes (dispatcher.cpp's reResamplePrefix) run their inner
   // command once per replicate through dispatch(), so the LAST replicate's leaf
   // posted a table. Stata's table there is the resampling table, which PIET does

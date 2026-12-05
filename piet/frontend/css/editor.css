@@ -1,0 +1,191 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 M.K. Kim
+   Do-file editor: file tabs, Stata syntax colours, and the bar's ⋯ menu for
+   a narrow editor (split view). Loaded after piet.css; uses its tokens. */
+
+/* ─── Syntax colours, per look ─────────────────────────────────────────── */
+:root {                                    /* Boring light: Stata-like */
+  --hl-kw:  #1a4fb5;
+  --hl-com: #2e7d32;
+  --hl-str: #a31515;
+  --hl-mac: #00727c;
+  --hl-num: #7a4a00;
+  --hl-selection: rgba(24, 80, 168, 0.22);
+}
+[data-mode="destijl"]:not([data-theme="dark"]) {
+  --hl-kw:  var(--mondrian-blue);
+  --hl-com: #666666;
+  --hl-str: var(--mondrian-red);
+  --hl-mac: #7a5c00;
+  --hl-num: var(--neutral-ink);
+}
+[data-theme="dark"] {                      /* Boring dark */
+  --hl-kw:  #6aa8e0;
+  --hl-com: #7fae7f;
+  --hl-str: #e8907a;
+  --hl-mac: #4fc1c9;
+  --hl-num: #d9b26a;
+  --hl-selection: rgba(91, 155, 213, 0.30);
+}
+[data-theme="dark"][data-mode="destijl"] { /* phosphor */
+  --hl-kw:  #4DFF88;
+  --hl-com: #7FA884;
+  --hl-str: #FFC145;
+  --hl-mac: #8FE3F0;
+  --hl-num: #C2E3C4;
+  --hl-selection: rgba(77, 255, 136, 0.22);
+}
+
+/* ─── Text with the colour layer behind it ─────────────────────────────── */
+/* The textarea keeps the caret, selection, IME and undo; its own text is
+   transparent and the <pre> behind draws the same characters in colour, with
+   identical font metrics and padding, moved with the textarea's scroll. */
+#doedit-code {
+  position: relative;
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  background: var(--neutral-surface);
+}
+#doedit-code .doedit-text {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  color: transparent;
+  caret-color: var(--neutral-text);
+  white-space: pre;
+  overflow: auto;
+}
+#doedit-code .doedit-text::placeholder { color: var(--neutral-text-lighter); }
+#doedit-code .doedit-text::selection { background: var(--hl-selection); color: transparent; }
+#doedit-hl {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  overflow: hidden;
+  pointer-events: none;
+  box-sizing: border-box;
+  padding: var(--s-sm) var(--s-md);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  line-height: var(--lh);
+  tab-size: 4;
+  white-space: pre;
+  color: var(--neutral-text);
+}
+#doedit-hl > code { display: block; font: inherit; will-change: transform; }
+#doedit-hl .hl-kw  { color: var(--hl-kw); font-weight: 600; }
+#doedit-hl .hl-com { color: var(--hl-com); font-style: italic; }
+#doedit-hl .hl-str { color: var(--hl-str); }
+#doedit-hl .hl-mac { color: var(--hl-mac); }
+#doedit-hl .hl-num { color: var(--hl-num); }
+#doedit-gutter[hidden] { display: none; }
+
+/* ─── File tabs ────────────────────────────────────────────────────────── */
+.doedit-tabs {
+  display: flex;
+  align-items: stretch;
+  flex-shrink: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  background: var(--neutral-paper);
+  border-bottom: 1px solid var(--neutral-divider);
+  font-family: var(--font-ui);
+  font-size: var(--fs-ui-sm);
+}
+.doedit-tabs::-webkit-scrollbar { display: none; }
+.doedit-tab {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 200px;
+  padding: 3px 4px 3px 10px;
+  border-right: 1px solid var(--neutral-divider);
+  color: var(--neutral-text-muted);
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+.doedit-tab:hover { color: var(--neutral-text); }
+.doedit-tab.active {
+  background: var(--neutral-surface);
+  color: var(--neutral-text);
+  box-shadow: inset 0 -2px 0 var(--primary-blue);
+}
+.doedit-tab-name { overflow: hidden; text-overflow: ellipsis; }
+.doedit-tab-dirty { color: var(--primary-blue); font-size: 9px; }
+.doedit-tab-close,
+.doedit-tab-new {
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+}
+.doedit-tab-close { padding: 1px 4px; font-size: 13px; opacity: 0.55; }
+.doedit-tab-close:hover { opacity: 1; background: var(--row-hover); }
+.doedit-tab-new { padding: 0 10px; font-size: 14px; color: var(--neutral-text-muted); }
+.doedit-tab-new:hover { color: var(--neutral-text); }
+
+/* De Stijl light: square, black rules, a solid blue cap on the active tab. */
+[data-mode="destijl"]:not([data-theme="dark"]) .doedit-tabs { border-bottom: 2px solid var(--rule-color); }
+[data-mode="destijl"]:not([data-theme="dark"]) .doedit-tab { border-right: 2px solid var(--rule-color); }
+[data-mode="destijl"]:not([data-theme="dark"]) .doedit-tab.active {
+  color: var(--neutral-ink);
+  font-weight: 700;
+  box-shadow: inset 0 -4px 0 var(--mondrian-blue);
+}
+[data-mode="destijl"]:not([data-theme="dark"]) .doedit-tab-dirty { color: var(--mondrian-red); }
+[data-theme="dark"][data-mode="destijl"] .doedit-tab.active { box-shadow: inset 0 -2px 0 var(--accent-green); }
+
+/* ─── The bar: ▶ Run always visible ────────────────────────────────────── */
+#doedit-overlay { container: doedit / inline-size; }
+#doedit-overlay .doedit-bar { position: relative; min-width: 0; }
+#doedit-overlay .doedit-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#doedit-overlay .doedit-actions { flex-shrink: 0; align-items: center; }
+#doedit-overlay .doedit-btn { white-space: nowrap; }
+.doedit-extra { display: contents; }
+#doedit-more,
+.doedit-extra .doedit-narrow-only { display: none; }
+
+/* Narrow: the extra controls fold into the ⋯ menu. */
+@container doedit (max-width: 620px) {
+  #doedit-more { display: inline-block; }
+  .doedit-extra {
+    display: none;
+    position: absolute;
+    top: 100%;
+    right: var(--s-sm);
+    z-index: 5;
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--s-xs);
+    min-width: 190px;
+    padding: var(--s-sm);
+    background: var(--neutral-paper);
+    border: 1px solid var(--neutral-border);
+    border-radius: var(--radius-sm);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+  }
+  .doedit-extra.open { display: flex; }
+  .doedit-extra .doedit-btn { text-align: left; }
+}
+/* Very narrow: Run selection moves into the menu too. */
+@container doedit (max-width: 300px) {
+  #doedit-run-selection { display: none; }
+  .doedit-extra .doedit-narrow-only { display: block; }
+}
+[data-mode="destijl"]:not([data-theme="dark"]) .doedit-extra.open {
+  border: var(--rule) solid var(--rule-color);
+  box-shadow: none;
+}

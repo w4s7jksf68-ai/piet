@@ -42,6 +42,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace piet {
 
@@ -161,6 +162,44 @@ class Shell {
   // bind() route handler (runModal spins a nested modal loop). Backs the
   // `file.save` route's no-`path` (interactive "Export…") branch.
   std::string saveFileDialog(const std::string& suggestedName, const std::string& ext);
+
+  // Native folder chooser, same UI-thread contract as openFileDialog. Returns
+  // the chosen folder's absolute path, or "" if cancelled.
+  std::string openFolderDialog();
+
+  // The menu bar the page describes (the `app.menu` route): each item runs
+  // `window.pietRunAction(action)` in the page. `key` is the key equivalent
+  // with Command implied ("" = none); `shift`/`alt` add those modifiers. The
+  // app menu (About, Settings, Quit) and the stock Edit items are added here;
+  // a page menu titled "Edit" is appended to the stock items. Returns false
+  // where there is no native menu bar (Windows, Linux).
+  struct MenuItem {
+    std::string action, label, key;
+    bool shift = false, alt = false;
+    bool separator = false;
+  };
+  struct Menu {
+    std::string title;
+    std::vector<MenuItem> items;
+  };
+  bool setMenuBar(const std::vector<Menu>& menus);
+
+  // Quit with unsaved work. requestQuit() (menu Quit, ⌘Q, the window's close
+  // button, and on macOS a system quit: Dock > Quit, logging out) asks the page — `window.pietQuitRequested()` — and quits anyway if
+  // the page has not answered within a few seconds. The page answers through
+  // the `app.quit` route: answerQuit(true) quits, answerQuit(false) says it is
+  // asking the user and stops the timeout. UI thread only.
+  void requestQuit();
+  void answerQuit(bool quit);
+
+  // --ui-smoke only: deliver a ⌘-key press (with ⇧ when `shift`) to the
+  // window through NSApplication, the path a real key press takes, after the
+  // current route returns. macOS only; a no-op elsewhere.
+  void sendCommandKeyForTest(const std::string& key, bool shift);
+
+  // --ui-smoke only: ask NSApplication to terminate, as the Dock's Quit or a
+  // logout does, after the current route returns. macOS only; a no-op elsewhere.
+  void sendTerminateForTest();
 
   // Enter the native run loop. Blocks until the window is closed or
   // terminate() is called. MUST be called from the main thread.

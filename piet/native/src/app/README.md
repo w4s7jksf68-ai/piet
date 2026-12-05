@@ -12,12 +12,12 @@ with `main.cpp` (which flag runs which function), then the single file below.
 | Window does not open, wrong frontend page, blank window, `--demo` page | `frontend_window.cpp` |
 | A bridge route name is unknown or wired to the wrong handler | `bridge_route_bindings.cpp` |
 | `do` / `do_string` worker thread, streamed blocks, progress ticks, window-close join | `bridge_route_bindings.cpp`, `app_entry_internal.h` (`AppState`) |
-| `command`, `open`, `varlist`, `browse`, `cell`, `summarize`, `var_detail`, `file.save` payload, `legal.notices` | `routes.cpp` |
+| `command`, `open`, `varlist`, `browse`, `cell`, `summarize`, `var_detail`, `file.save` payload, `legal.notices`, `session.state`, `dialog.open` and `app.menu` payloads | `routes.cpp` |
 | `settings.get` / `settings.set` merge; settings file location; thread and memory budget in the environment; extcompat flag; component packs | `settings.cpp` |
 | Scratch directory choice (`PIET_WORKDIR`, `TMPDIR`), persisted settings applied at startup | `startup_environment.cpp` |
 | Seeded working directory, `file.read` rules, opening a do-file moves the folder, orphaned scratch directories | `app_support.cpp` |
 | JS shims injected into the page, bridge argument parsing, file-drop payload | `bridge_internal.cpp`, `bridge_internal.h` |
-| Native window, menu bar, file dialogs, `bind`/`resolve` of bridge calls, file drag-and-drop | `shell.cpp` |
+| Native window, menu bar (built from the page's `app.menu`), file and folder dialogs, Quit and the close button asking the page first, `bind`/`resolve` of bridge calls, file drag-and-drop | `shell.cpp` |
 | Packaged `Resources` folder, executable path, development checkout root | `bundle_paths.cpp` |
 | `--do FILE` output JSON, exit code, counters emit | `headless_do_runner.cpp` |
 | `--run-block` JSON adapter (single command, sequence, `steps`) | `run_block.cpp` |

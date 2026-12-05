@@ -2633,19 +2633,8 @@ mark.find-hit-current {
   margin: 0;
 }
 
-/* ─── Font-size scale (2.2.0 item D — a Display setting) ──────────────────
-   One knob, many effects: every data/console/editor/browser surface reads the
-   --fs-mono/--fs-mono-sm/--fs-ui/--fs-ui-sm/--fs-micro tokens, so rescaling
-   them here rescales the whole workbench text uniformly. 'medium' is the
-   default (base tokens in §1, no attribute — so a default session's rendered
-   DOM is byte-unchanged). Set on <html data-fontsize> before first paint
-   (index.html) and by the Settings panel live. */
-:root[data-fontsize="small"] {
-  --fs-mono: 10px; --fs-mono-sm: 9px; --fs-ui: 12px; --fs-ui-sm: 10px; --fs-micro: 8px;
-}
-:root[data-fontsize="large"] {
-  --fs-mono: 13px; --fs-mono-sm: 12px; --fs-ui: 15px; --fs-ui-sm: 13px; --fs-micro: 11px;
-}
+/* Text size steps (a Display setting, ⌘= / ⌘- / ⌘0) rescale the type tokens
+   of §1: css/shell.css, :root[data-zoom]. */
 
 /* ─── Settings overlay (2.2.0 item D) — mirrors #doedit / #about overlay layout ── */
 #settings-overlay {

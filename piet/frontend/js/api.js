@@ -37,7 +37,7 @@
 // transport-error family in contract_B) — see internal note piet/CONTRACT.md's
 // 2.0.0 entry for the ratified rationale.
 import { ApiError } from './api-error.js';
-import { MOCK_VARLIST, MOCK_HISTORY, mockCommand, mockVarDetail, mockBrowsePage } from './api-mock.js';
+import { MOCK_VARLIST, MOCK_HISTORY, mockCommand, mockVarDetail, mockBrowsePage, mockSessionState } from './api-mock.js';
 
 export { ApiError };
 
@@ -185,6 +185,28 @@ export class HTTPClient {
     throw new ApiError('file dialog requires the native shell', 0);
   }
 
+  // ── dialog.open {dir:true} — the native folder chooser (Settings ▸ Paths) ──
+  // Resolves the chosen folder, or null when cancelled.
+  async pickFolder() {
+    if (!this.native) throw new ApiError('folder dialog requires the native shell', 0);
+    const res = await this._nativeRequest('/api/dialog/open', { dir: true });
+    return (res && res.path) ? res.path : null;
+  }
+
+  // ── app.menu / app.quit — the native menu bar and quitting ──────────────────
+  // setMenuBar(menus) resolves {installed} (false where the app has no menu
+  // bar); quitApp(quit) answers the app's quit request: true quits now, false
+  // says the page is asking the user. Neither exists without the native shell.
+  async setMenuBar(menus) {
+    if (!this.native) return { installed: false };
+    return this._post('/api/app/menu', { menus });
+  }
+
+  async quitApp(quit) {
+    if (!this.native) return { ok: false };
+    return this._post('/api/app/quit', { quit });
+  }
+
   // ── file.read (WS-F1, editor-first Run .do — design decision 3) ─────────────
   // Reads a .do file's source WITHOUT executing it, feeding the do-file
   // editor's "load, don't run" flow (onRunDo() in app.js). Native side binds
@@ -204,6 +226,15 @@ export class HTTPClient {
   async varlist() {
     if (this.mock) return MOCK_VARLIST;
     return this._get('/api/varlist');
+  }
+
+  // ── session.state ───────────────────────────────────────────────────────────
+  // The session facts the status bar shows: {cwd, data_name, n_obs, n_vars,
+  // changed, sortedby: [names], xtset: {panelvar, timevar} | null}. An app
+  // that does not have the route rejects with [unknown_route].
+  async sessionState() {
+    if (this.mock) return mockSessionState();
+    return this._post('/api/session/state', {});
   }
 
   // ── GET /api/browse ─────────────────────────────────────────────────────────

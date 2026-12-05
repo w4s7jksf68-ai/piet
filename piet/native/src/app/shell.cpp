@@ -35,6 +35,13 @@ struct Shell::Impl {
   webview::webview view;
   std::map<std::string, RouteHandler> routes;
   std::map<std::string, AsyncRouteHandler> asyncRoutes;
+  // Quit with unsaved work (requestQuit): true from asking the page until it
+  // answers; quitSerial tells a stale timeout from the current one.
+  bool quitWaiting = false;
+  unsigned quitSerial = 0;
+#ifdef __APPLE__
+  id target = nullptr;  // the menu items' and the window's Objective-C target
+#endif
 
   explicit Impl(bool debug) : view(debug, nullptr) {}
 };
@@ -73,71 +80,148 @@ std::string jsStringLiteral(const std::string& s) {
 // (do-editor textarea, command input) even though nothing on the JS side
 // blocks paste — this was verified separately; the fix is purely native-side.
 //
-// Builds the minimal standard menu bar: an unlabeled App menu (macOS
-// substitutes the running process's name for the first menu regardless of
-// its own title — no About/Preferences needed for this shell, just Quit) and
-// an Edit menu with the six standard items, each targeting nil (first
-// responder) with the exact stock AppKit selectors so whatever text control
-// currently has focus handles them normally. Uses the same raw objc_msgSend
-// idiom as the rest of the vendored webview.h WEBVIEW_COCOA backend (see
-// webview::detail::objc::msg_send and the _cls/_sel/_str literal operators
-// above it in vendor/webview/webview.h) instead of Objective-C syntax, so
-// this stays plain C++ compiled-as-objective-c++ with no new language
-// surface beyond what the vendored header already requires.
+// Builds the menu bar: the App menu (About, Settings, Quit — macOS shows the
+// process name as its title whatever the item's own title), the menus the page
+// describes (Shell::setMenuBar), and an Edit menu that starts with the six
+// standard items, each targeting nil (first responder) with the exact stock
+// AppKit selectors so whatever text control has focus handles them normally.
+// The page's items and the App menu's About/Settings target the PietShellTarget
+// object (shellTargetClass below), which runs `window.pietRunAction(name)` in
+// the page; Quit and the window's close button go through Shell::requestQuit.
+// Uses the same raw objc_msgSend idiom as the rest of the vendored webview.h
+// WEBVIEW_COCOA backend (see webview::detail::objc::msg_send and the
+// _cls/_sel/_str literal operators above it in vendor/webview/webview.h)
+// instead of Objective-C syntax, so this stays plain C++ compiled-as-
+// objective-c++ with no new language surface beyond what the vendored header
+// already requires.
 //
-// Must run before Shell::run() calls the underlying webview::run() (which
-// blocks pumping NSApp's run loop) — see the call site below.
-void installStandardMainMenu() {
-  using namespace webview::detail;  // brings in objc::msg_send + _cls/_sel/_str
+// Key-equivalent modifier flags (NSEvent.h's NSEventModifierFlagCommand/
+// Shift/Option bit positions), declared by hand rather than pulling in a
+// framework header, matching how webview.h's own WEBVIEW_COCOA section
+// declares just the AppKit enum values it needs without ever #including
+// <AppKit/AppKit.h>. addItemWithTitle:action:keyEquivalent: defaults new items
+// to Command-only; setKeyEquivalentModifierMask: replaces the mask, not merges.
+constexpr NSUInteger kCommandMask = 1 << 20;
+constexpr NSUInteger kShiftMask = 1 << 17;
+constexpr NSUInteger kOptionMask = 1 << 19;
 
-  // Key-equivalent modifier flags this file needs (NSEvent.h's
-  // NSEventModifierFlagCommand/Shift bit positions). Declared by hand rather
-  // than pulling in a framework header, matching how webview.h's own
-  // WEBVIEW_COCOA section declares just the AppKit enum values it needs
-  // (e.g. NSWindowStyleMask, NSApplicationActivationPolicy above it) without
-  // ever #including <AppKit/AppKit.h>. addItemWithTitle:action:keyEquivalent:
-  // defaults new items to Command-only, so this is only needed to ADD Shift
-  // for Redo (setKeyEquivalentModifierMask: replaces the mask, not merges).
-  constexpr NSUInteger kCommandShiftMask = (1 << 20) | (1 << 17);
+id nsString(const std::string& s) {
+  using namespace webview::detail;
+  return objc::msg_send<id>("NSString"_cls, "stringWithUTF8String:"_sel, s.c_str());
+}
+
+Shell* shellOf(id target) { return (Shell*)objc_getAssociatedObject(target, "pietShell"); }
+
+// The Objective-C class of Impl::target, created at runtime (the
+// objc_allocateClassPair idiom webview.h uses for its delegates):
+// pietRunAction: (a page menu item — its representedObject is the action
+// name), pietQuit: (Quit) and windowShouldClose: (the window's close button;
+// the window closes only when the page agrees, through requestQuit).
+Class shellTargetClass() {
+  using namespace webview::detail;
+  static Class cls = nullptr;
+  if (cls) return cls;
+  cls = objc_allocateClassPair((Class) "NSObject"_cls, "PietShellTarget", 0);
+  class_addMethod(cls, "pietRunAction:"_sel, (IMP)(+[](id self, SEL, id item) {
+                    Shell* shell = shellOf(self);
+                    id name = objc::msg_send<id>(item, "representedObject"_sel);
+                    auto cname = name ? objc::msg_send<const char*>(name, "UTF8String"_sel) : nullptr;
+                    if (shell && cname) {
+                      shell->evalJs("window.pietRunAction && window.pietRunAction(" +
+                                    jsStringLiteral(cname) + ")");
+                    }
+                  }),
+                  "v@:@");
+  class_addMethod(cls, "pietQuit:"_sel, (IMP)(+[](id self, SEL, id) {
+                    if (Shell* shell = shellOf(self)) shell->requestQuit();
+                  }),
+                  "v@:@");
+  class_addMethod(cls, "windowShouldClose:"_sel, (IMP)(+[](id self, SEL, id) -> BOOL {
+                    if (Shell* shell = shellOf(self)) shell->requestQuit();
+                    return NO;
+                  }),
+                  "c@:@");
+  objc_registerClassPair(cls);
+  return cls;
+}
+
+id addMenuItem(id menu, const std::string& title, SEL action, const std::string& key,
+               NSUInteger mask, id target, const char* actionName) {
+  using namespace webview::detail;
+  id item = objc::msg_send<id>(menu, "addItemWithTitle:action:keyEquivalent:"_sel,
+                               nsString(title), action, nsString(key));
+  if (!key.empty()) objc::msg_send<void>(item, "setKeyEquivalentModifierMask:"_sel, mask);
+  if (target) objc::msg_send<void>(item, "setTarget:"_sel, target);
+  if (actionName) {
+    objc::msg_send<void>(item, "setRepresentedObject:"_sel, nsString(actionName));
+  }
+  return item;
+}
+
+id addSubmenu(id menubar, const std::string& title) {
+  using namespace webview::detail;
+  id top = objc::msg_send<id>(objc::msg_send<id>("NSMenuItem"_cls, "alloc"_sel), "init"_sel);
+  objc::msg_send<void>(menubar, "addItem:"_sel, top);
+  id menu = objc::msg_send<id>(objc::msg_send<id>("NSMenu"_cls, "alloc"_sel),
+                               "initWithTitle:"_sel, nsString(title));
+  objc::msg_send<void>(top, "setSubmenu:"_sel, menu);
+  return menu;
+}
+
+void addSeparator(id menu) {
+  using namespace webview::detail;
+  objc::msg_send<void>(menu, "addItem:"_sel,
+                       objc::msg_send<id>("NSMenuItem"_cls, "separatorItem"_sel));
+}
+
+// Must first run before Shell::run() calls the underlying webview::run()
+// (which blocks pumping NSApp's run loop) — see the call site below; the
+// `app.menu` route runs it again with the page's menus.
+void installMainMenu(id target, const std::vector<Shell::Menu>& pageMenus) {
+  using namespace webview::detail;  // brings in objc::msg_send + _cls/_sel/_str
 
   id menubar = objc::msg_send<id>(objc::msg_send<id>("NSMenu"_cls, "alloc"_sel), "init"_sel);
 
-  // App menu: one unlabeled top-level item (macOS shows the process name
-  // here regardless) containing just Quit.
-  id appMenuItem =
-      objc::msg_send<id>(objc::msg_send<id>("NSMenuItem"_cls, "alloc"_sel), "init"_sel);
-  objc::msg_send<void>(menubar, "addItem:"_sel, appMenuItem);
-  id appMenu = objc::msg_send<id>(objc::msg_send<id>("NSMenu"_cls, "alloc"_sel), "init"_sel);
-  objc::msg_send<void>(appMenuItem, "setSubmenu:"_sel, appMenu);
-  objc::msg_send<id>(appMenu, "addItemWithTitle:action:keyEquivalent:"_sel, "Quit"_str,
-                     "terminate:"_sel, "q"_str);
+  id appMenu = addSubmenu(menubar, "PIET");
+  addMenuItem(appMenu, "About PIET", "pietRunAction:"_sel, "", 0, target, "about");
+  addSeparator(appMenu);
+  addMenuItem(appMenu, "Settings\xE2\x80\xA6", "pietRunAction:"_sel, ",", kCommandMask, target,
+              "settings");
+  addSeparator(appMenu);
+  addMenuItem(appMenu, "Quit PIET", "pietQuit:"_sel, "q", kCommandMask, target, nullptr);
 
-  // Edit menu: Undo, Redo, separator, Cut, Copy, Paste, Select All — the
-  // standard six (seven with the separator) every Cocoa app ships.
-  id editMenuItem =
-      objc::msg_send<id>(objc::msg_send<id>("NSMenuItem"_cls, "alloc"_sel), "init"_sel);
-  objc::msg_send<void>(menubar, "addItem:"_sel, editMenuItem);
-  id editMenu = objc::msg_send<id>(objc::msg_send<id>("NSMenu"_cls, "alloc"_sel),
-                                   "initWithTitle:"_sel, "Edit"_str);
-  objc::msg_send<void>(editMenuItem, "setSubmenu:"_sel, editMenu);
-
-  objc::msg_send<id>(editMenu, "addItemWithTitle:action:keyEquivalent:"_sel, "Undo"_str,
-                     "undo:"_sel, "z"_str);
-  id redoItem = objc::msg_send<id>(editMenu, "addItemWithTitle:action:keyEquivalent:"_sel,
-                                   "Redo"_str, "redo:"_sel, "z"_str);
-  objc::msg_send<void>(redoItem, "setKeyEquivalentModifierMask:"_sel, kCommandShiftMask);
-  objc::msg_send<void>(editMenu, "addItem:"_sel,
-                       objc::msg_send<id>("NSMenuItem"_cls, "separatorItem"_sel));
-  objc::msg_send<id>(editMenu, "addItemWithTitle:action:keyEquivalent:"_sel, "Cut"_str,
-                     "cut:"_sel, "x"_str);
-  objc::msg_send<id>(editMenu, "addItemWithTitle:action:keyEquivalent:"_sel, "Copy"_str,
-                     "copy:"_sel, "c"_str);
-  objc::msg_send<id>(editMenu, "addItemWithTitle:action:keyEquivalent:"_sel, "Paste"_str,
-                     "paste:"_sel, "v"_str);
-  objc::msg_send<id>(editMenu, "addItemWithTitle:action:keyEquivalent:"_sel, "Select All"_str,
-                     "selectAll:"_sel, "a"_str);
+  // Edit sits second, as in every Cocoa app, when the page has no Edit menu.
+  std::vector<Shell::Menu> menus = pageMenus;
+  bool hasEdit = false;
+  for (const auto& m : menus) hasEdit = hasEdit || m.title == "Edit";
+  if (!hasEdit) menus.insert(menus.begin() + (menus.empty() ? 0 : 1), Shell::Menu{"Edit", {}});
 
   id app = objc::msg_send<id>("NSApplication"_cls, "sharedApplication"_sel);
+  for (const auto& m : menus) {
+    id menu = addSubmenu(menubar, m.title);
+    if (m.title == "Edit") {
+      // Undo, Redo, separator, Cut, Copy, Paste, Select All — the standard
+      // six (seven with the separator) every Cocoa app ships.
+      addMenuItem(menu, "Undo", "undo:"_sel, "z", kCommandMask, nullptr, nullptr);
+      addMenuItem(menu, "Redo", "redo:"_sel, "z", kCommandMask | kShiftMask, nullptr, nullptr);
+      addSeparator(menu);
+      addMenuItem(menu, "Cut", "cut:"_sel, "x", kCommandMask, nullptr, nullptr);
+      addMenuItem(menu, "Copy", "copy:"_sel, "c", kCommandMask, nullptr, nullptr);
+      addMenuItem(menu, "Paste", "paste:"_sel, "v", kCommandMask, nullptr, nullptr);
+      addMenuItem(menu, "Select All", "selectAll:"_sel, "a", kCommandMask, nullptr, nullptr);
+      if (!m.items.empty()) addSeparator(menu);
+    }
+    for (const auto& it : m.items) {
+      if (it.separator) {
+        addSeparator(menu);
+        continue;
+      }
+      NSUInteger mask = kCommandMask | (it.shift ? kShiftMask : 0) | (it.alt ? kOptionMask : 0);
+      addMenuItem(menu, it.label, "pietRunAction:"_sel, it.key, mask, target, it.action.c_str());
+    }
+    if (m.title == "Help") objc::msg_send<void>(app, "setHelpMenu:"_sel, menu);
+  }
+
   objc::msg_send<void>(app, "setMainMenu:"_sel, menubar);
 }
 
@@ -382,6 +466,170 @@ std::string Shell::saveFileDialog(const std::string& suggestedName, const std::s
 #endif
 }
 
+std::string Shell::openFolderDialog() {
+#if defined(__APPLE__)
+  using namespace webview::detail;
+  objc::autoreleasepool pool;
+  id panel = objc::msg_send<id>("NSOpenPanel"_cls, "openPanel"_sel);
+  objc::msg_send<void>(panel, "setCanChooseFiles:"_sel, NO);
+  objc::msg_send<void>(panel, "setCanChooseDirectories:"_sel, YES);
+  objc::msg_send<void>(panel, "setCanCreateDirectories:"_sel, YES);
+  objc::msg_send<void>(panel, "setAllowsMultipleSelection:"_sel, NO);
+  if (objc::msg_send<NSModalResponse>(panel, "runModal"_sel) != NSModalResponseOK) return "";
+  id url = objc::msg_send<id>(objc::msg_send<id>(panel, "URLs"_sel), "firstObject"_sel);
+  id path = url ? objc::msg_send<id>(url, "path"_sel) : nullptr;
+  auto cpath = path ? objc::msg_send<const char*>(path, "UTF8String"_sel) : nullptr;
+  return cpath ? std::string(cpath) : std::string();
+#elif defined(_WIN32)
+  // The Common Item Dialog in folder mode, on the UI thread's STA (the same
+  // context webview.h's show_open_dialog relies on).
+  std::string result;
+  IFileOpenDialog* dialog = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_IFileOpenDialog, reinterpret_cast<void**>(&dialog))) ||
+      !dialog) {
+    return result;
+  }
+  dialog->SetOptions(static_cast<FILEOPENDIALOGOPTIONS>(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM));
+  if (SUCCEEDED(dialog->Show(static_cast<HWND>(impl_->view.window())))) {
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(dialog->GetResult(&item)) && item) {
+      PWSTR path = nullptr;
+      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+        result = webview::detail::narrow_string(path);
+        CoTaskMemFree(path);
+      }
+      item->Release();
+    }
+  }
+  dialog->Release();
+  return result;
+#elif defined(__linux__)
+  GtkWidget* dialog = gtk_file_chooser_dialog_new(
+      "Choose folder", GTK_WINDOW(impl_->view.window()), GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,
+      "_Cancel", GTK_RESPONSE_CANCEL, "_Choose", GTK_RESPONSE_ACCEPT, nullptr);
+  gtk_file_chooser_set_local_only(GTK_FILE_CHOOSER(dialog), TRUE);
+  return runGtkFileDialog(dialog);
+#else
+  return std::string();
+#endif
+}
+
+bool Shell::setMenuBar(const std::vector<Menu>& menus) {
+#ifdef __APPLE__
+  installMainMenu(impl_->target, menus);
+  return true;
+#else
+  (void)menus;
+  return false;
+#endif
+}
+
+void Shell::requestQuit() {
+#ifdef __APPLE__
+  if (impl_->quitWaiting) return;  // already asked; the page answers once
+  impl_->quitWaiting = true;
+  // A page still booting has no pietQuitRequested and nothing to lose yet.
+  evalJs(
+      "window.pietQuitRequested ? window.pietQuitRequested()"
+      " : window.pietNative.request('app.quit', {quit: true})");
+  // A page that never answers (hung, blank) must not keep the app open.
+  struct Timeout {
+    Shell* shell;
+    unsigned serial;
+  };
+  constexpr int64_t kQuitTimeoutNs = 3LL * 1000 * 1000 * 1000;
+  dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, kQuitTimeoutNs), dispatch_get_main_queue(),
+                   new Timeout{this, ++impl_->quitSerial}, [](void* p) {
+                     auto* t = static_cast<Timeout*>(p);
+                     if (t->shell->impl_->quitWaiting && t->shell->impl_->quitSerial == t->serial) {
+                       t->shell->terminate();
+                     }
+                     delete t;
+                   });
+#else
+  // No menu bar and no close hook call this off macOS.
+  terminate();
+#endif
+}
+
+void Shell::answerQuit(bool quit) {
+  impl_->quitWaiting = false;
+  if (quit) terminate();
+}
+
+void Shell::sendCommandKeyForTest(const std::string& key, bool shift) {
+#ifdef __APPLE__
+  // Activation is asynchronous: wait (up to 2 s, in 100 ms steps) for the
+  // window to become key, so the event takes the path a typed chord takes —
+  // with no key window AppKit hands a ⌘-key straight to the menu bar.
+  struct Press {
+    Shell* shell;
+    std::string key;
+    bool shift;
+    int triesLeft;
+    static void step(void* p) {
+      using namespace webview::detail;
+      auto* press = static_cast<Press*>(p);
+      id app = objc::msg_send<id>("NSApplication"_cls, "sharedApplication"_sel);
+      id window = (id)press->shell->impl_->view.window();
+      const bool isKey = objc::msg_send<BOOL>(window, "isKeyWindow"_sel);
+      if (!isKey && press->triesLeft-- > 0) {
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 100LL * 1000 * 1000),
+                         dispatch_get_main_queue(), press, &Press::step);
+        return;
+      }
+      // Virtual key codes (Carbon's kVK_ANSI_*) for the keys the smoke journey
+      // presses; WebKit derives the DOM `code` from them.
+      static const std::map<std::string, unsigned short> kKeyCodes = {
+          {"=", 0x18}, {"-", 0x1B}, {"0", 0x1D}, {"q", 0x0C}};
+      auto code = kKeyCodes.find(press->key);
+      std::printf("[ui-smoke] native key: Cmd%s+%s (window is key: %s)\n",
+                  press->shift ? "+Shift" : "", press->key.c_str(), isKey ? "yes" : "no");
+      std::fflush(stdout);
+      NSUInteger flags = kCommandMask | (press->shift ? kShiftMask : 0);
+      long windowNumber = objc::msg_send<long>(window, "windowNumber"_sel);
+      double now = objc::msg_send<double>(
+          objc::msg_send<id>("NSProcessInfo"_cls, "processInfo"_sel), "systemUptime"_sel);
+      for (NSUInteger type : {NSUInteger(10), NSUInteger(11)}) {  // NSEventTypeKeyDown, KeyUp
+        id event = objc::msg_send<id>(
+            "NSEvent"_cls,
+            "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:"
+            "charactersIgnoringModifiers:isARepeat:keyCode:"_sel,
+            type, CGPointMake(0, 0), flags, now, windowNumber, (id) nullptr,
+            nsString(press->key), nsString(press->key), NO,
+            code == kKeyCodes.end() ? (unsigned short)0 : code->second);
+        objc::msg_send<void>(app, "sendEvent:"_sel, event);
+      }
+      delete press;
+    }
+  };
+  impl_->view.dispatch([this, key, shift] {
+    using namespace webview::detail;
+    id app = objc::msg_send<id>("NSApplication"_cls, "sharedApplication"_sel);
+    id window = (id)impl_->view.window();
+    objc::msg_send<void>(app, "activateIgnoringOtherApps:"_sel, YES);
+    objc::msg_send<void>(window, "makeKeyAndOrderFront:"_sel, nullptr);
+    Press::step(new Press{this, key, shift, 20});
+  });
+#else
+  (void)key;
+  (void)shift;
+#endif
+}
+
+void Shell::sendTerminateForTest() {
+#ifdef __APPLE__
+  impl_->view.dispatch([] {
+    using namespace webview::detail;
+    std::printf("[ui-smoke] native: [NSApp terminate:] (a system quit)\n");
+    std::fflush(stdout);
+    id app = objc::msg_send<id>("NSApplication"_cls, "sharedApplication"_sel);
+    objc::msg_send<void>(app, "terminate:"_sel, nullptr);
+  });
+#endif
+}
+
 // A6-01 (stabilization W3): shell.h documents evalJs/postEvent as "safe from
 // any thread, marshalled onto the UI thread" — but this body used to call
 // view.eval() directly, so the do-run worker thread's ~100ms RunProgress
@@ -510,9 +758,33 @@ void Shell::resolveInvoke(const std::string& seq, bool ok, const std::string& js
 
 void Shell::run() {
 #ifdef __APPLE__
+  {
+    using namespace webview::detail;
+    impl_->target = objc::msg_send<id>((id)shellTargetClass(), "new"_sel);
+    objc_setAssociatedObject(impl_->target, "pietShell", (id)this, OBJC_ASSOCIATION_ASSIGN);
+    // The window has no delegate of its own (webview.h sets none), so its
+    // close button can ask first (windowShouldClose: above).
+    objc::msg_send<void>((id)impl_->view.window(), "setDelegate:"_sel, impl_->target);
+    // The system's own quit (Dock > Quit, logging out, a script's `quit`)
+    // asks the application delegate, whose applicationShouldTerminate:
+    // (webview.h) stops the run loop without asking the page. Replace it on
+    // that delegate's class: ask through requestQuit and cancel this
+    // termination. The page's answer (or requestQuit's timeout) then ends the
+    // app through terminate(), which stops the run loop directly and does not
+    // come back here.
+    id app = objc::msg_send<id>("NSApplication"_cls, "sharedApplication"_sel);
+    id delegate = objc::msg_send<id>(app, "delegate"_sel);
+    objc_setAssociatedObject(delegate, "pietShell", (id)this, OBJC_ASSOCIATION_ASSIGN);
+    class_replaceMethod(object_getClass(delegate), "applicationShouldTerminate:"_sel,
+                        (IMP)(+[](id self, SEL, id) -> int {
+                          if (Shell* shell = shellOf(self)) shell->requestQuit();
+                          return 0;  // NSTerminateCancel
+                        }),
+                        "i@:@");
+  }
   // Must happen before the underlying webview::run() below starts pumping
-  // NSApp's run loop — see installStandardMainMenu()'s doc comment.
-  installStandardMainMenu();
+  // NSApp's run loop — see installMainMenu()'s doc comment.
+  installMainMenu(impl_->target, {});
   // S6 (OVERHEAD-ZERO, drag-and-drop file open): not "must" for the same
   // reason (a drop can't physically happen before the window is on screen)
   // but IS safe this early — impl_->view's NSWindow/WKWebView are already

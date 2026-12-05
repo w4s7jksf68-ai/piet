@@ -619,8 +619,10 @@ std::string smokeDriverJs(const std::string& dataPath, const std::string& doFixt
           ta.focus();
           ta.setSelectionRange(start, end);
           var baseline = document.querySelectorAll('#console-body .block').length;
+          // ⌘ on macOS, Ctrl elsewhere — the shortcut table's "Mod".
+          var mac = /Mac/.test(navigator.platform || '');
           ta.dispatchEvent(new KeyboardEvent('keydown',
-            { key: 'd', metaKey: true, ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+            { key: 'd', metaKey: mac, ctrlKey: !mac, shiftKey: true, bubbles: true, cancelable: true }));
           return waitFor('run-selection produced a new console block', function () {
             return document.querySelectorAll('#console-body .block').length > baseline;
           }, STEP_TIMEOUT_MS);
@@ -680,10 +682,10 @@ std::string smokeDriverJs(const std::string& dataPath, const std::string& doFixt
                  cores && cores.options.length > 1;
         }, STEP_TIMEOUT_MS).then(function () {
           var fsSel = document.getElementById('set-fontsize');
-          fsSel.value = 'large';
+          fsSel.value = '120';
           fsSel.dispatchEvent(new Event('change', { bubbles: true }));
-          if (document.documentElement.dataset.fontsize !== 'large') {
-            throw new Error('font-size change did not apply live');
+          if (document.documentElement.dataset.zoom !== '120') {
+            throw new Error('text size change did not apply live');
           }
           var mem = document.getElementById('set-mem-budget');
           mem.value = String(Number(mem.min) + 128);
@@ -693,9 +695,9 @@ std::string smokeDriverJs(const std::string& dataPath, const std::string& doFixt
             return st && st.textContent.indexOf('Saved') !== -1;
           }, STEP_TIMEOUT_MS);
         }).then(function () {
-          // cleanup: restore medium font, close the panel.
+          // cleanup: restore 100% text, close the panel.
           var fsSel = document.getElementById('set-fontsize');
-          fsSel.value = 'medium';
+          fsSel.value = '100';
           fsSel.dispatchEvent(new Event('change', { bubbles: true }));
           document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
           report(false, true, 'settings_apply', 'open -> font-size live -> memory-budget Apply -> Saved');
@@ -975,12 +977,132 @@ std::string smokeDriverJs(const std::string& dataPath, const std::string& doFixt
                  'echoed in Results, no error block, grid shows 9.5');
         });
       }).then(function () {
+        // 22. MENU CHORD EXACTLY ONCE: a real ⌘= key press through
+        // NSApplication (smoke.key), which both the page's shortcut table
+        // and the native View > Larger Text item answer to. It must step the
+        // text size by exactly one. The detail records which of the two ran
+        // it: the page's keydown (it saw the key and prevented its default) or
+        // the menu (window.pietRunAction). macOS only: elsewhere there is no
+        // native menu bar and the page's keydown is the only path.
+        var keydowns = 0, menuRuns = 0;
+        var onKey = function (e) { if (e.metaKey && e.key === '=') keydowns++; };
+        var runAction = window.pietRunAction;
+        window.pietRunAction('zoom-reset');
+        window.addEventListener('keydown', onKey, true);
+        window.pietRunAction = function (name) {
+          if (name === 'zoom-in') menuRuns++;
+          return runAction(name);
+        };
+        var restore = function () {
+          window.removeEventListener('keydown', onKey, true);
+          window.pietRunAction = runAction;
+          runAction('zoom-reset');
+        };
+        return window.pietNative.request('smoke.key', { key: '=', shift: false }).then(function (r) {
+          if (!r || !r.sent) {
+            restore();
+            report(false, true, 'menu_chord_once', 'skipped: no native menu bar on this platform');
+            return;
+          }
+          return waitFor('⌘= changed the text size', function () {
+            return document.documentElement.dataset.zoom;
+          }, STEP_TIMEOUT_MS).then(function () {
+            // Room for a second run, were the chord to reach both paths.
+            return new Promise(function (resolve) { setTimeout(resolve, 1000); });
+          }).then(function () {
+            var zoom = document.documentElement.dataset.zoom;
+            restore();
+            if (zoom !== '110' || keydowns + menuRuns === 0) {
+              throw new Error('⌘= stepped the text size to ' + zoom + '% (want exactly one step, 110%); ' +
+                              'page keydowns ' + keydowns + ', menu runs ' + menuRuns);
+            }
+            report(false, true, 'menu_chord_once',
+                   'native ⌘= -> one step (100% -> 110%); page keydowns ' + keydowns + ', menu runs ' +
+                   menuRuns + ' (' + (menuRuns ? 'the menu' : 'the page') + ' ran it)');
+          });
+        });
+      }).then(function () {
+        // 23. QUIT WITH UNSAVED WORK: a real ⌘Q through NSApplication. The
+        // page has no ⌘Q shortcut, so the key reaches the menu's Quit, which
+        // asks the page (window.pietQuitRequested). The editor tabs this
+        // journey typed into are unsaved, so the page answers app.quit
+        // {quit:false} and shows the question; Cancel keeps the app running
+        // past the app's 3 s no-answer timeout. macOS only, as step 22.
+        var lost = window.pietUnsavedWork();
+        if (!lost.length) throw new Error('the journey left no unsaved work to ask about');
+        var answers = [];
+        var request = window.pietNative.request;
+        window.pietNative.request = function (path, body) {
+          if (path === 'app.quit') answers.push(body && body.quit);
+          return request.apply(this, arguments);
+        };
+        var restore = function () { window.pietNative.request = request; };
+        return request.call(window.pietNative, 'smoke.key', { key: 'q', shift: false }).then(function (r) {
+          if (!r || !r.sent) {
+            restore();
+            report(false, true, 'quit_unsaved_dialog', 'skipped: no native menu bar on this platform');
+            return;
+          }
+          return waitFor('⌘Q showed the quit question', function () {
+            return document.querySelector('.quit-dialog');
+          }, STEP_TIMEOUT_MS).then(function (dlg) {
+            var items = Array.prototype.map.call(dlg.querySelectorAll('li'), function (li) { return li.textContent; });
+            if (answers.join(',') !== 'false') {
+              throw new Error('the page did not answer app.quit {quit:false} once: ' + JSON.stringify(answers));
+            }
+            dlg.querySelector('[data-answer="cancel"]').click();
+            // Past the app's timeout: a page that answered keeps the app open.
+            return new Promise(function (resolve) { setTimeout(resolve, 3500); }).then(function () {
+              restore();
+              if (document.querySelector('.quit-dialog')) throw new Error('Cancel left the quit question open');
+              report(false, true, 'quit_unsaved_dialog',
+                     'native ⌘Q -> menu Quit -> page asked (' + items.length + ' unsaved: ' + items.join('; ') +
+                     ') -> app.quit {quit:false} -> Cancel -> still running after 3.5 s');
+            });
+          });
+        });
+      }).then(function () {
+        // 24. SYSTEM QUIT WITH UNSAVED WORK: [NSApp terminate:] (smoke.terminate),
+        // the path the Dock's Quit and logging out take. It reaches the
+        // application delegate, not the menu; that must ask the page too, and
+        // Cancel must keep the app running past the 3 s timeout. macOS only.
+        var answers = [];
+        var request = window.pietNative.request;
+        window.pietNative.request = function (path, body) {
+          if (path === 'app.quit') answers.push(body && body.quit);
+          return request.apply(this, arguments);
+        };
+        var restore = function () { window.pietNative.request = request; };
+        return request.call(window.pietNative, 'smoke.terminate', {}).then(function (r) {
+          if (!r || !r.sent) {
+            restore();
+            report(false, true, 'system_quit_unsaved_dialog', 'skipped: no system quit on this platform');
+            return;
+          }
+          return waitFor('a system quit showed the quit question', function () {
+            return document.querySelector('.quit-dialog');
+          }, STEP_TIMEOUT_MS).then(function (dlg) {
+            if (answers.join(',') !== 'false') {
+              throw new Error('the page did not answer app.quit {quit:false} once: ' + JSON.stringify(answers));
+            }
+            dlg.querySelector('[data-answer="cancel"]').click();
+            return new Promise(function (resolve) { setTimeout(resolve, 3500); }).then(function () {
+              restore();
+              if (document.querySelector('.quit-dialog')) throw new Error('Cancel left the quit question open');
+              report(false, true, 'system_quit_unsaved_dialog',
+                     '[NSApp terminate:] -> applicationShouldTerminate: -> page asked -> app.quit {quit:false} -> ' +
+                     'Cancel -> still running after 3.5 s');
+            });
+          });
+        });
+      }).then(function () {
         report(true, true, 'journey',
                'boot -> bridge -> kernel dot green -> use -> varlist -> statusbar honest -> regress -> ' +
                'rendered block -> paste routing -> editor-first run -> overlay exclusivity -> ' +
                'transition sanity -> busy lock -> toolbar order -> run-selection -> split+reset -> ' +
                'settings apply -> png export paint check -> request dialog journey -> resizer geometry -> ' +
-               'settings toggle -> file save roundtrip -> window title route -> data editor edit');
+               'settings toggle -> file save roundtrip -> window title route -> data editor edit -> ' +
+               'menu chord once -> quit unsaved dialog -> system quit unsaved dialog');
       }).catch(function (e) {
         var detail = String((e && e.message) || e);
         try {

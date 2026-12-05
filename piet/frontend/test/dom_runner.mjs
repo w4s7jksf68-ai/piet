@@ -1689,11 +1689,12 @@ const gutterRefreshObs = await (async () => {
     layout: { dockSurface: noop, closeAllOverlays: noop, syncViewTabs: noop, _isOverlayOpen: () => false,
               isSplitOn: () => false, onViewTabClick: noop },
     isBusy: () => false, setBusy: noop, runDoSourceCore: async () => {}, flashStatus: noop,
+    getClient: () => null, markUiStateDirty: noop,
   });
   editor.bindControls();
   const lines = () => document.querySelectorAll('#doedit-gutter .gutter-line').length;
   const obs = { built: !!document.getElementById('doedit-gutter'), before: lines() };
-  editor.setDoEditorText('use auto\nsummarize price\nregress price mpg\nlist in 1/3');
+  editor.openDoSource('use auto\nsummarize price\nregress price mpg\nlist in 1/3', '/fake/gutter.do');
   obs.afterLoad = lines();
   document.getElementById('doedit-clear').click();
   obs.afterClear = lines();
@@ -1705,7 +1706,7 @@ suite('Do-file gutter: a programmatic load (Open do-file…, sample) and Clear r
   check(ctx, gutterRefreshObs.built && gutterRefreshObs.before === 1,
     `the gutter starts at 1 line for an empty editor (built ${gutterRefreshObs.built}, lines ${gutterRefreshObs.before})`);
   check(ctx, gutterRefreshObs.afterLoad === 4,
-    `setDoEditorText with 4 lines shows 4 line numbers with no typing (got ${gutterRefreshObs.afterLoad})`);
+    `opening a 4-line file shows 4 line numbers with no typing (got ${gutterRefreshObs.afterLoad})`);
   check(ctx, gutterRefreshObs.afterClear === 1,
     `Clear drops the gutter back to 1 line (got ${gutterRefreshObs.afterClear})`);
 });
@@ -2346,11 +2347,14 @@ async function sampleDoJourney() {
   obs.bridgeAfter = bridgeCalls.slice(callsBefore);
   obs.recentUnchanged = JSON.stringify(Object.entries(localStorage).filter(([k]) => /recent/i.test(k))) === recentBefore;
 
-  // Edited (dirty) text is replaced without asking, and the flash says so.
+  // Reloading over edited sample text asks first; "Don't save" replaces it.
   $('doedit-text').value += '\nlist in 1/5';
   $('doedit-text').dispatchEvent(new dom.window.Event('input', { bubbles: true }));
   obs.dirtyTitle = $('doedit-title').textContent;
   document.querySelector('[data-action="do-sample"]').click();
+  await settle();
+  obs.asked = !!document.querySelector('.piet-dialog [data-answer="discard"]');
+  document.querySelector('.piet-dialog [data-answer="discard"]')?.click();
   await settle();
   obs.replacedFlash = $('status-flash').textContent;
   obs.replacedText = $('doedit-text').value === SAMPLE_DO_TEXT;
@@ -4350,9 +4354,9 @@ suite('Sample do-file: File ▾ > Open sample do-file loads the editor without r
   check(ctx, o.flash === 'Sample do-file loaded — press ▶ Run to execute it', `flash (got ${JSON.stringify(o.flash)})`);
   check(ctx, !o.bridgeAfter.includes('do_string') && !o.bridgeAfter.includes('command'), `nothing runs (bridge calls: ${JSON.stringify(o.bridgeAfter)})`);
   check(ctx, o.recentUnchanged, 'the sample is not added to Recent files');
-  check(ctx, o.dirtyTitle === 'Do-file Editor — sample *', `an edit marks the sample dirty (got ${JSON.stringify(o.dirtyTitle)})`);
-  check(ctx, o.replacedText && o.replacedFlash === 'Sample do-file loaded — press ▶ Run to execute it (replaced unsaved text)',
-    `reloading over edited text replaces it and says so (got ${JSON.stringify(o.replacedFlash)})`);
+  check(ctx, o.dirtyTitle === 'Do-file Editor — sample ●', `an edit marks the sample dirty (got ${JSON.stringify(o.dirtyTitle)})`);
+  check(ctx, o.asked && o.replacedText && o.replacedFlash === 'Sample do-file loaded — press ▶ Run to execute it',
+    `reloading over edited text asks first, and Don't save replaces it (got ${JSON.stringify([o.asked, o.replacedFlash])})`);
   check(ctx, JSON.stringify(o.realTitle) === JSON.stringify(['Do-file Editor — real.do', '/fake/dir/real.do']),
     `a real file opened next takes the title back (got ${JSON.stringify(o.realTitle)})`);
 });
@@ -4929,7 +4933,7 @@ suite('A11 (P8.1-T5): smart-quote normalization on paste — #cmd-input (single-
     `multi-line paste normalizes quotes before loading the do-editor (got ${JSON.stringify(a11Obs.multiLineEditorText)})`);
   check(ctx, a11Obs.doeditPrevented === true, 'do-editor paste with smart quotes is intercepted (preventDefault)');
   check(ctx, a11Obs.doeditValue === "local x = 'hello'", `do-editor value normalizes smart single-quotes too (got ${JSON.stringify(a11Obs.doeditValue)})`);
-  check(ctx, a11Obs.doeditTitleAfterPaste.endsWith(' *'), 'the normalize-paste path also dirty-marks the buffer (title gains " *")');
+  check(ctx, a11Obs.doeditTitleAfterPaste.endsWith(' ●'), 'the normalize-paste path also dirty-marks the buffer (title gains " ●")');
 });
 
 // ── Dirty dot — setDoEditorText (fresh load) is clean; typing marks dirty ─────
@@ -4992,7 +4996,7 @@ const dirtyDotObs = await (async () => {
 suite('Dirty dot (P8.1-T5): setDoEditorText (a fresh load) shows no dirty mark; a native \'input\' event appends " *"', (ctx) => {
   check(ctx, dirtyDotObs.titleAfterLoad === 'Do-file Editor — dirty.do',
     `a fresh load (Open do-file…) shows the clean title (got ${JSON.stringify(dirtyDotObs.titleAfterLoad)})`);
-  check(ctx, dirtyDotObs.titleAfterInput === 'Do-file Editor — dirty.do *',
+  check(ctx, dirtyDotObs.titleAfterInput === 'Do-file Editor — dirty.do ●',
     `typing (native 'input' event) appends the dirty mark (got ${JSON.stringify(dirtyDotObs.titleAfterInput)})`);
 });
 
@@ -5478,7 +5482,9 @@ const recentObs = await (async () => {
   obs.expectedDedupedPaths = [paths[4], ...obs.expectedCappedPaths.filter(path => path !== paths[4])];
 
   const pickerCallsBeforeRecent = pickerCalls;
-  document.getElementById('doedit-text').value = 'replaced by recent reopen';
+  // An emptied buffer has nothing to lose, so reopening the open file reloads
+  // it (a tab with unsaved text would keep it — see b-editor.mjs).
+  document.getElementById('doedit-text').value = '';
   list.querySelector('a').click();
   await settle();
   obs.recentReadPath = readPaths.at(-1);
@@ -8099,6 +8105,16 @@ suite('xtivreg (official): fe / be / re / fd headers, sigma rows, F test, first 
              /^ {12}L\.spirits drinkage$/m.test(th), 'factor base level not drawn; the Exogenous line wraps at 78');
   for (const t of [fe, re, ec, be, fd, th]) check(ctx, !/\bundefined\b|NaN/.test(t), 'no undefined / NaN');
 });
+
+// ── suites kept in their own files ──────────────────────────────────────────
+//   Each test/suites/<name>.mjs exports `default async function ({ suite, check,
+//   JS, FIX, loadFix, dom })` and registers its suites through the same harness.
+//   Listed explicitly (not globbed) so a file that disappears is a missing name
+//   in the manifest, never a silent skip.
+for (const f of ['actions.mjs', 'b-editor.mjs', 'c-data.mjs', 'a-shell.mjs']) {
+  const mod = await import(pathToFileURL(resolve(__dirname, 'suites', f)).href);
+  await mod.default({ suite, check, JS, FIX, loadFix, dom });
+}
 
 if (process.env.DOM_RUNNER_SELFTEST === '1') {
   suite('SELFTEST: negative-control — deliberate wrong assertion (must turn RED)', (ctx) => {

@@ -91,6 +91,7 @@ const std::map<std::string, Effects>& table() {
       {"graph", mk(0, 0, 0, 1, 0, 0, 0, 1)},  // graph export writes; graph twoway draws
       // -- estimation --------------------------------------------------------
       {"regress", mk(0, 1, 0, 1, 0, 0, 0, 0)},
+      {"egranger", mk(0, 1, 0, 1, 1, 0, 0, 0)},  // publishes e() and writes _egresid
       {"reghdfe", mk(0, 1, 0, 1, 0, 0, 0, 0)},
       {"logit", mk(0, 1, 0, 1, 0, 0, 0, 0)},
       {"probit", mk(0, 1, 0, 1, 0, 0, 0, 0)},

@@ -1,0 +1,37 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 M.K. Kim
+   Window-level pieces: the text size steps, Settings ▸ Paths' Choose…
+   buttons and the quit question. Loaded after piet.css and built on its
+   tokens. The dialog frame itself (.piet-dialog*) is styled in data.css. */
+
+/* ─── Text size (⌘= / ⌘- / ⌘0, Settings ▸ Display) ───────────────────────
+   settings.js sets <html data-zoom> and --ui-zoom (a factor, 0.8 … 2) for
+   any step but 100%; the sizes here are piet.css §1's base type tokens
+   times that factor, so every surface that reads them scales together. */
+:root[data-zoom] {
+  --fs-mono:    calc(11px * var(--ui-zoom));
+  --fs-mono-sm: calc(10px * var(--ui-zoom));
+  --fs-ui:      calc(13px * var(--ui-zoom));
+  --fs-ui-sm:   calc(11px * var(--ui-zoom));
+  --fs-micro:   calc(9px * var(--ui-zoom));
+}
+
+/* ─── Settings ▸ Paths: a folder field and its Choose… button ──────────── */
+.settings-path-wrap {
+  display: flex;
+  align-items: center;
+  gap: var(--s-xs);
+  min-width: 0;
+}
+.settings-path-wrap .settings-input { flex: 1; min-width: 0; }
+.settings-path-wrap .doedit-btn { flex-shrink: 0; }
+
+/* ─── Quit with unsaved work ──────────────────────────────────────────── */
+.quit-dialog { width: min(440px, 92vw); }
+.quit-dialog ul {
+  margin: var(--s-sm) 0;
+  padding-left: var(--s-lg);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+}
+.quit-dialog p { margin: 0; }

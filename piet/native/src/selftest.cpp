@@ -123,6 +123,7 @@ int runSelftest() {
   testCobraRoundtrip();
   testEvaluatorSmoke();
   testBridgeRoutesM4b();
+  testSessionStateRoute();
   testEstScalarRefsInExpressions();
   testAsyncRouteShimContract();
   testSplitByteRouteAndRowRange();

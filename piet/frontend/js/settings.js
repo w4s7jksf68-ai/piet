@@ -5,6 +5,9 @@ import { setMemoryBudgetMb } from './console-budget.js';
 import { setGridMemoryBudgetMb } from './grid.js';
 import { RECENT_KEY } from './recent-files.js';
 import { SPLIT_KEY } from './layout.js';
+import { registerAction } from './actions.js';
+import { REOPEN_KEY } from './data-guard.js';
+import { TABS_KEY, withoutTexts } from './editor-session.js';
 
 // The Settings boxes for tabulate's table-size limits and the native settings
 // field each one edits.
@@ -24,6 +27,27 @@ const APPLY_FIELD_IDS = [
 // Below this width the category list is a row above the content, not a column.
 const SETTINGS_NARROW_PX = 640;
 
+// The largest ui_state the app's settings.set accepts, in UTF-8 bytes.
+const UI_STATE_MAX_BYTES = 64 * 1024;
+
+// Text size steps, in percent of the base type scale (⌘= / ⌘- / ⌘0 and
+// Settings ▸ Display). 'piet-font-size' holds the percent; the words older
+// versions stored there read as the nearest step.
+export const ZOOM_STEPS = [80, 90, 100, 110, 120, 135, 150, 175, 200];
+const ZOOM_WORDS = { small: 90, medium: 100, large: 120 };
+
+/** Pure: the stored 'piet-font-size' value as a step (100 when unknown). */
+export function zoomPercent(stored) {
+  const n = ZOOM_WORDS[stored] ?? Number(stored);
+  return ZOOM_STEPS.includes(n) ? n : 100;
+}
+
+/** Pure: the step `delta` steps from `percent`, held to the ends. */
+export function zoomStep(percent, delta) {
+  const i = ZOOM_STEPS.indexOf(zoomPercent(percent)) + delta;
+  return ZOOM_STEPS[Math.max(0, Math.min(ZOOM_STEPS.length - 1, i))];
+}
+
 export function createSettingsController({ getClient, layout, flashStatus }) {
   let _settingsCache = null;
   let _uiStatePersistTimer = null;
@@ -35,6 +59,8 @@ export function createSettingsController({ getClient, layout, flashStatus }) {
     SPLIT_KEY, RECENT_KEY, 'piet-col-vars', 'piet-col-history',
     'piet-theme', 'piet-mode', 'piet-theme-follow-system', 'piet-font-size',
     'piet-paste-autorun', 'piet-auto-summarize', 'piet-editor-gutter', 'piet-settings-cat',
+    TABS_KEY,             // the open do-file tabs (editor-session.js)
+    REOPEN_KEY,           // reopen the last data file at startup (data-guard.js)
   ];
 
   async function hydrateUiState() {
@@ -48,6 +74,9 @@ export function createSettingsController({ getClient, layout, flashStatus }) {
     try { blob = JSON.parse(s.ui_state); } catch { blob = null; }
     if (!blob || typeof blob !== 'object') return s;
     for (const key of UI_STATE_KEYS) {
+      // The open tabs are written here first and mirrored later (or without
+      // their texts), so a copy still here is never older than the native one.
+      if (key === TABS_KEY && localStorage.getItem(key) != null) continue;
       if (Object.prototype.hasOwnProperty.call(blob, key) && blob[key] != null) {
         try { localStorage.setItem(key, String(blob[key])); } catch { /* storage denied — non-fatal */ }
       }
@@ -80,16 +109,33 @@ export function createSettingsController({ getClient, layout, flashStatus }) {
     _uiStatePersistTimer = setTimeout(_flushUiState, 400);
   }
 
-  function _flushUiState() {
+  /** The ui_state blob; without the do-file texts kept in the editor tabs
+   *  when `lean` (the tab list itself stays). */
+  function _uiStateBlob(lean) {
     const blob = {};
     for (const key of UI_STATE_KEYS) {
       const v = localStorage.getItem(key);
       if (v != null) blob[key] = v;
     }
-    getClient().setSettings({ ui_state: JSON.stringify(blob) }).catch(() => {
+    if (lean && blob[TABS_KEY] != null) {
+      const tabs = withoutTexts(blob[TABS_KEY]);
+      if (tabs === null) delete blob[TABS_KEY]; else blob[TABS_KEY] = tabs;
+    }
+    return JSON.stringify(blob);
+  }
+
+  function _flushUiState() {
+    // settings.set refuses a ui_state over 64 KB (UTF-8 bytes) whole, which
+    // would hold back every other key too: the editor texts go first.
+    let blob = _uiStateBlob(false);
+    if (new TextEncoder().encode(blob).length > UI_STATE_MAX_BYTES) blob = _uiStateBlob(true);
+    getClient().setSettings({ ui_state: blob }).catch(() => {
       // Best-effort mirror: localStorage (already written by the caller before
       // markUiStateDirty() was ever invoked) stays this session's source of
-      // truth regardless; the next successful flush catches up.
+      // truth regardless; the next successful flush catches up. A refusal is
+      // tried once more without the editor texts.
+      const lean = _uiStateBlob(true);
+      if (lean !== blob) getClient().setSettings({ ui_state: lean }).catch(() => {});
     });
   }
 
@@ -289,7 +335,7 @@ export function createSettingsController({ getClient, layout, flashStatus }) {
     }
 
     const fsSel = document.getElementById('set-fontsize');
-    if (fsSel) fsSel.value = localStorage.getItem('piet-font-size') || 'medium';
+    if (fsSel) fsSel.value = String(zoomPercent(localStorage.getItem('piet-font-size')));
     const pa = document.getElementById('set-paste-autorun');
     if (pa) pa.checked = localStorage.getItem('piet-paste-autorun') === '1';
     const as = document.getElementById('set-auto-summarize');
@@ -360,16 +406,27 @@ export function createSettingsController({ getClient, layout, flashStatus }) {
     return dir ? `${dir.replace(/[/\\]+$/, '')}/${name}` : undefined;
   }
 
+  // Scales the type tokens (css/shell.css, :root[data-zoom]); 100% is the
+  // base scale with no attribute. index.html's pre-paint script applies the
+  // stored step the same way before first paint.
   function applyFontSize(size) {
+    const percent = zoomPercent(size);
     const root = document.documentElement;
-    if (size === 'small' || size === 'large') {
-      root.dataset.fontsize = size;
-      localStorage.setItem('piet-font-size', size);
+    if (percent === 100) {
+      delete root.dataset.zoom;
+      root.style.removeProperty('--ui-zoom');
     } else {
-      delete root.dataset.fontsize;
-      localStorage.setItem('piet-font-size', 'medium');
+      root.dataset.zoom = String(percent);
+      root.style.setProperty('--ui-zoom', String(percent / 100));
     }
+    localStorage.setItem('piet-font-size', String(percent));
+    const fsSel = document.getElementById('set-fontsize');
+    if (fsSel) fsSel.value = String(percent);
     markUiStateDirty();   // N2
+  }
+
+  function zoomBy(delta) {
+    applyFontSize(String(zoomStep(localStorage.getItem('piet-font-size'), delta)));
   }
 
   function setPasteAutorun(on) {
@@ -533,6 +590,29 @@ export function createSettingsController({ getClient, layout, flashStatus }) {
     if (memSlider && memOut) memSlider.addEventListener('input', () => { memOut.textContent = `${memSlider.value} MB`; });
     const fsSel = document.getElementById('set-fontsize');
     if (fsSel) fsSel.addEventListener('change', () => applyFontSize(fsSel.value));
+    registerAction('zoom-in', () => zoomBy(1));
+    registerAction('zoom-out', () => zoomBy(-1));
+    registerAction('zoom-reset', () => applyFontSize('100'));
+    // data-guard.js keeps this box's own key; mirror it into ui_state too.
+    document.getElementById('set-reopen-data')?.addEventListener('change', markUiStateDirty);
+    // Paths ▸ Choose…: the native folder chooser fills the field, which then
+    // waits for Apply like a typed path. Only the app has a chooser.
+    for (const btn of document.querySelectorAll('[data-pick-folder]')) {
+      btn.hidden = !getClient()?.native;
+      btn.addEventListener('click', async () => {
+        let path = null;
+        try {
+          path = await getClient().pickFolder();
+        } catch (err) {
+          flashStatus('Could not open the folder chooser: ' + String(err && err.message ? err.message : err), 4000);
+          return;
+        }
+        const field = document.getElementById(btn.dataset.pickFolder);
+        if (!path || !field) return;
+        field.value = path;
+        field.dispatchEvent(new window.Event('input', { bubbles: true }));
+      });
+    }
     const pasteMirror = document.getElementById('set-paste-autorun');
     if (pasteMirror) pasteMirror.addEventListener('change', () => setPasteAutorun(pasteMirror.checked));
     // B14(b): "Auto-summarize on load" — same localStorage-only display-setting

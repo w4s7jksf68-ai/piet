@@ -45,6 +45,7 @@ commands (option parsing, `vce()`/cluster handling, reply conversion).
 | `stset`, `stcox`, `streg` | `survival_estimation.cpp` |
 | `svyset`, `svy:` prefix | `survey_commands.cpp` |
 | `newey`, `prais`, `dfuller`, `pperron`, `wntestq` | `time_series_estimation.cpp` |
+| `egranger`, residual cointegration test and two-step error correction | `egranger.cpp`, `egranger.h` |
 | `var`, `vargranger`, `irf` | `vector_time_series.cpp` |
 | `csdid` and `estat` after it, e(b)/e(V) posting of event/simple/calendar blocks | `did_estimation.cpp` |
 | `drdid` | `did_two_period.cpp` |

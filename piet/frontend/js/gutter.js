@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 M.K. Kim
 // gutter.js — Do-file Editor line-number gutter (T4, P8.1).
-// Self-contained ES module; no index.html edit — the gutter DOM is built
-// here at init time, same panes.js-style JS-injection idiom (panes.js
-// builds the pane-resizer handles the same way). NOT wired into app.js by
-// this lane (Lane β owns console.js/panels.js/gutter.js only, never
-// app.js/index.html) — see the INTEGRATION block in the sprint report for
-// the exact lines the operator adds to app.js.
+// Self-contained ES module; the gutter DOM is built here at init time, same
+// panes.js-style JS-injection idiom (panes.js builds the pane-resizer handles
+// the same way). The editor bar's Line numbers switch turns it on and off.
 
 const STORAGE_KEY = 'piet-editor-gutter';
 
@@ -49,10 +46,10 @@ function _renderLines() {
 }
 
 /**
- * Build and wire the gutter beside #doedit-text. Idempotent (a second call
- * is a no-op if already initialized) and gracefully does nothing if the
- * editor textarea isn't in the DOM yet (e.g. called before index.html's
- * doedit-overlay markup exists) or if the user has the feature off.
+ * Build and wire the gutter beside #doedit-text. A second call on the same
+ * textarea only shows the gutter again (after the switch hid it); a new
+ * textarea (a fresh page) gets a fresh gutter. Does nothing if the editor
+ * textarea isn't in the DOM yet or if the user has the feature off.
  *
  * DOM approach (per the brief's own uncertainty about wrappers): #doedit-
  * overlay is `display:flex; flex-direction:column` (piet.css) with
@@ -66,42 +63,60 @@ function _renderLines() {
  * cloned or recreated). This is the do-file editor surface, not
  * #console-body, so the "no wrapper divs" rule (constraint (a), which is
  * scoped specifically to console.js's block bookkeeping / Save Results /
- * elision marker) does not apply here. Verified against the DOM gate: no
- * fixture in dom_runner.mjs asserts #doedit-text's parent element, so this
- * restructuring is safe. gutter.js is not wired into app.js by this lane
- * (see INTEGRATION in the report), so none of this runs yet in the shipped
- * app or the gate — it activates once the operator adds the one-line
- * initGutter() call.
+ * elision marker) does not apply here.
  */
 export function initGutter() {
-  if (_gutterEl) return;               // already initialized
   if (!_enabled()) return;             // '0' in localStorage → true no-op, nothing built, nothing to hide
-
   const ta = document.getElementById('doedit-text');
   if (!ta) return;
-  const parent = ta.parentElement;
+  if (_gutterEl && _ta === ta) { _gutterEl.hidden = false; return; }   // already built on this editor
+  // The syntax highlighter wraps the textarea in #doedit-code; the gutter
+  // goes beside that wrapper, not inside it.
+  const body = ta.parentElement && ta.parentElement.id === 'doedit-code' ? ta.parentElement : ta;
+  const parent = body.parentElement;
   if (!parent) return;
 
-  const row = document.createElement('div');
-  row.id = 'doedit-editor-row';
-
-  const gutter = document.createElement('div');
-  gutter.id = 'doedit-gutter';
-  gutter.setAttribute('aria-hidden', 'true');
-
-  parent.insertBefore(row, ta);
-  row.appendChild(gutter);
-  row.appendChild(ta);   // moves the existing textarea node — same element, same value/listeners
+  let row = document.getElementById('doedit-editor-row');
+  let gutter = document.getElementById('doedit-gutter');
+  if (!row || !row.contains(ta)) {
+    row = document.createElement('div');
+    row.id = 'doedit-editor-row';
+    gutter = document.createElement('div');
+    gutter.id = 'doedit-gutter';
+    gutter.setAttribute('aria-hidden', 'true');
+    parent.insertBefore(row, body);
+    row.appendChild(gutter);
+    row.appendChild(body);   // moves the existing node — same element, same value/listeners
+  }
+  gutter.hidden = false;
 
   _ta = ta;
   _gutterEl = gutter;
+  _lineEls = [];
+  gutter.textContent = '';
 
   _ta.addEventListener('input', _renderLines);
   _ta.addEventListener('scroll', () => {
-    _gutterEl.scrollTop = _ta.scrollTop;
+    if (_ta === ta && _gutterEl) _gutterEl.scrollTop = ta.scrollTop;
   });
 
   _renderLines();
+}
+
+export function isGutterOn() {
+  return _enabled();
+}
+
+/** The editor bar's Line numbers switch: takes effect at once and is kept in
+ *  'piet-editor-gutter' ('0' = off, absent = on). */
+export function setGutterOn(on) {
+  if (on) localStorage.removeItem(STORAGE_KEY);
+  else localStorage.setItem(STORAGE_KEY, '0');
+  if (on) {
+    initGutter();
+  } else if (_gutterEl) {
+    _gutterEl.hidden = true;
+  }
 }
 
 /** Re-count the lines after the textarea's text was set from code (a file

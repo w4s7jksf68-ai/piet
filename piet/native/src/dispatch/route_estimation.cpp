@@ -8,6 +8,7 @@
 #include "pipeline.h"
 #include "options.h"
 #include "handler_declarations.h"
+#include "estimation/egranger.h"
 #include "estimation/ivreghdfe_residuals.h"  // ivreghdfe residuals() / residuals2
 namespace piet::dispatch_detail {
 bool route_estimation(std::string& cmd,
@@ -919,6 +920,11 @@ bool route_estimation(std::string& cmd,
     return true;
   }
 
+
+  if (cmd == "egranger") {
+    for (const auto& b : handlers::runEgranger(parsed, session)) blocks.push_back(b);
+    return true;
+  }
 
   // ------------------------------------------------------------------
   // BETA campaign Phase D batch D4 (time-series wirings): BS-077 newey,

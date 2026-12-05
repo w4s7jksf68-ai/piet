@@ -21,7 +21,13 @@ import { createRunProgressController } from './run-progress.js';
 import { createCommandInputController } from './command-input.js';
 import { createExecutionController } from './execution.js';
 import { flashStatus } from './status-flash.js';
+import { initWindowTitle } from './window-title.js';
 import { bindAppNavigation } from './app-navigation.js';
+import { installActions, registerAction } from './actions.js';
+import { createStatusBar } from './status-bar.js';
+import { createDataGuard, isDataFile } from './data-guard.js';
+import { createShortcutsHelp } from './shortcuts-help.js';
+import { createMenuActions } from './menu-actions.js';
 
 let client = null;
 let grid = null;
@@ -35,7 +41,7 @@ const layout = createLayoutController({
   markUiStateDirty: () => settings.markUiStateDirty(),
   closeDoEditor: () => editor.closeDoEditor(), closeGraphics: () => graphics.closeGraphics(),
   closeAbout: () => about.closeAbout(), closeSettings: () => settings.closeSettings(),
-  openGraphics: () => graphics.openGraphics(),
+  openGraphics: () => graphics.openGraphics(), openDoEditor: () => editor.openDoEditor(),
 });
 const settings = createSettingsController({ getClient, layout, flashStatus });
 const fileExport = createFileExportController({ getClient, composeDefaultPath: settings.composeDefaultPath, flashStatus });
@@ -43,12 +49,17 @@ const graphics = createGraphicsController({ layout, svgToPng: fileExport.svgToPn
 const editor = createEditorController({
   layout, isBusy: () => execution.isBusy(), setBusy: busy => execution.setBusy(busy),
   runDoSourceCore: (...args) => execution.runDoSourceCore(...args), flashStatus,
+  getClient, markUiStateDirty: () => settings.markUiStateDirty(),
 });
+initWindowTitle(getClient);
 const about = createAboutController({ getClient, layout });
 const requestDialog = createRequestDialogController({ getClient, invalidateSettingsCache: settings.invalidateSettingsCache });
 const progress = createRunProgressController({
   getClient, openRequestDialog: requestDialog.openRequestDialog,
-  routeDroppedFile: path => execution.routeDroppedFile(path),
+  // A dropped data file replaces the data: ask first if it has unsaved changes.
+  routeDroppedFile: path => isDataFile(path)
+    ? dataGuard.guard(() => execution.routeDroppedFile(path))
+    : execution.routeDroppedFile(path),
 });
 const execution = createExecutionController({
   getClient, getGrid, editor, layout, graphics, progress, flashStatus,
@@ -59,7 +70,20 @@ const input = createCommandInputController({
   runCommand: execution.runCommand, runPastedBlock: execution.runPastedBlock,
   openDoEditor: editor.openDoEditor, flashStatus,
 });
-const recent = createRecentFiles({ onOpen: execution.openRecentFile, onChange: settings.markUiStateDirty });
+const recent = createRecentFiles({
+  onOpen: entry => entry.kind === 'data'
+    ? dataGuard.guard(() => execution.openRecentFile(entry))
+    : execution.openRecentFile(entry),
+  onChange: settings.markUiStateDirty,
+});
+const statusBar = createStatusBar({ getClient });
+const dataGuard = createDataGuard({
+  getSessionState: () => statusBar.current(),
+  openDataFile: path => execution.onOpenFile(path),
+  markUiStateDirty: () => settings.markUiStateDirty(),
+});
+const shortcutsHelp = createShortcutsHelp();
+const menuActions = createMenuActions({ getClient, getGrid, layout, execution, editor, about });
 const { render: renderRecentFiles } = recent;
 const { restoreSplit, syncViewTabs } = layout;
 const { hydrateUiState, maybeShowConsent, cachedSettings } = settings;
@@ -113,6 +137,10 @@ export async function init() {
       cmd => execution.runGridEdit(cmd),
     );
     gridEl.hidden = true;
+    const g = grid;
+    registerAction('data-undo-edit', () => g.undoLastEdit());
+    registerAction('data-copy', () => g.copySelection());
+    registerAction('data-goto', () => g.focusGoto());
   }
 
   input.bindControls();
@@ -151,6 +179,8 @@ export async function init() {
   renderRecentFiles();
 
   editor.bindControls();
+  // Reopen the last session's do-file tabs (after hydrateUiState() above).
+  await editor.restoreTabs();
 
   settings.bindPastePreference();
 
@@ -175,6 +205,21 @@ export async function init() {
   layout.bindNavigation();
 
   bindAppNavigation({ layout, settings, execution, onClear: fileExport.onClear });
+  // ⌘O / File ▸ Open Data: not over the request dialog (it must stay modal),
+  // and only after the unsaved-data question (data-guard.js).
+  registerAction('data-open', () => {
+    if (!layout._isOverlayOpen('request-overlay')) dataGuard.guard(() => execution.onOpenFile());
+  });
+  statusBar.bind();
+  dataGuard.bind();
+  shortcutsHelp.bind();
+  // The native menu bar (sent to the app) and the actions only it adds.
+  menuActions.bind();
+
+  // The shortcut table and the native menu bar's hook (actions.js). Installed
+  // after the older per-feature key handlers, which preventDefault what they
+  // handle, so a chord is never run twice while those move into the table.
+  installActions();
 
   execution.bindVariableEditing();
 
@@ -212,6 +257,11 @@ export async function init() {
       }
     } catch { /* ignore */ }
   }
+
+  // Settings ▸ Features: "Reopen the last data file at startup" (off by default).
+  await dataGuard.reopenLastData();
+  // Status bar session facts (working directory, sort, xtset, unsaved changes).
+  await statusBar.refresh();
 
   // 2.2.0 item C: restore a persisted split layout (if any) BEFORE the boot
   // tab reconcile, so the restored columns light their tabs correctly.

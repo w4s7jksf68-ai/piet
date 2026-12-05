@@ -140,9 +140,54 @@ function mockReplace(cmd) {
   const col = MOCK_BROWSE.columns.findIndex(c => c.name === name);
   const row = mockBrowseRows[Number(obsText) - 1];
   if (col >= 0 && row) row[col] = value === '' ? null : value;
+  mockSession.changed = true;
+  if (mockSession.sortedby.includes(name)) mockSession.sortedby = [];
   return {
     source: 'mock',
     blocks: [echo, { type: 'data_mutation', action: 'gen', varlist_after: MOCK_VARLIST.varlist, n_rows_after: MOCK_VARLIST.n_rows }],
+    varlist_after: MOCK_VARLIST.varlist,
+  };
+}
+
+// ─── session.state mock ───────────────────────────────────────────────────
+// What the status bar shows. The dispatcher below keeps it in step with the
+// commands it answers (use/sysuse, clear, replace, gen, sort, gsort).
+const mockSession = { loaded: true, cwd: '~/Documents', changed: false, sortedby: [] };
+
+function mockSessionState() {
+  return {
+    cwd: mockSession.cwd,
+    data_name: mockSession.loaded ? MOCK_VARLIST.source_file : null,
+    n_obs: mockSession.loaded ? MOCK_VARLIST.n_rows : 0,
+    n_vars: mockSession.loaded ? MOCK_VARLIST.varlist.length : 0,
+    changed: mockSession.changed,
+    sortedby: [...mockSession.sortedby],
+    xtset: null,
+  };
+}
+
+// `sort v…` / `gsort [-|+]v…` over the mock rows (missing sorts last, as in
+// Stata). Only gsort with all keys ascending leaves the data marked sorted.
+function mockSort(cmd) {
+  const m = /^(sort|gsort)\s+(.+)$/i.exec(cmd.trim());
+  const echo = { type: 'echo', text: `.  ${cmd}` };
+  const keys = m[2].trim().split(/\s+/).map(t => ({ name: t.replace(/^[-+]/, ''), desc: t.startsWith('-') }));
+  const bad = keys.find(k => !MOCK_VARLIST.varlist.some(v => v.name === k.name));
+  if (bad) return { source: 'mock', blocks: [echo, { type: 'error', code: 'engine_error', message: `variable ${bad.name} not found` }] };
+  const cmp = (a, b) => (a === b ? 0 : a === null ? 1 : b === null ? -1 : a < b ? -1 : 1);
+  const cols = keys.map(k => ({ ...k, col: MOCK_BROWSE.columns.findIndex(c => c.name === k.name) })).filter(k => k.col >= 0);
+  mockBrowseRows.sort((r1, r2) => {
+    for (const k of cols) {
+      const d = cmp(r1[k.col], r2[k.col]);
+      if (d) return k.desc ? -d : d;
+    }
+    return 0;
+  });
+  mockSession.sortedby = keys.some(k => k.desc) ? [] : keys.map(k => k.name);
+  mockSession.changed = true;
+  return {
+    source: 'mock',
+    blocks: [echo, { type: 'data_mutation', action: 'sort', varlist_after: MOCK_VARLIST.varlist, n_rows_after: MOCK_VARLIST.n_rows }],
     varlist_after: MOCK_VARLIST.varlist,
   };
 }
@@ -177,6 +222,7 @@ function mockCommand(cmd) {
     const res = mockReplace(cmd);
     if (res) return res;
   }
+  if (/^g?sort\s+\S/.test(lc)) return mockSort(cmd);
   if (/^(tab|tabulate)\b/.test(lc)) {
     const words = cmd.trim().split(/\s+/);
     const tvar = words[1] ?? 'breath';
@@ -216,6 +262,7 @@ function mockCommand(cmd) {
   // taught command isn't a dead end in mock/demo mode. `use` is included for
   // the same reason (both load the one canned sample in mock mode).
   if (/^(use|sysuse)\b/.test(lc)) {
+    Object.assign(mockSession, { loaded: true, changed: false, sortedby: [] });
     return {
       source: 'mock',
       blocks: [
@@ -226,6 +273,7 @@ function mockCommand(cmd) {
     };
   }
   if (/^(gen|generate|egen)\b/.test(lc)) {
+    mockSession.changed = true;
     const newVarName = cmd.split(/\s+/)[1]?.split('=')[0]?.trim() || 'newvar';
     const newVarlist = [
       ...MOCK_VARLIST.varlist,
@@ -244,6 +292,7 @@ function mockCommand(cmd) {
     // U1: top-level varlist_after (not just the nested block's) so
     // runCommand()'s existing "did this mutate the varlist" check fires and
     // state.currentFile correctly clears to "(no data)" in mock mode too.
+    Object.assign(mockSession, { loaded: false, changed: false, sortedby: [] });
     return { source: 'mock', blocks: [{ type: 'echo', text: `.  ${cmd}` }, { type: 'data_mutation', action: 'drop', varlist_after: [], n_rows_after: 0 }], varlist_after: [] };
   }
   if (/^(foreach|forvalues|while|local|global|program|#delimit)\b/.test(lc)) {
@@ -318,4 +367,4 @@ function mockVarDetail(name) {
   return detail;
 }
 
-export { MOCK_VARLIST, MOCK_BROWSE, MOCK_HISTORY, mockCommand, mockVarDetail, mockBrowsePage };
+export { MOCK_VARLIST, MOCK_BROWSE, MOCK_HISTORY, mockCommand, mockVarDetail, mockBrowsePage, mockSessionState };
